@@ -87,6 +87,12 @@ internal sealed partial class PvsSystem
         // a growing replay of obsolete movement. Keep the real ACK as the baseline.
         var transportBlocked = data.Channel is not DummyChannel
                                && !data.Channel.CanSendImmediately(NetDeliveryMethod.ReliableUnordered, 0);
+        // A fragmented snapshot can take longer than the retry interval to drain. Give its
+        // real game-state ACK time to arrive after the transport becomes writable; otherwise
+        // we enqueue another full snapshot just before acknowledging the previous one.
+        if (transportBlocked && data.LastReceivedAck < data.PendingSnapshotTick)
+            data.SnapshotRetryTick = _gameTiming.CurTick + SnapshotRetrySeconds * _gameTiming.TickRate;
+
         if (transportBlocked || (data.LastReceivedAck < data.PendingSnapshotTick
                                  && _gameTiming.CurTick < data.SnapshotRetryTick))
         {

@@ -6,7 +6,6 @@ using System.Runtime.InteropServices;
 using Robust.Shared.Enums;
 using Robust.Shared.GameObjects;
 using Robust.Shared.GameStates;
-using Robust.Shared.Map;
 using Robust.Shared.Player;
 using Robust.Shared.Timing;
 using Robust.Shared.Utility;
@@ -46,6 +45,9 @@ internal sealed partial class PvsSystem
             GetAllEntityStates(session);
 
         _playerManager.GetPlayerStates(session.FromTick, session.PlayerStates);
+        // FromTick is the real ACK for deltas, or zero for a full resynchronization.
+        // A stalled client's retained history must not be resent to healthy clients.
+        _deletionHistory.CopySince(session.FromTick, session.Deletions);
 
         // lastAck varies with each client based on lag and such, we can't just make 1 global state and send it to everyone
 
@@ -56,7 +58,7 @@ internal sealed partial class PvsSystem
             Math.Max(session.LastInput, session.LastMessage),
             session.States,
             session.PlayerStates,
-            _deletedEntities);
+            session.Deletions);
 
         session.ForceSendReliably = session.RequestedFull
                                           || _gameTiming.CurTick > session.LastReceivedAck + (uint) ForceAckThreshold;
@@ -78,23 +80,7 @@ internal sealed partial class PvsSystem
         session.FromTick = session.RequestedFull ? GameTick.Zero : session.LastReceivedAck;
         session.LastInput = _input.GetLastInputCommand(session.Session);
         session.LastMessage = _netEntMan.GetLastMessageSequence(session.Session);
-        session.VisMask = EyeComponent.DefaultVisibilityMask;
-
-        // Update visibility masks & viewer positions
-        // TODO PVS do this before sending state.
-        // I,e, we already enumerate over all eyes when computing visible chunks.
-        Span<(MapCoordinates pos, float scale)> positions = stackalloc (MapCoordinates, float)[session.Viewers.Length];
-        int i = 0;
-        foreach (var viewer in session.Viewers)
-        {
-            if (viewer.Comp2 != null)
-                session.VisMask |= viewer.Comp2.VisibilityMask;
-
-            var mapCoordinates = _transform.GetMapCoordinates(viewer.Owner, viewer.Comp1);
-            mapCoordinates = mapCoordinates.Offset(viewer.Comp2?.Offset ?? Vector2.Zero);
-            var scale = MathF.Max((viewer.Comp2?.PvsScale ?? 1), 0.1f);
-            positions[i++] = (mapCoordinates, scale);
-        }
+        session.VisMask = session.ViewerMask;
 
         if (!CullingEnabled || session.DisableCulling)
             return;
@@ -118,8 +104,10 @@ internal sealed partial class PvsSystem
             DebugTools.Assert(!chunk.UpdateQueued);
             DebugTools.Assert(!chunk.Dirty);
 
-            foreach (var (pos, scale) in positions)
+            foreach (var viewer in session.ViewerData)
             {
+                var pos = viewer.Coordinates;
+                var scale = viewer.Scale;
                 if (pos.MapId != chunk.Position.MapId)
                     continue;
 

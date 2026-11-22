@@ -174,14 +174,29 @@ namespace Robust.Client.WebView.Cef
 
             public void StartBrowser()
             {
+                _manager.CheckNotShuttingDown();
                 DebugTools.AssertNull(_data);
 
                 // A funny render handler that will allow us to render to the control.
                 var renderer = new ControlRenderHandler(this);
+                renderer.UpdateViewport();
+                CefBrowser? browser = null;
+                RobustCefClient? client = null;
+                var lifetime = new BrowserLifetime(
+                    () => { using var host = browser!.GetHost(); host.CloseBrowser(true); },
+                    () =>
+                    {
+                        renderer.DisposeBuffer();
+                        browser!.Dispose();
+                        // CefGlue handlers are ref-counted by CEF, rather than
+                        // IDisposable. Retain them through the final callback.
+                        GC.KeepAlive(client);
+                    });
+                var lifeSpan = new ControlLifeSpanHandler(lifetime.OnBeforeClose);
 
                 // A funny web cef client. This can actually be shared by multiple browsers, but I'm not sure how the
                 // rendering would work in that case? TODO CEF: Investigate a way to share the web client?
-                var client = new RobustCefClient(renderer, _requestHandler, new RobustLoadHandler());
+                client = new RobustCefClient(renderer, _requestHandler, new RobustLoadHandler(), lifeSpan);
 
                 var info = CefWindowInfo.Create();
 
@@ -196,23 +211,28 @@ namespace Robust.Client.WebView.Cef
                 };
 
                 // Create the web browser! And by default, we go to about:blank.
-                var browser = CefBrowserHost.CreateBrowserSync(info, client, settings, _startUrl);
+                browser = CefBrowserHost.CreateBrowserSync(info, client, settings, _startUrl);
 
-                var texture = _clyde.CreateBlankTexture<Rgba32>(Vector2i.One);
+                var texture = _clyde.CreateBlankTexture<Rgba32>(WebViewGeometry.NonEmpty(Owner.PixelWidth, Owner.PixelHeight));
 
-                _data = new LiveData(texture, client, browser, renderer);
+                _manager._browserLifetimes.Add(lifetime);
+
+                _data = new LiveData(texture, client, browser, renderer, lifetime);
                 _manager._activeControls.Add(this);
             }
 
             public void CloseBrowser()
             {
-                DebugTools.AssertNotNull(_data);
-
-                _data!.Texture.Dispose();
-                _data.Browser.GetHost().CloseBrowser(true);
+                if (_data == null)
+                    return;
+                var data = _data;
                 _data = null;
-
                 _manager._activeControls.Remove(this);
+                data.Renderer.BeginClose();
+                data.Texture.Dispose();
+                // CEF can still call the old renderer after another browser has
+                // been opened for this control. Its lifetime owns only old data.
+                data.Lifetime.RequestClose();
             }
 
             public void MouseMove(GUIMouseMoveEventArgs args)
@@ -401,11 +421,20 @@ namespace Robust.Client.WebView.Cef
                 if (_data == null)
                     return;
 
-                _data.Browser.GetHost().NotifyMoveOrResizeStarted();
-                _data.Browser.GetHost().WasResized();
-                _data.Texture.Dispose();
-                _data.Texture = _clyde.CreateBlankTexture<Rgba32>((Owner.PixelWidth, Owner.PixelHeight));
-                _data.Browser.GetHost().Invalidate(CefPaintElementType.View);
+                _data.Renderer.UpdateViewport();
+                var size = WebViewGeometry.NonEmpty(Owner.PixelWidth, Owner.PixelHeight);
+                if (_data.Texture.Size != size)
+                {
+                    var texture = _clyde.CreateBlankTexture<Rgba32>(size);
+                    _data.Texture.Dispose();
+                    _data.Texture = texture;
+                    lock (_data.Renderer.PaintLock)
+                        _data.Renderer.IsDirty = true;
+                }
+                using var host = _data.Browser.GetHost();
+                host.NotifyMoveOrResizeStarted();
+                host.WasResized();
+                host.Invalidate(CefPaintElementType.View);
             }
 
             public void Draw(DrawingHandleScreen handle)
@@ -413,20 +442,21 @@ namespace Robust.Client.WebView.Cef
                 if (_data == null)
                     return;
 
-                // update texture only when CEF has rendered new content
-                if (_data.Renderer.IsDirty)
+                // Layout and DPI changes can precede the next CEF paint.
+                if (_data.Texture.Size != WebViewGeometry.NonEmpty(Owner.PixelWidth, Owner.PixelHeight))
+                    Resized();
+
+                lock (_data.Renderer.PaintLock)
                 {
-                    _data.Renderer.IsDirty = false;
+                    if (_data.Renderer.IsDirty)
+                    {
+                        _data.Renderer.IsDirty = false;
 
-                    var bufImg = _data.Renderer.Buffer.Buffer;
+                        var bufImg = _data.Renderer.Buffer.Buffer;
+                        var size = WebViewGeometry.UploadSize(_data.Texture.Size, new Vector2i(bufImg.Width, bufImg.Height));
 
-                    _data.Texture.SetSubImage(
-                        Vector2i.Zero,
-                        bufImg,
-                        new UIBox2i(
-                            0, 0,
-                            Math.Min(Owner.PixelWidth, bufImg.Width),
-                            Math.Min(Owner.PixelHeight, bufImg.Height)));
+                        _data.Texture.SetSubImage(Vector2i.Zero, bufImg, new UIBox2i(Vector2i.Zero, size));
+                    }
                 }
 
                 handle.UseShader(_shaderInstance);
@@ -534,17 +564,20 @@ namespace Robust.Client.WebView.Cef
                 public readonly RobustCefClient Client;
                 public readonly CefBrowser Browser;
                 public readonly ControlRenderHandler Renderer;
+                public readonly BrowserLifetime Lifetime;
 
                 public LiveData(
                     OwnedTexture texture,
                     RobustCefClient client,
                     CefBrowser browser,
-                    ControlRenderHandler renderer)
+                    ControlRenderHandler renderer,
+                    BrowserLifetime lifetime)
                 {
                     Texture = texture;
                     Client = client;
                     Browser = browser;
                     Renderer = renderer;
+                    Lifetime = lifetime;
                 }
             }
         }
@@ -552,8 +585,12 @@ namespace Robust.Client.WebView.Cef
         private sealed class ControlRenderHandler : CefRenderHandler
         {
             public ImageBuffer Buffer { get; }
-            private ControlImpl _control;
-            internal volatile bool IsDirty;
+            private readonly ControlImpl _control;
+            public readonly object PaintLock = new();
+            internal bool IsDirty;
+            private bool _closing;
+            private Vector2i _viewSize = Vector2i.One;
+            private float _scale = 1;
 
             internal ControlRenderHandler(ControlImpl control)
             {
@@ -561,32 +598,46 @@ namespace Robust.Client.WebView.Cef
                 _control = control;
             }
 
+            public void UpdateViewport()
+            {
+                lock (PaintLock)
+                {
+                    _viewSize = WebViewGeometry.NonEmpty((int) _control.Owner.Size.X, (int) _control.Owner.Size.Y);
+                    _scale = Math.Max(_control.Owner.UIScale, float.Epsilon);
+                }
+            }
+
+            public void BeginClose()
+            {
+                lock (PaintLock)
+                {
+                    _closing = true;
+                    IsDirty = false;
+                }
+            }
+
+            public void DisposeBuffer()
+            {
+                lock (PaintLock)
+                    Buffer.Dispose();
+            }
+
             protected override CefAccessibilityHandler? GetAccessibilityHandler() => null;
 
             protected override void GetViewRect(CefBrowser browser, out CefRectangle rect)
             {
-                if (_control.Owner.Disposed)
+                lock (PaintLock)
                 {
-                    rect = new CefRectangle();
-                    return;
+                    // CEF may query this after the UI owner was removed or
+                    // disposed. Never expose its zero size during native close.
+                    rect = new CefRectangle(0, 0, _viewSize.X, _viewSize.Y);
                 }
-
-                // TODO CEF: Do we need to pass real screen coords? Cause what we do already works...
-                //var screenCoords = _control.ScreenCoordinates;
-                //rect = new CefRectangle((int) screenCoords.X, (int) screenCoords.Y, (int)Math.Max(_control.Size.X, 1), (int)Math.Max(_control.Size.Y, 1));
-
-                // We do the max between size and 1 because it will LITERALLY CRASH WITHOUT AN ERROR otherwise.
-                rect = new CefRectangle(
-                    0, 0,
-                    (int)Math.Max(_control.Owner.Size.X, 1), (int)Math.Max(_control.Owner.Size.Y, 1));
             }
 
             protected override bool GetScreenInfo(CefBrowser browser, CefScreenInfo screenInfo)
             {
-                if (_control.Owner.Disposed)
-                    return false;
-
-                screenInfo.DeviceScaleFactor = _control.Owner.UIScale;
+                lock (PaintLock)
+                    screenInfo.DeviceScaleFactor = _scale;
 
                 return true;
             }
@@ -600,15 +651,13 @@ namespace Robust.Client.WebView.Cef
             protected override void OnPaint(CefBrowser browser, CefPaintElementType type, CefRectangle[] dirtyRects,
                 IntPtr buffer, int width, int height)
             {
-                if (_control.Owner.Disposed)
-                    return;
-
-                foreach (var dirtyRect in dirtyRects)
+                lock (PaintLock)
                 {
-                    Buffer.UpdateBuffer(width, height, buffer, dirtyRect);
+                    if (_closing || type != CefPaintElementType.View)
+                        return;
+                    foreach (var dirtyRect in dirtyRects)
+                        IsDirty |= Buffer.UpdateBuffer(width, height, buffer, dirtyRect);
                 }
-
-                IsDirty = true;
             }
 
             protected override void OnAcceleratedPaint(
@@ -635,6 +684,11 @@ namespace Robust.Client.WebView.Cef
 
             protected override void OnVirtualKeyboardRequested(CefBrowser browser, CefTextInputMode inputMode)
             {
+                lock (PaintLock)
+                {
+                    if (_closing)
+                        return;
+                }
                 base.OnVirtualKeyboardRequested(browser, inputMode);
 
                 // Treat virtual keyboard requests as a guide for whether we should accept text input.
@@ -648,6 +702,11 @@ namespace Robust.Client.WebView.Cef
                     _control.TextInputStart();
                 }
             }
+        }
+
+        private sealed class ControlLifeSpanHandler(Action beforeClose) : CefLifeSpanHandler
+        {
+            protected override void OnBeforeClose(CefBrowser browser) => beforeClose();
         }
     }
 }

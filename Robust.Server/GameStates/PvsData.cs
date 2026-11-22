@@ -7,6 +7,7 @@ using System.Runtime.InteropServices;
 using Robust.Shared.Collections;
 using Robust.Shared.GameObjects;
 using Robust.Shared.GameStates;
+using Robust.Shared.Map;
 using Robust.Shared.Network;
 using Robust.Shared.Network.Messages;
 using Robust.Shared.Player;
@@ -80,6 +81,10 @@ internal sealed class PvsSession(ICommonSession session, ResizableMemoryRegion<P
     public Entity<TransformComponent, EyeComponent?>[] Viewers
         = Array.Empty<Entity<TransformComponent, EyeComponent?>>();
 
+    // Reused on the next preparation, never retained across an active serialization job.
+    public PvsViewerData[] ViewerData = Array.Empty<PvsViewerData>();
+    public int ViewerMask = EyeComponent.DefaultVisibilityMask;
+
     /// <summary>
     /// If true, the client has explicitly requested a full state. Unlike the first state, we will send them all data,
     /// not just data that cannot be implicitly inferred from entity prototypes.
@@ -150,6 +155,8 @@ internal sealed class PvsSession(ICommonSession session, ResizableMemoryRegion<P
     public readonly List<NetEntity> LeftViewChunkEntities = new();
 
     public readonly List<SessionState> PlayerStates = new();
+    // Owned by this session and cleared only after its game state has been serialized.
+    public readonly List<NetEntity> Deletions = new();
     public uint LastMessage;
     public uint LastInput;
 
@@ -169,6 +176,7 @@ internal sealed class PvsSession(ICommonSession session, ResizableMemoryRegion<P
     public void ClearState()
     {
         PlayerStates.Clear();
+        Deletions.Clear();
         Chunks.Clear();
         ChunkSet.Clear();
         States.Clear();
@@ -276,10 +284,10 @@ internal struct PvsMetadataFreeLink
     public PvsIndex NextFree;
 }
 
-/// <summary>
-/// Struct for storing information about the current number of entities that are being sent to the player this tick.
-/// Used to enforce pvs budgets.
-/// </summary>
+/// <summary>Server-side eye inputs shared by chunk selection and state construction for one send batch.</summary>
+internal readonly record struct PvsViewerData(MapCoordinates Coordinates, float Scale, float Range, EntityUid? Map);
+
+/// <summary>Information about entities being sent this tick, used to enforce PVS budgets.</summary>
 internal struct PvsBudget
 {
     public int NewLimit;

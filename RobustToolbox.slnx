@@ -126,6 +126,7 @@
   </Project>
   <Project Path="Robust.Client.IntegrationTests/Robust.Client.IntegrationTests.csproj" />
   <Project Path="Robust.Client.Tests/Robust.Client.Tests.csproj" />
+  <Project Path="Robust.Client.WebView.Tests/Robust.Client.WebView.Tests.csproj" />
   <Project Path="Robust.Client/Robust.Client.csproj" />
   <Project Path="Robust.Packaging.Tests/Robust.Packaging.Tests.csproj" />
   <Project Path="Robust.Packaging/Robust.Packaging.csproj" />

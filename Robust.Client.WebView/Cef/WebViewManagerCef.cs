@@ -23,6 +23,17 @@ namespace Robust.Client.WebView.Cef
         private static readonly string BasePath = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location!)!;
 
         private CefApp _app = default!;
+        private readonly List<BrowserLifetime> _browserLifetimes = new();
+        private bool _shuttingDown;
+        private bool _cefStopped;
+
+        private void CheckNotShuttingDown()
+        {
+            if (_shuttingDown)
+                throw new InvalidOperationException("WebView is shutting down.");
+        }
+
+        private void ReleaseClosedBrowsers() => _browserLifetimes.RemoveAll(lifetime => lifetime.ReleaseIfClosed());
 
         [Dependency] private IDependencyCollection _dependencyCollection = default!;
         [Dependency] private IPrototypeManager _prototypeManager = default!;
@@ -164,12 +175,18 @@ namespace Robust.Client.WebView.Cef
 
         public void Update()
         {
+            if (_cefStopped)
+                return;
             // Calling this makes CEF do its work, without using its own update loop.
             CefRuntime.DoMessageLoopWork();
+            ReleaseClosedBrowsers();
         }
 
         public void Shutdown()
         {
+            if (_shuttingDown)
+                return;
+            _shuttingDown = true;
             foreach (var control in _activeControls.ToArray())
             {
                 control.CloseBrowser();
@@ -180,7 +197,24 @@ namespace Robust.Client.WebView.Cef
                 window.Dispose();
             }
 
+            // CloseBrowser is asynchronous. Shutdown before OnBeforeClose can
+            // trip Chromium's native checks or release callbacks still in use.
+            var wait = Stopwatch.StartNew();
+            while (_browserLifetimes.Count != 0)
+            {
+                CefRuntime.DoMessageLoopWork();
+                ReleaseClosedBrowsers();
+                if (_browserLifetimes.Count == 0)
+                    break;
+                if (wait.Elapsed > TimeSpan.FromSeconds(5))
+                {
+                    _sawmill.Error("CEF browsers did not finish closing; skipping unsafe native shutdown.");
+                    return;
+                }
+                System.Threading.Thread.Sleep(1);
+            }
             CefRuntime.Shutdown();
+            _cefStopped = true;
         }
 
         private sealed class ResourceSchemeFactoryHandler : CefSchemeHandlerFactory

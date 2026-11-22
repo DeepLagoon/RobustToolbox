@@ -92,14 +92,9 @@ internal sealed partial class PvsSystem : EntitySystem
     private GameTick _lastOldestAck = GameTick.Zero;
 
     /// <summary>
-    /// List of recently deleted entities.
+    /// Shared retention is governed by the oldest client baseline, while packets use their own baseline.
     /// </summary>
-    private readonly List<NetEntity> _deletedEntities = new();
-
-    /// <summary>
-    /// The tick at which each entity was deleted.
-    /// </summary>
-    private readonly List<GameTick> _deletedTick = new();
+    private readonly PvsDeletionHistory _deletionHistory = new();
 
     private readonly HashSet<EntityUid> _toDelete = new();
 
@@ -423,41 +418,28 @@ internal sealed partial class PvsSystem : EntitySystem
     }
 #endif
 
-    private (Vector2 worldPos, float range, EntityUid? map) CalcViewBounds(Entity<TransformComponent, EyeComponent?> eye)
+    /// <summary>Capture viewer inputs once, before chunk selection and parallel state construction.</summary>
+    internal void PrepareSessionViewData(PvsSession session)
     {
-        var size = _priorityViewSize;
-        var worldPos = _transform.GetWorldPosition(eye.Comp1);
-
-        if (eye.Comp2 is not null)
+        GetSessionViewers(session);
+        Array.Resize(ref session.ViewerData, session.Viewers.Length);
+        session.ViewerMask = EyeComponent.DefaultVisibilityMask;
+        for (var i = 0; i < session.Viewers.Length; i++)
         {
-            // not using EyeComponent.Eye.Position, because it's updated only on the client's side
-            worldPos += eye.Comp2.Offset;
-            size *= eye.Comp2.PvsScale;
+            var eye = session.Viewers[i];
+            var scale = eye.Comp2?.PvsScale ?? 1;
+            // Eye.Position is client-only; derive the position from the current server transform.
+            var worldPos = _transform.GetWorldPosition(eye.Comp1) + (eye.Comp2?.Offset ?? Vector2.Zero);
+            var range = Math.Max(_priorityViewSize * scale, 1) / 2f;
+            session.ViewerData[i] = new PvsViewerData(new MapCoordinates(worldPos, eye.Comp1.MapID),
+                MathF.Max(scale, .1f), range, eye.Comp1.MapUid);
+            session.ViewerMask |= eye.Comp2?.VisibilityMask ?? EyeComponent.DefaultVisibilityMask;
         }
-
-        size = Math.Max(size, 1);
-
-        return (worldPos, size / 2f, eye.Comp1.MapUid);
     }
 
     private void CullDeletionHistoryUntil(GameTick tick)
     {
-        if (tick == GameTick.MaxValue)
-        {
-            _deletedEntities.Clear();
-            _deletedTick.Clear();
-            return;
-        }
-
-        for (var i = _deletedEntities.Count - 1; i >= 0; i--)
-        {
-            var delTick = _deletedTick[i];
-            if (delTick > tick)
-                continue;
-
-            _deletedEntities.RemoveSwap(i);
-            _deletedTick.RemoveSwap(i);
-        }
+        _deletionHistory.CullUntil(tick);
     }
 
     private void BeforeSerializeStates()
@@ -472,6 +454,11 @@ internal sealed partial class PvsSystem : EntitySystem
         {
             GetVisibleChunks();
             ProcessVisibleChunks();
+        }
+        else
+        {
+            foreach (var session in _sessions)
+                PrepareSessionViewData(session);
         }
 
         ackJob?.WaitOne();

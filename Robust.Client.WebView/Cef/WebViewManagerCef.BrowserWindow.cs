@@ -18,6 +18,7 @@ namespace Robust.Client.WebView.Cef
 
         public IWebViewWindow CreateBrowserWindow(BrowserWindowCreateParameters createParams)
         {
+            CheckNotShuttingDown();
             var mainHWnd = (_clyde.MainWindow as IClydeWindowInternal)?.WindowsHWnd ?? 0;
 
             var info = CefWindowInfo.Create();
@@ -32,8 +33,12 @@ namespace Robust.Client.WebView.Cef
             var client = new WindowCefClient(lifeSpanHandler, reqHandler);
             var settings = new CefBrowserSettings();
 
+            impl.Lifetime = new BrowserLifetime(
+                () => { using var host = impl.Browser.GetHost(); host.CloseBrowser(true); },
+                () => { impl.Browser.Dispose(); GC.KeepAlive(client); });
             impl.Browser = CefBrowserHost.CreateBrowserSync(info, client, settings, createParams.Url);
             impl.RequestHandler = reqHandler;
+            _browserLifetimes.Add(impl.Lifetime);
 
             _browserWindows.Add(impl);
 
@@ -45,6 +50,7 @@ namespace Robust.Client.WebView.Cef
             private readonly WebViewManagerCef _manager;
             internal CefBrowser Browser = default!;
             internal RobustRequestHandler RequestHandler = default!;
+            internal BrowserLifetime Lifetime = default!;
 
             public Action<CefRequestHandlerContext>? OnResourceRequest { get; set; }
 
@@ -131,8 +137,8 @@ namespace Robust.Client.WebView.Cef
                 if (Closed)
                     return;
 
-                Browser.GetHost().CloseBrowser(true);
                 Closed = true;
+                Lifetime.RequestClose();
             }
 
             public bool Closed { get; private set; }
@@ -140,6 +146,7 @@ namespace Robust.Client.WebView.Cef
             public void OnClose()
             {
                 Closed = true;
+                Lifetime.OnBeforeClose();
                 _manager._browserWindows.Remove(this);
                 _manager._sawmill.Debug("Removing window");
             }

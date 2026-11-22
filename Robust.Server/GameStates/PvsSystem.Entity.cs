@@ -29,8 +29,7 @@ internal sealed partial class PvsSystem
     {
         var meta = ev.Entity.Comp;
 
-        _deletedEntities.Add(meta.NetEntity);
-        _deletedTick.Add(_gameTiming.CurTick);
+        _deletionHistory.Add(meta.NetEntity, _gameTiming.CurTick);
         RemoveEntityFromChunk(ev.Entity.Owner, meta);
     }
 

@@ -336,6 +336,7 @@ namespace Robust.Shared.Physics.Systems
                                 foreach (var fixAId in curChunkA.Fixtures)
                                 {
                                     var fixtureA = tuple.gridA.Comp1.Fixtures[fixAId];
+                                    var boundsA = new GridFixtureBoundsCache();
 
                                     foreach (var fixBId in curChunkB.Fixtures)
                                     {
@@ -348,7 +349,7 @@ namespace Robust.Shared.Physics.Systems
                                         bool addedPair = false;
                                         for (var i = 0; i < fixtureA.Shape.ChildCount && !addedPair; i++)
                                         {
-                                            var shapeAAabbInWorld = fixtureA.Shape.ComputeAABB(tuple.gridAToWorldRigid, i);
+                                            var shapeAAabbInWorld = boundsA.GetBounds(fixtureA.Shape, tuple.gridAToWorldRigid, i);
 
                                             for (var j = 0; j < fixtureB.Shape.ChildCount && !addedPair; j++)
                                             {
@@ -356,6 +357,8 @@ namespace Robust.Shared.Physics.Systems
 
                                                 if (!shapeAAabbInWorld.Intersects(shapeBAabbInWorld)) continue;
 
+                                                // PreventCollide/wake callbacks may mutate fixtures, even when no contact is added.
+                                                boundsA.Invalidate();
                                                 tuple._physicsSystem.AddPair(
                                                         (tuple.gridA.Owner, tuple.gridA.Comp3, tuple.gridA.Comp4),
                                                         (gridBUid, physicsB, collidingXform),
