@@ -2,6 +2,7 @@ using System;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Robust.Shared.GameObjects;
+using Robust.Shared.GameStates;
 using Robust.Shared.Map.Components;
 using Robust.Shared.Timing;
 using Robust.Shared.Utility;
@@ -83,37 +84,7 @@ internal sealed partial class PvsSystem
             return;
         }
 
-        var (entered,budgetExceeded) = IsEnteringPvsRange(ref data, fromTick, session.LastSerializedTick, ref session.Budget);
-
-        if (budgetExceeded)
-            return;
-
-        data.LastSeen = _gameTiming.CurTick;
-        session.ToSend!.Add(ent.Ptr);
-
-        if (session.RequestedFull)
-        {
-            var state = GetFullEntityState(session.Session, ent.Uid, ent.Meta, _detailPvs ? session : null);
-            session.States.Add(state);
-            return;
-        }
-
-        if (entered)
-        {
-            var state = GetEntityState(session.Session, ent.Uid, data.EntityLastAcked, ent.Meta, _detailPvs ? session : null);
-            session.States.Add(state);
-            return;
-        }
-
-        if (meta.LastModifiedTick <= fromTick)
-            return;
-
-        var entState = GetEntityState(session.Session, ent.Uid, fromTick , ent.Meta, _detailPvs ? session : null);
-
-        if (!entState.Empty)
-            session.States.Add(entState);
-        else
-            ReturnEntityState(entState);
+        TryAddEntityState(session, ent.Uid, ent.Meta, ent.Ptr, meta.LastModifiedTick, fromTick);
     }
 
     /// <summary>
@@ -127,11 +98,6 @@ internal sealed partial class PvsSystem
 
         if (data.LastSeen == _gameTiming.CurTick)
             return true;
-
-        var (entered,budgetExceeded) = IsEnteringPvsRange(ref data, fromTick, session.LastSerializedTick, ref session.Budget);
-
-        if (budgetExceeded)
-            return false;
 
         var (uid, meta) = entity;
 
@@ -160,40 +126,95 @@ internal sealed partial class PvsSystem
             return false;
         }
 
+        return TryAddEntityState(session, uid, meta, meta.PvsData, meta.EntityLastModifiedTick, fromTick);
+    }
+
+    // Fifty entities can still contain many MiB. Keep their creation states atomic and the wire protocol unchanged.
+    internal const int EntryStateByteBudget = 32 * 1024;
+
+    private bool TryAddEntityState(PvsSession session, EntityUid uid, MetaDataComponent meta,
+        PvsIndex index, GameTick modified, GameTick fromTick)
+    {
+        ref var data = ref session.DataMemory.GetRef(index.Index);
+        if (data.LastSeen == _gameTiming.CurTick)
+            return true;
+
+        // Most visible entities are unchanged. Keep this path on the cached PVS data: no
+        // transform lookups, state construction or size serialization for each client/tick.
+        if (!session.RequestedFull && modified <= fromTick && data.EntityLastAcked == fromTick
+            && data.LastSeen == session.LastSerializedTick && data.LastLeftView < fromTick)
+        {
+            data.LastSeen = _gameTiming.CurTick;
+            session.ToSend!.Add(index);
+            return true;
+        }
+
+        // Preserve normal handling of parents outside PVS. Only defer a dependent when its
+        // parent was explicitly postponed by this tick's byte budget.
+        if (session.Budget.EntryBytesExhausted)
+        {
+            var parent = _xformQuery.GetComponent(uid).ParentUid;
+            if (parent.IsValid() && _metaQuery.TryGetComponent(parent, out var parentMeta)
+                && session.DataMemory.GetRef(parentMeta.PvsData.Index).ByteDeferredTick == _gameTiming.CurTick)
+            {
+                data.ByteDeferredTick = _gameTiming.CurTick;
+                return false;
+            }
+        }
+
+        var (entered, exceeded) = IsEnteringPvsRange(ref data, fromTick, session.LastSerializedTick, ref session.Budget);
+        if (exceeded)
+        {
+            if (entered && session.Budget.EntryBytesExhausted)
+                data.ByteDeferredTick = _gameTiming.CurTick;
+            return false;
+        }
+
+        EntityState? state = null;
+        if (session.RequestedFull || (entered && data.EntityLastAcked == GameTick.Zero
+            && session.FullResyncTick != GameTick.Zero && meta.CreationTick <= session.FullResyncTick))
+            state = GetFullEntityState(session.Session, uid, meta, _detailPvs ? session : null);
+        else if (entered)
+            state = GetEntityState(session.Session, uid, data.EntityLastAcked, meta, _detailPvs ? session : null);
+        else if (modified > fromTick)
+            state = GetEntityState(session.Session, uid, fromTick, meta, _detailPvs ? session : null);
+
+        if (state != null && entered && session.Budget.EntryBytesLimit > 0)
+        {
+            long bytes;
+            try
+            {
+                using var stream = RobustMemoryManager.GetMemoryStream();
+                _serializer.SerializeDirect(stream, state);
+                bytes = stream.Length;
+            }
+            catch
+            {
+                ReturnEntityState(state);
+                throw;
+            }
+
+            // Allow a single oversized entity so indivisible component states always make progress.
+            if (session.Budget.EntryBytes > 0 && bytes > session.Budget.EntryBytesLimit - session.Budget.EntryBytes)
+            {
+                session.Budget.EntryBytesExhausted = true;
+                data.ByteDeferredTick = _gameTiming.CurTick;
+                ReturnEntityState(state);
+                return false;
+            }
+            session.Budget.EntryBytes += bytes;
+        }
+
+        // Deferred entities must not enter send/ACK history. Their old per-entity baseline retains all changes.
         data.LastSeen = _gameTiming.CurTick;
-        session.ToSend!.Add(entity.Comp.PvsData);
-
-        // TODO PVS PERFORMANCE
-        // Investigate whether its better to defer actually creating the entity state & populating session.States here?
-        // I.e., should be be constructing the to-send list & to-get-states lists, and then separately getting all states
-        // after we have gotten all entities? If the CPU can focus on only processing data in session.DataMemory without
-        // having to access miscellaneous component info, maybe it will be faster?
-        // Though for that to work I guess it also has to avoid accessing the metadata component's lifestage?
-
-        if (session.RequestedFull)
+        session.ToSend!.Add(index);
+        if (state != null)
         {
-            var state = GetFullEntityState(session.Session, uid, meta, _detailPvs ? session : null);
-            session.States.Add(state);
-            return true;
+            if (session.RequestedFull || entered || !state.Empty)
+                session.States.Add(state);
+            else
+                ReturnEntityState(state);
         }
-
-        if (entered)
-        {
-            var state = GetEntityState(session.Session, uid, data.EntityLastAcked, meta, _detailPvs ? session : null);
-            session.States.Add(state);
-            return true;
-        }
-
-        if (meta.EntityLastModifiedTick <= fromTick)
-            return true;
-
-        var entState = GetEntityState(session.Session, uid, fromTick , meta, _detailPvs ? session : null);
-
-        if (!entState.Empty)
-            session.States.Add(entState);
-        else
-            ReturnEntityState(entState);
-
         return true;
     }
 
@@ -216,6 +237,13 @@ internal sealed partial class PvsSystem
                       || data.EntityLastAcked == GameTick.Zero
                       || data.EntityLastAcked < fromTick // this entity was not in the last acked state.
                       || data.LastLeftView >= fromTick; // entity left and re-entered sometime after the last acked tick
+
+        if (entering && budget.EntryBytesLimit > 0
+            && (budget.EntryBytesExhausted || budget.EntryBytes >= budget.EntryBytesLimit))
+        {
+            budget.EntryBytesExhausted = true;
+            return (entering, true);
+        }
 
         // If the entity is entering, but we already sent this entering entity in the last message, we won't add it to
         // the budget. Chances are the packet will arrive in a nice and orderly fashion, and the client will stick to

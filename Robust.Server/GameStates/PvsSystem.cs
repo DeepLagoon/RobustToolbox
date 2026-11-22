@@ -300,6 +300,7 @@ internal sealed partial class PvsSystem : EntitySystem
         WaitLeaveTask();
         session.LastReceivedAck = _gameTiming.CurTick;
         session.RequestedFull = true;
+        session.FullResyncTick = _gameTiming.CurTick;
         ClearSendHistory(session);
         ClearPlayerPvsData(session);
     }
@@ -350,6 +351,8 @@ internal sealed partial class PvsSystem : EntitySystem
             session.Budget.NewLimit= CVars.NetPVSEntityBudget.DefaultValue;
             session.Budget.EnterLimit = CVars.NetPVSEntityEnterBudget.DefaultValue;
         }
+
+        session.Budget.EntryBytesLimit = EntryStateByteBudget;
 
         // Process all PVS overrides.
         AddAllOverrides(session);

@@ -87,6 +87,12 @@ internal sealed class PvsSession(ICommonSession session, ResizableMemoryRegion<P
     public bool RequestedFull = false;
 
     /// <summary>
+    /// Preserve explicit full-state intent for entries deferred beyond the first resync packet.
+    /// Cleared per entity by its real ACK, rather than by sending the first packet.
+    /// </summary>
+    public GameTick FullResyncTick;
+
+    /// <summary>
     /// The earliest time the client may request another full state.
     /// </summary>
     public TimeSpan FullStateRequestCooldownEnd;
@@ -194,6 +200,9 @@ internal struct PvsData
     /// present in that state.
     /// </summary>
     public GameTick EntityLastAcked;
+
+    /// <summary>Uses the remaining four padding bytes; deferring an entry must not defer it forever.</summary>
+    public GameTick ByteDeferredTick;
 }
 
 /// <summary>
@@ -275,6 +284,9 @@ internal struct PvsBudget
 {
     public int NewLimit;
     public int EnterLimit;
+    public int EntryBytesLimit;
+    public long EntryBytes;
+    public bool EntryBytesExhausted;
     public int DirtyCount;
     public int EnterCount;
     public int NewCount;
