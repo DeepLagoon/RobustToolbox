@@ -15,6 +15,7 @@ internal sealed class PvsDeletionHistory
     private int _first;
 
     public int Count => _entries.Count - _first;
+    public int Capacity => _entries.Capacity;
 
     public void Add(NetEntity entity, GameTick tick)
     {

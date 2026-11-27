@@ -28,6 +28,7 @@ namespace Robust.Server.GameStates;
 
 internal sealed partial class PvsSystem : EntitySystem
 {
+    [Dependency] private Diagnostics.ServerMemoryDiagnostics _memoryDiagnostics = default!;
     [Dependency] private IConfigurationManager _configManager = default!;
     [Dependency] private IServerEntityNetworkManager _netEntMan = default!;
     [Dependency] private IPlayerManager _playerManager = default!;
@@ -118,6 +119,7 @@ internal sealed partial class PvsSystem : EntitySystem
 
     public override void Initialize()
     {
+        _memoryDiagnostics.CollectCounters += CollectMemoryCounters;
         base.Initialize();
 
         if (Marshal.SizeOf<PvsMetadata>() != Marshal.SizeOf<PvsData>())
@@ -162,6 +164,7 @@ internal sealed partial class PvsSystem : EntitySystem
 
     public override void Shutdown()
     {
+        _memoryDiagnostics.CollectCounters -= CollectMemoryCounters;
         base.Shutdown();
 
         _playerManager.PlayerStatusChanged -= OnPlayerStatusChanged;

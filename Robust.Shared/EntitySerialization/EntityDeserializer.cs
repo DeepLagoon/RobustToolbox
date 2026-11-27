@@ -110,6 +110,10 @@ public sealed partial class EntityDeserializer :
 
     private readonly Dictionary<string, MappingDataNode> _components = new();
     public EntData? CurrentReadingEntity;
+    /// <summary>Per-entity clock epoch used only by opt-in incremental live-snapshot loading.</summary>
+    public TimeSpan? CurrentReadingTime { get; private set; }
+    private bool _preserveReadPauseTimes;
+    private readonly Dictionary<EntityUid, TimeSpan> _readPauseTimes = new();
     public string? CurrentComponent;
     private readonly EntityQuery<MapComponent> _mapQuery;
     private readonly EntityQuery<MapGridComponent> _gridQuery;
@@ -589,6 +593,12 @@ public sealed partial class EntityDeserializer :
             {
 #endif
                 CurrentReadingEntity = data;
+                if (_preserveReadPauseTimes && data.PostInit)
+                {
+                    CurrentReadingTime = Timing.CurTime;
+                    _readPauseTimes[entity] = Timing.CurTime;
+                }
+                else CurrentReadingTime = null;
                 LoadEntity(entity, _metaQuery.Comp(entity), data.Components, data.MissingComponents);
 #if EXCEPTION_TOLERANCE
             }
@@ -602,6 +612,7 @@ public sealed partial class EntityDeserializer :
         }
 
         CurrentReadingEntity = null;
+        CurrentReadingTime = null;
         _log.Debug($"Loaded {Entities.Count} entities in {_stopwatch.Elapsed}");
     }
 
@@ -988,7 +999,8 @@ public sealed partial class EntityDeserializer :
         foreach (var uid in SortedEntities)
         {
             var metadata = _metaQuery.GetComponent(uid);
-            if (loadingPause) metadata.PauseTime = Timing.CurTime;
+            if (loadingPause)
+                metadata.PauseTime = _readPauseTimes.TryGetValue(uid, out var readAt) ? readAt : Timing.CurTime;
             StartupEntity(uid, metadata);
             yield return null;
         }

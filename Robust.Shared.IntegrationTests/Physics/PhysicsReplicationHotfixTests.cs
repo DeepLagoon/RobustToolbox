@@ -19,6 +19,31 @@ namespace Robust.UnitTesting.Shared.Physics;
 [TestFixture]
 public sealed class PhysicsReplicationHotfixTests
 {
+    [TestCase(true)]
+    [TestCase(false)]
+    public void ReenteringJointEndUsesTheExistingJointInstance(bool missingA)
+    {
+        var sim = RobustServerSimulation.NewSimulation().InitializeInstance();
+        var entities = sim.Resolve<IEntityManager>();
+        var map = sim.CreateMap();
+        var a = entities.SpawnEntity(null, new MapCoordinates(Vector2.Zero, map.MapId));
+        var b = entities.SpawnEntity(null, new MapCoordinates(Vector2.One, map.MapId));
+        entities.AddComponent<PhysicsComponent>(a);
+        entities.AddComponent<PhysicsComponent>(b);
+        var joints = entities.System<SharedJointSystem>();
+        var original = joints.CreateWeldJoint(a, b, "reentry");
+        var aJoints = entities.GetComponent<JointComponent>(a);
+        var bJoints = entities.GetComponent<JointComponent>(b);
+        (missingA ? aJoints : bJoints).Joints.Remove("reentry");
+
+        joints.CreateWeldJoint(a, b, "reentry");
+        Assert.That(aJoints.Joints["reentry"], Is.SameAs(original));
+        Assert.That(bJoints.Joints["reentry"], Is.SameAs(original));
+        joints.RemoveJoint(original);
+        Assert.That(aJoints.Joints, Is.Empty);
+        Assert.That(bJoints.Joints, Is.Empty);
+    }
+
     [TestCase(false)]
     [TestCase(true)]
     public void RestingBodyOnDistantRotatedGridDoesNotDriftOrDirty(bool offsetCenter)

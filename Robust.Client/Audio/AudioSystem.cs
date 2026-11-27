@@ -242,17 +242,20 @@ public sealed partial class AudioSystem : SharedAudioSystem
     private void SetupSource(Entity<AudioComponent> entity, AudioResource audioResource, TimeSpan? length = null)
     {
         var component = entity.Comp;
+        if (component.Loaded)
+            ReleaseAudioSource(entity.Owner, component);
         length ??= GetAudioLength(component.FileName);
 
         // If audio came into range then start playback at the correct position.
         var offset = CalculateAudioPosition(entity, (float) length.Value.TotalSeconds);
 
-        if (TryAudioLimit(component.FileName))
+        if (TryAudioLimit(entity.Owner, component.FileName))
         {
             var newSource = _audio.CreateAudioSource(audioResource);
 
             if (newSource == null)
             {
+                RemoveAudioLimit(entity.Owner);
                 Log.Error($"Error creating audio source for {audioResource}");
                 DebugTools.Assert(false);
             }
@@ -291,9 +294,22 @@ public sealed partial class AudioSystem : SharedAudioSystem
     private void OnAudioShutdown(EntityUid uid, AudioComponent component, ComponentShutdown args)
     {
         // Breaks with prediction?
-        component.Source.Dispose();
+        ReleaseAudioSource(uid, component);
+    }
 
-        RemoveAudioLimit(component.FileName);
+    private void ReleaseAudioSource(EntityUid uid, AudioComponent component)
+    {
+        try
+        {
+            component.Source.Dispose();
+        }
+        finally
+        {
+            component.Source = new DummyAudioSource();
+            component.Loaded = false;
+            component.Started = false;
+            RemoveAudioLimit(uid);
+        }
     }
 
     private void OnAudioAttenuation(int obj)

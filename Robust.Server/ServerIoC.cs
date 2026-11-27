@@ -70,6 +70,7 @@ namespace Robust.Server
             deps.Register<IServerEntityManager, ServerEntityManager>();
             deps.Register<IServerGameStateManager, ServerGameStateManager>();
             deps.Register<ServerTickTiming>();
+            deps.Register<Diagnostics.ServerMemoryDiagnostics>();
             deps.Register<IReplayRecordingManager, ReplayRecordingManager>();
             deps.Register<IReplayRecordingManagerInternal, ReplayRecordingManager>();
             deps.Register<IServerReplayRecordingManager, ReplayRecordingManager>();

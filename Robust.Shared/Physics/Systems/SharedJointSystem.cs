@@ -51,8 +51,9 @@ public abstract partial class SharedJointSystem : EntitySystem
 
     private void OnJointInit(EntityUid uid, JointComponent component, ComponentInit args)
     {
-        foreach (var (id, joint) in component.Joints)
+        foreach (var (id, initialJoint) in component.Joints)
         {
+            var joint = initialJoint;
             var other = uid == joint.BodyAUid ? joint.BodyBUid : joint.BodyAUid;
 
             // Client may not yet know about the other entity.
@@ -69,6 +70,13 @@ public abstract partial class SharedJointSystem : EntitySystem
                 else
                     InitJoint(joint, bodyA, bodyB, otherComp, component, ignoreExisting: true);
                 continue;
+            }
+
+            var existing = otherComp.Joints[id];
+            if (existing.BodyAUid == joint.BodyAUid && existing.BodyBUid == joint.BodyBUid)
+            {
+                joint = existing;
+                component.Joints[id] = existing;
             }
 
             _physics.WakeBody(joint.BodyAUid, body: bodyA);
@@ -171,10 +179,13 @@ public abstract partial class SharedJointSystem : EntitySystem
             if (jointsB.TryGetValue(joint.ID, out var value))
             {
                 DebugTools.Assert(value.BodyAUid == aUid);
+                // Both components can deserialize separate instances of the same joint.
+                // The solver must see one shared object, including after a PVS re-entry.
+                jointsB[joint.ID] = existing;
                 return;
             }
 
-            Log.Error($"While adding joint {joint.ID} to entity {ToPrettyString(bUid)}, the joint already existed for the connected entity {ToPrettyString(aUid)}.");
+            joint = existing;
         }
         else if (!ignoreExisting && jointsB.TryGetValue(joint.ID, out existing))
         {
@@ -184,7 +195,9 @@ public abstract partial class SharedJointSystem : EntitySystem
                 return;
             }
 
-            Log.Error($"While adding joint {joint.ID} to entity {ToPrettyString(aUid)}, the joint already existed for the connected entity {ToPrettyString(bUid)}.");
+            // The other end arrived first. Restore the missing reference to its
+            // existing joint instead of connecting the two bodies to different instances.
+            joint = existing;
         }
 
         jointsA.TryAdd(joint.ID, joint);

@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "isRoot": true,
+  "tools": {
+    "dotnet-trace": { "version": "10.0.750501", "commands": ["dotnet-trace"] },
+    "dotnet-dump": { "version": "10.0.750501", "commands": ["dotnet-dump"] },
+    "dotnet-gcdump": { "version": "10.0.750501", "commands": ["dotnet-gcdump"] }
+  }
+}

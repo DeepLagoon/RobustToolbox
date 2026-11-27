@@ -650,6 +650,14 @@ public sealed partial class EntitySerializer : ISerializationContext,
                 continue;
 
             CurrentComponent = reg.Name;
+            if (_componentOverrides.Remove((uid, reg.Name), out var prepared))
+            {
+                // Prepared nodes contain all fields and transfer ownership here.
+                // Prototype subtraction would recursively copy a large chunk tree.
+                prepared.InsertAt(0, "type", new ValueDataNode(reg.Name));
+                components.Add(prepared);
+                continue;
+            }
             MappingDataNode? compMapping;
             MappingDataNode? protoMapping = null;
             if (cache != null && cache.TryGetValue(reg.Name, out protoMapping))

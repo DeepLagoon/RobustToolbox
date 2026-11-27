@@ -193,6 +193,7 @@ namespace Robust.UnitTesting.Server
 
             //Tier 1: System
             container.Register<ILogManager, LogManager>();
+            container.Register<Robust.Server.Diagnostics.ServerMemoryDiagnostics>();
             container.Register<IRuntimeLog, RuntimeLog>();
             container.Register<IConfigurationManager, ServerNetConfigurationManager>();
             container.Register<INetConfigurationManager, ServerNetConfigurationManager>();

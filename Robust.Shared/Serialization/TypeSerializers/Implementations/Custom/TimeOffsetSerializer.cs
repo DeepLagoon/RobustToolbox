@@ -36,14 +36,15 @@ public sealed class TimeOffsetSerializer : ITypeSerializer<TimeSpan, ValueDataNo
             return TimeSpan.Zero;
 
         var timing = ctx.Timing;
+        var readTime = ctx.CurrentReadingTime ?? timing.CurTime;
         var seconds = double.Parse(node.Value, CultureInfo.InvariantCulture);
         var time = TimeSpan.FromSeconds(seconds);
         
         // Checks if adding time and curTime will overflow.
-        if(time > TimeSpan.MaxValue - timing.CurTime)
+        if(time > TimeSpan.MaxValue - readTime)
             return TimeSpan.MaxValue;
         
-        return time + timing.CurTime;
+        return time + readTime;
     }
 
     public ValidationNode Validate(ISerializationManager serializationManager, ValueDataNode node,

@@ -83,6 +83,7 @@ namespace Robust.Server
         [Dependency] private ITimerManager _timerManager = default!;
         [Dependency] private IServerGameStateManager _stateManager = default!;
         [Dependency] private ServerTickTiming _tickTiming = default!;
+        [Dependency] private Diagnostics.ServerMemoryDiagnostics _memoryDiagnostics = default!;
         [Dependency] private IServerNetManager _network = default!;
         [Dependency] private ISystemConsoleManager _systemConsole = default!;
         [Dependency] private ITaskManager _taskManager = default!;
@@ -555,6 +556,8 @@ namespace Robust.Server
             _uptimeStopwatch.Start();
 
             _tickTiming.Initialize(_log.GetSawmill("srv.tick_timing"), _entityManager.ComponentFactory);
+            _memoryDiagnostics.Initialize(_config, _log.GetSawmill("srv.memory"), _resources.UserData.RootDir);
+            _memoryDiagnostics.CollectCounters += CollectMemoryCounters;
             _tickTiming.SetContextSource(() => FormattableString.Invariant(
                 $"entities_end={_entityManager.EntityCount} deletion_queue_end={((EntityManager)_entityManager).QueuedDeletionCount} maps_registry_end={_entityManager.Count<Robust.Shared.Map.Components.MapComponent>()} grids_registry_end={_entityManager.Count<Robust.Shared.Map.Components.MapGridComponent>()} physics_registry_end={_entityManager.Count<Robust.Shared.Physics.Components.PhysicsComponent>()} audio_registry_end={_entityManager.Count<Robust.Shared.Audio.Components.AudioComponent>()} timed_despawn_registry_end={_entityManager.Count<Robust.Shared.Spawners.TimedDespawnComponent>()}"));
             _config.OnValueChanged(ServerTickTiming.LogEnabled, enabled =>
@@ -688,6 +691,7 @@ namespace Robust.Server
         // called right before main loop returns, do all saving/cleanup in here
         public void Cleanup()
         {
+            _memoryDiagnostics.Shutdown();
             _replay.Shutdown();
 
             _modLoader.Shutdown();
@@ -742,6 +746,7 @@ namespace Robust.Server
 
         private void Update(FrameEventArgs frameEventArgs)
         {
+            _memoryDiagnostics.Update(_time.CurTick.Value);
             if (!_tickTiming.Enabled)
             {
                 UpdateTick(frameEventArgs, null);

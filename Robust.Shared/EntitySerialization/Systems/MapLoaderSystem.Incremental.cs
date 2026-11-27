@@ -22,7 +22,13 @@ public sealed partial class MapLoaderSystem
     /// The caller owns cancellation cleanup of <see cref="IncrementalGridLoad.Entities"/>.
     /// </summary>
     public IncrementalGridLoad BeginIncrementalGridLoad(MapId stagingMap, ResPath file,
-        DeserializationOptions? options = null) => new(this, stagingMap, file, options ?? DeserializationOptions.Default);
+        DeserializationOptions? options = null, bool allowPostMapInit = false)
+        => new(this, stagingMap, file, options ?? DeserializationOptions.Default, allowPostMapInit);
+
+    /// <summary>Load a private persisted snapshot without mounting its data directory into content VFS.</summary>
+    public IncrementalGridLoad BeginIncrementalGridLoad(MapId stagingMap, Func<TextReader> openReader,
+        DeserializationOptions? options = null, bool allowPostMapInit = false)
+        => new(this, stagingMap, default, options ?? DeserializationOptions.Default, allowPostMapInit, openReader);
 
     public sealed class IncrementalGridLoad : IDisposable
     {
@@ -30,6 +36,8 @@ public sealed partial class MapLoaderSystem
         private readonly MapId _map;
         private readonly ResPath _file;
         private readonly DeserializationOptions _options;
+        private readonly bool _allowPostMapInit;
+        private readonly Func<TextReader>? _openReader;
         private readonly IEnumerator<GridLoadPhase> _steps;
         private EntityDeserializer? _deserializer;
         private readonly long _started = Clock.GetTimestamp();
@@ -48,7 +56,8 @@ public sealed partial class MapLoaderSystem
         public double CpuMilliseconds => _phaseTicks.Sum() * 1000.0 / Clock.Frequency;
         public TimeSpan GetPhaseTime(GridLoadPhase phase) => TimeSpan.FromSeconds((double) _phaseTicks[(int) phase] / Clock.Frequency);
 
-        internal IncrementalGridLoad(MapLoaderSystem loader, MapId map, ResPath file, DeserializationOptions options)
+        internal IncrementalGridLoad(MapLoaderSystem loader, MapId map, ResPath file, DeserializationOptions options,
+            bool allowPostMapInit, Func<TextReader>? openReader = null)
         {
             if (!loader._mapSystem.MapExists(map) || !loader._mapSystem.IsPaused(map) || loader._mapSystem.IsInitialized(map))
                 throw new ArgumentException("Incremental grid loads require a private paused pre-mapinit staging map.");
@@ -56,6 +65,8 @@ public sealed partial class MapLoaderSystem
             _map = map;
             _file = file;
             _options = options;
+            _allowPostMapInit = allowPostMapInit;
+            _openReader = openReader;
             _steps = Load().GetEnumerator();
         }
 
@@ -91,8 +102,15 @@ public sealed partial class MapLoaderSystem
 
         private IEnumerable<GridLoadPhase> Load()
         {
-            if (!_loader.TryGetReader(_file.ToRootedPath(), out var reader))
-                yield break;
+            TextReader reader;
+            if (_openReader != null)
+                reader = _openReader();
+            else
+            {
+                if (!_loader.TryGetReader(_file.ToRootedPath(), out var fileReader))
+                    yield break;
+                reader = fileReader;
+            }
             // Resource selection/opening is on the game thread; the worker owns only this
             // stream and its isolated YAML document, never ECS or prototype services.
             var read = Task.Run(() =>
@@ -115,13 +133,13 @@ public sealed partial class MapLoaderSystem
             if (!_deserializer.TryProcessData()) yield break;
             // Saved live entities have offset clocks and must retain the existing synchronous
             // contract. No entities have been allocated when this fallback is requested.
-            if (_deserializer.YamlEntities.Values.Any(e => e.PostInit))
+            if (!_allowPostMapInit && _deserializer.YamlEntities.Values.Any(e => e.PostInit))
             {
                 RequiresSynchronousLoad = true;
                 yield break;
             }
             yield return GridLoadPhase.Prepare;
-            foreach (var phase in _deserializer.CreateEntitySteps()) yield return phase;
+            foreach (var phase in _deserializer.CreateEntitySteps(_allowPostMapInit)) yield return phase;
             if (_deserializer.Result.Category != FileCategory.Grid || _deserializer.Result.Grids.Count != 1)
                 throw new InvalidDataException($"{_file} is not a single-grid file.");
             var merged = new HashSet<EntityUid>();
