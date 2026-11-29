@@ -135,6 +135,10 @@ internal sealed partial class PvsSystem
     private bool TryAddEntityState(PvsSession session, EntityUid uid, MetaDataComponent meta,
         PvsIndex index, GameTick modified, GameTick fromTick)
     {
+        // An incremental loader can attach an allocation before component startup.
+        // It must not enter the client's known set until initialization completes.
+        if (meta.EntityLifeStage < EntityLifeStage.Initialized)
+            return false;
         ref var data = ref session.DataMemory.GetRef(index.Index);
         if (data.LastSeen == _gameTiming.CurTick)
             return true;
@@ -184,9 +188,7 @@ internal sealed partial class PvsSystem
             long bytes;
             try
             {
-                using var stream = RobustMemoryManager.GetMemoryStream();
-                _serializer.SerializeDirect(stream, state);
-                bytes = stream.Length;
+                bytes = PvsStateSizeCounter.Measure(_serializer, state);
             }
             catch
             {

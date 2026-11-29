@@ -38,7 +38,7 @@ namespace Robust.Shared.GameObjects
                     }
                 }
 
-                var eventTable = EntCollectOrdered(uid, eventType, found);
+                var eventTable = EntCollectOrdered(uid, eventType, subs.Id, found);
                 var version = eventTable?.Version ?? 0;
                 var handlers = CollectionsMarshal.AsSpan(found);
                 handlers.Sort(CompareOrderedDispatch);

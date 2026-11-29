@@ -20,8 +20,7 @@ internal sealed partial class PvsSystem
     private readonly ObjectPool<List<PvsIndex>> _entDataListPool
         = new DefaultObjectPool<List<PvsIndex>>(new ListPolicy<PvsIndex>(), MaxVisPoolSize);
 
-    private readonly ObjectPool<List<ComponentChange>> _componentChangeListPool
-        = new DefaultObjectPool<List<ComponentChange>>(new ListPolicy<ComponentChange>(), MaxVisPoolSize);
+    private readonly PvsComponentChangePool _componentChangeListPool = new();
 
     private readonly ObjectPool<HashSet<EntityUid>> _uidSetPool
         = new DefaultObjectPool<HashSet<EntityUid>>(new SetPolicy<EntityUid>(), MaxVisPoolSize);

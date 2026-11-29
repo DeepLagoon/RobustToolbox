@@ -411,6 +411,11 @@ public abstract partial class SharedPhysicsSystem
         var index = 0;
         var callbacksRan = false;
 
+        // Cross-grid pairs repeatedly use the same broadphase world transforms.
+        // Contact callbacks may move/reparent those grids, so invalidate before every callback.
+        Span<CachedPhysicsPose<Matrix3x2>> broadphasePoses =
+            stackalloc CachedPhysicsPose<Matrix3x2>[PhysicsPoseCacheSize];
+        broadphasePoses.Clear();
         var nextContact = _activeContacts.First?.Value;
         while (nextContact != null)
         {
@@ -433,6 +438,7 @@ public abstract partial class SharedPhysicsSystem
             if (!bodyA.CanCollide || !bodyB.CanCollide)
             {
                 callbacksRan = true;
+                broadphasePoses.Clear();
                 DestroyContact(contact);
                 continue;
             }
@@ -443,6 +449,7 @@ public abstract partial class SharedPhysicsSystem
             if (xformA.MapID == MapId.Nullspace || xformB.MapID == MapId.Nullspace)
             {
                 callbacksRan = true;
+                broadphasePoses.Clear();
                 DestroyContact(contact);
                 continue;
             }
@@ -463,12 +470,14 @@ public abstract partial class SharedPhysicsSystem
             if (needsFilter)
             {
                 // Filtering can raise PreventCollideEvent.
+                broadphasePoses.Clear();
                 callbacksRan = true;
                 if (!ShouldCollide(fixtureA, fixtureB) ||
                     !ShouldCollideSlow(uidA, uidB, bodyA, bodyB, fixtureA, fixtureB, xformA, xformB) ||
                     !ShouldCollideJoints(uidA, uidB))
                 {
                     callbacksRan = true;
+                    broadphasePoses.Clear();
                     DestroyContact(contact);
                     continue;
                 }
@@ -482,6 +491,7 @@ public abstract partial class SharedPhysicsSystem
             if (xformA.MapUid == null || xformA.MapUid != xformB.MapUid)
             {
                 callbacksRan = true;
+                broadphasePoses.Clear();
                 DestroyContact(contact);
                 continue;
             }
@@ -495,6 +505,7 @@ public abstract partial class SharedPhysicsSystem
                 if (!gridABounds.Intersects(gridBBounds))
                 {
                     callbacksRan = true;
+                    broadphasePoses.Clear();
                     DestroyContact(contact);
                 }
                 else
@@ -516,6 +527,7 @@ public abstract partial class SharedPhysicsSystem
             {
                 Log.Error($"Found invalid contact index of {indexA} on {contact.FixtureAId} / {ToPrettyString(uidA)}, expected {proxiesA.Length}");
                 callbacksRan = true;
+                broadphasePoses.Clear();
                 DestroyContact(contact);
                 continue;
             }
@@ -525,6 +537,7 @@ public abstract partial class SharedPhysicsSystem
             {
                 Log.Error($"Found invalid contact index of {indexB} on {contact.FixtureBId} / {ToPrettyString(uidB)}, expected {proxiesB.Length}");
                 callbacksRan = true;
+                broadphasePoses.Clear();
                 DestroyContact(contact);
                 continue;
             }
@@ -546,8 +559,8 @@ public abstract partial class SharedPhysicsSystem
                     // Instead of transforming both boxes (which enlarges both aabbs), maybe just transform one box.
                     // I.e. use (matrixA * invMatrixB).TransformBox(). Or (invMatrixB * matrixA), whichever is correct.
                     // Alternatively, maybe just directly construct the relative transform matrix?
-                    var proxyAWorldAABB = _transform.GetWorldMatrix(XformQuery.GetComponent(broadphaseA.Uid)).TransformBox(proxyA.AABB);
-                    var proxyBWorldAABB = _transform.GetWorldMatrix(XformQuery.GetComponent(broadphaseB.Uid)).TransformBox(proxyB.AABB);
+                    var proxyAWorldAABB = GetContactBroadphaseMatrix(broadphaseA.Uid, broadphasePoses).TransformBox(proxyA.AABB);
+                    var proxyBWorldAABB = GetContactBroadphaseMatrix(broadphaseB.Uid, broadphasePoses).TransformBox(proxyB.AABB);
                     overlap = proxyAWorldAABB.Intersects(proxyBWorldAABB);
                 }
             }
@@ -556,6 +569,7 @@ public abstract partial class SharedPhysicsSystem
             if (!overlap)
             {
                 callbacksRan = true;
+                broadphasePoses.Clear();
                 DestroyContact(contact);
                 continue;
             }
@@ -607,6 +621,19 @@ public abstract partial class SharedPhysicsSystem
         ArrayPool<FixedArray4<Vector2>>.Shared.Return(worldPoints);
         diagnostic?.Invoke("contacts.content_events", System.Diagnostics.Stopwatch.GetTimestamp() - started, eventContacts);
         return callbacksRan;
+    }
+
+    // Allows controlled engine benchmarks to compare the equivalent uncached path.
+    internal bool CacheContactBroadphaseTransforms = true;
+
+    private Matrix3x2 GetContactBroadphaseMatrix(EntityUid uid, Span<CachedPhysicsPose<Matrix3x2>> poses)
+    {
+        if (!CacheContactBroadphaseTransforms)
+            return _transform.GetWorldMatrix(XformQuery.GetComponent(uid));
+        ref var cached = ref poses[uid.Id & (PhysicsPoseCacheSize - 1)];
+        if (cached.Entity != uid || uid == EntityUid.Invalid)
+            cached = new(uid, _transform.GetWorldMatrix(XformQuery.GetComponent(uid)));
+        return cached.Value;
     }
 
     private static bool HasAwakeContactBody(PhysicsComponent bodyA, PhysicsComponent bodyB)

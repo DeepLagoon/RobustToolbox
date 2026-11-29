@@ -31,12 +31,14 @@ namespace Robust.Server.GameStates
                 _dirtyEntities[i] = new HashSet<EntityUid>(32);
             }
             EntityManager.EntityAdded += OnEntityAdd;
+            EntityManager.EntityInitialized += OnEntityNetworkReady;
             EntityManager.EntityDirtied += OnEntityDirty;
         }
 
         private void ShutdownDirty()
         {
             EntityManager.EntityAdded -= OnEntityAdd;
+            EntityManager.EntityInitialized -= OnEntityNetworkReady;
             EntityManager.EntityDirtied -= OnEntityDirty;
         }
 
@@ -45,6 +47,17 @@ namespace Robust.Server.GameStates
             DebugTools.Assert(_currentIndex == _gameTiming.CurTick.Value % DirtyBufferSize ||
                 _gameTiming.GetType().Name == "IGameTimingProxy");// Look I have NFI how best to excuse this assert if the game timing isn't real (a Mock<IGameTiming>).
             _addEntities[_currentIndex].Add(e);
+        }
+
+        private void OnEntityNetworkReady(Entity<MetaDataComponent> entity)
+        {
+            if (entity.Comp.CreationTick == _gameTiming.CurTick)
+                return;
+            // Incremental map loads can leave an allocation uninitialized across
+            // several acknowledged ticks. Publish it as new when it becomes ready.
+            OnEntityAdd(entity);
+            _dirtyEntities[_currentIndex].Remove(entity);
+            EntityManager.Dirty(entity.Owner, entity.Comp, entity.Comp);
         }
 
         private void OnEntityDirty(Entity<MetaDataComponent> uid)

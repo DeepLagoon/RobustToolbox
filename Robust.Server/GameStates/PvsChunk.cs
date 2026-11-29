@@ -276,13 +276,14 @@ internal sealed class PvsChunk
 
     public void MarkDirty()
     {
-        if (Dirty)
-            return;
-
+        // Population can fail while Dirty is already true. Always release its partial
+        // metadata/transform references, both before retrying and when returning to the pool.
         Dirty = true;
         Contents.Clear();
         _nextChildSets.Clear();
         _childSets.Clear();
+        _lowPriorityChildren.Clear();
+        _anchoredChildren.Clear();
     }
 
     public void Wipe()

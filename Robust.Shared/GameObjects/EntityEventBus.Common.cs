@@ -77,7 +77,12 @@ internal sealed partial class EntityEventBus : IEventBus
         if (_subscriptionLock)
             throw new InvalidOperationException("Subscription locked.");
 
-        subs = _eventDataUnfrozen.GetOrNew(eventType);
+        if (!_eventDataUnfrozen.TryGetValue(eventType, out subs!))
+        {
+            // IDs are local to this bus and remain stable through unsubscribe/refreeze.
+            subs = new EventData(_eventDataUnfrozen.Count);
+            _eventDataUnfrozen.Add(eventType, subs);
+        }
 
         if (data == null)
             return;
@@ -92,8 +97,9 @@ internal sealed partial class EntityEventBus : IEventBus
     /// <summary>
     /// Information for a single event type handled by EventBus. Not specific to broadcast registrations.
     /// </summary>
-    private sealed class EventData
+    private sealed class EventData(int id)
     {
+        public readonly int Id = id;
         public bool IsOrdered;
         public bool OrderingUpToDate;
         public ValueList<BroadcastRegistration> BroadcastRegistrations;

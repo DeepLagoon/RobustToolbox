@@ -231,7 +231,7 @@ namespace Robust.Shared.GameObjects
                 return;
             }
 
-            EntDispatch(uid, type, ref unitRef);
+            EntDispatch(uid, type, subs.Id, ref unitRef);
 
             // we also broadcast it so the call site does not have to.
             if (broadcast)
@@ -417,7 +417,8 @@ namespace Robust.Shared.GameObjects
             if (!_eventSubsUnfrozen[compType.Value]!.TryAdd(eventType, reg))
                 throw new InvalidOperationException($"Duplicate Subscriptions for comp={compTypeObj}, event={eventType.Name}");
 
-            RegisterCommon(eventType, reg.Ordering, out _);
+            RegisterCommon(eventType, reg.Ordering, out var data);
+            reg.EventId = data.Id;
             _eventSubsInv.GetOrNew(eventType).Add(compType);
         }
 
@@ -441,7 +442,7 @@ namespace Robust.Shared.GameObjects
             eventTable.Version++;
             var compSubs = _eventSubs[compType.Value];
 
-            foreach (var evType in compSubs.Keys)
+            foreach (var subscription in compSubs.Values)
             {
                 if (eventTable.Free < 0)
                     GrowEventTable(eventTable);
@@ -450,7 +451,7 @@ namespace Robust.Shared.GameObjects
 
                 ref var indices = ref CollectionsMarshal.GetValueRefOrAddDefault(
                     eventTable.EventIndices,
-                    evType,
+                    subscription.EventId,
                     out var exists);
 
                 // Allocate linked list entry by popping free list.
@@ -503,9 +504,9 @@ namespace Robust.Shared.GameObjects
             eventTable.Version++;
             var compSubs = _eventSubs[compType.Value];
 
-            foreach (var evType in compSubs.Keys)
+            foreach (var subscription in compSubs.Values)
             {
-                ref var indices = ref CollectionsMarshal.GetValueRefOrNullRef(eventTable.EventIndices, evType);
+                ref var indices = ref CollectionsMarshal.GetValueRefOrNullRef(eventTable.EventIndices, subscription.EventId);
                 if (Unsafe.IsNullRef(ref indices))
                 {
                     DebugTools.Assert("This should not be possible. Were the events for this component never added?");
@@ -519,7 +520,7 @@ namespace Robust.Shared.GameObjects
                 {
                     // Last entry for this event type, remove from dict.
                     DebugTools.AssertEqual(entry.Next, -1);
-                    eventTable.EventIndices.Remove(evType);
+                    eventTable.EventIndices.Remove(subscription.EventId);
                 }
                 else
                 {
@@ -547,12 +548,12 @@ namespace Robust.Shared.GameObjects
 
         private readonly record struct EventTableDispatchEntry(CompIdx Component, int Entry);
 
-        private void EntDispatch(EntityUid euid, Type eventType, ref Unit args)
+        private void EntDispatch(EntityUid euid, Type eventType, int eventId, ref Unit args)
         {
             if (!_entEventTables.TryGetValue(euid, out var eventTable))
                 return;
 
-            if (!eventTable.EventIndices.TryGetValue(eventType, out var indices))
+            if (!eventTable.EventIndices.TryGetValue(eventId, out var indices))
                 return;
 
             DebugTools.Assert(indices.Count > 0);
@@ -644,12 +645,13 @@ namespace Robust.Shared.GameObjects
         private EventTable? EntCollectOrdered(
             EntityUid euid,
             Type eventType,
+            int eventId,
             List<OrderedEventDispatch> found)
         {
             if (!_entEventTables.TryGetValue(euid, out var eventTable))
                 return null;
 
-            if (!eventTable.EventIndices.TryGetValue(eventType, out var indices))
+            if (!eventTable.EventIndices.TryGetValue(eventId, out var indices))
                 return null;
 
             DebugTools.Assert(indices.Count > 0);
@@ -736,6 +738,7 @@ namespace Robust.Shared.GameObjects
             : OrderedRegistration(ordering)
         {
             public readonly DirectedEventHandler Handler = handler;
+            public int EventId;
 
             public void SetOrder(int order)
             {
@@ -752,7 +755,8 @@ namespace Robust.Shared.GameObjects
             // Free contains the first free linked list node, or -1 if there is none.
             // Free nodes form their own linked list.
             // ComponentList is the actual region of memory containing linked list nodes.
-            public readonly Dictionary<Type, (int Start, int Count)> EventIndices = new();
+            // Dense bus-local IDs make the backing entries reference-free for the GC.
+            public readonly Dictionary<int, EventTableIndices> EventIndices = new();
             public int Free;
             public int Version;
 #if DEBUG
@@ -765,6 +769,13 @@ namespace Robust.Shared.GameObjects
                 InitEventTableFreeList(ComponentLists, ComponentLists.Length, 0);
                 Free = 0;
             }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct EventTableIndices
+        {
+            public int Start;
+            public int Count;
         }
 
         internal struct EventTableListEntry

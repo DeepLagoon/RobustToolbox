@@ -210,6 +210,8 @@ internal sealed partial class PvsSystem
             var query = AllEntityQuery<MetaDataComponent>();
             while (query.MoveNext(out var uid, out var md))
             {
+                if (md.EntityLifeStage < EntityLifeStage.Initialized || md.EntityLifeStage >= EntityLifeStage.Terminating)
+                    continue;
                 DebugTools.Assert(md.EntityLifeStage >= EntityLifeStage.Initialized, $"Entity {ToPrettyString(uid)} has not been initialized");
                 DebugTools.Assert(md.EntityLifeStage < EntityLifeStage.Terminating, $"Entity {ToPrettyString(uid)} is/has been terminated");
                 if (md.EntityLastModifiedTick <= fromTick)
@@ -248,12 +250,18 @@ Transform last modified: {Transform(uid).LastModifiedTick}");
                     if (!toSend.Add(uid) || !_metaQuery.TryGetComponent(uid, out var md))
                         continue;
 
+                    if (md.EntityLifeStage < EntityLifeStage.Initialized || md.EntityLifeStage >= EntityLifeStage.Terminating)
+                        continue;
+
                     DebugTools.Assert(md.EntityLifeStage >= EntityLifeStage.Initialized, $"Entity {ToPrettyString(uid)} has not been initialized");
                     DebugTools.Assert(md.EntityLifeStage < EntityLifeStage.Terminating, $"Entity {ToPrettyString(uid)} is/has been terminated");
                     DebugTools.Assert(md.EntityLastModifiedTick >= md.CreationTick, $"Entity {ToPrettyString(uid)} last modified tick is less than creation tick");
                     DebugTools.Assert(md.EntityLastModifiedTick > fromTick, $"Entity {ToPrettyString(uid)} last modified tick is less than from tick");
 
-                    var state = GetEntityState(session, uid, fromTick, md, _detailPvs ? pvsSession : null);
+                    // A deferred allocation may predate the client's ACK without ever
+                    // having been sent. Include components loaded before that ACK too.
+                    var state = GetEntityState(session, uid, md.CreationTick <= fromTick ? GameTick.Zero : fromTick,
+                        md, _detailPvs ? pvsSession : null);
 
                     if (state.Empty)
                     {
@@ -274,6 +282,9 @@ Transform last modified: {Transform(uid).LastModifiedTick}");
                 {
                     DebugTools.Assert(!add.Contains(uid));
                     if (!toSend.Add(uid) || !_metaQuery.TryGetComponent(uid, out var md))
+                        continue;
+
+                    if (md.EntityLifeStage < EntityLifeStage.Initialized || md.EntityLifeStage >= EntityLifeStage.Terminating)
                         continue;
 
                     DebugTools.Assert(md.EntityLifeStage >= EntityLifeStage.Initialized, $"Entity {ToPrettyString(uid)} has not been initialized");

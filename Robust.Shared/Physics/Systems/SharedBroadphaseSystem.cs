@@ -391,6 +391,7 @@ namespace Robust.Shared.Physics.Systems
 
         private void FindPairs(
             FixtureProxy proxy,
+            TransformComponent xform,
             Box2 worldAABB,
             EntityUid broadphase,
             List<(FixtureProxy, FixtureProxy, PairFlag)> pairBuffer)
@@ -398,7 +399,7 @@ namespace Robust.Shared.Physics.Systems
             DebugTools.Assert(proxy.Body.CanCollide);
 
             // Broadphase can't intersect with entities on itself so skip.
-            if (proxy.Entity == broadphase || !_xformQuery.TryGetComponent(proxy.Entity, out var xform))
+            if (proxy.Entity == broadphase)
             {
                 return;
             }
@@ -634,35 +635,38 @@ namespace Robust.Shared.Physics.Systems
             public void Execute(int index)
             {
                 var proxy = MoveBuffer[index];
-                var broadphaseUid = XformQuery.GetComponent(proxy.Entity).Broadphase?.Uid;
+                // Reuse the transform already resolved for this proxy throughout its contact queries.
+                var xform = XformQuery.GetComponent(proxy.Entity);
+                var broadphaseUid = xform.Broadphase?.Uid;
                 var worldAABB = TransformSys.GetWorldMatrix(broadphaseUid!.Value).TransformBox(proxy.AABB);
 
-                var mapUid = XformQuery.GetComponent(proxy.Entity).MapUid ?? EntityUid.Invalid;
+                var mapUid = xform.MapUid ?? EntityUid.Invalid;
 
                 var broadphaseExpand = System.GetBroadphaseExpand(proxy.Body, FrameTime);
 
                 var proxyBody = proxy.Body;
                 DebugTools.Assert(!proxyBody.Deleted);
 
-                var state = (System, proxy, worldAABB, Pairs);
+                var state = (System, proxy, xform, worldAABB, Pairs);
 
                 // Get every broadphase we may be intersecting.
                 MapSys.FindGridsIntersecting(mapUid, worldAABB.Enlarged(broadphaseExpand), ref state,
                     static (EntityUid uid, MapGridComponent _, ref (
                         SharedBroadphaseSystem system,
                         FixtureProxy proxy,
+                        TransformComponent xform,
                         Box2 worldAABB,
                         List<(FixtureProxy, FixtureProxy, PairFlag)> pairBuffer) tuple) =>
                     {
                         ref var buffer = ref tuple.pairBuffer;
-                        tuple.system.FindPairs(tuple.proxy, tuple.worldAABB, uid, buffer);
+                        tuple.system.FindPairs(tuple.proxy, tuple.xform, tuple.worldAABB, uid, buffer);
                         return true;
                     },
                     approx: true,
                     includeMap: false);
 
                 // Struct ref moment, I have no idea what's fastest.
-                System.FindPairs(proxy, worldAABB, mapUid, Pairs);
+                System.FindPairs(proxy, xform, worldAABB, mapUid, Pairs);
             }
         }
 

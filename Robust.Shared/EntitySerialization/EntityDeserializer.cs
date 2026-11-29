@@ -1002,6 +1002,11 @@ public sealed partial class EntityDeserializer :
             if (loadingPause)
                 metadata.PauseTime = _readPauseTimes.TryGetValue(uid, out var readAt) ? readAt : Timing.CurTime;
             StartupEntity(uid, metadata);
+            // Incremental loads retain this deserializer throughout map-init.
+            // Network tick reset has consumed the component-name set; keeping the
+            // full YAML values alive any longer promotes temporary map data.
+            if (loadingPause && Entities.TryGetValue(uid, out var consumed))
+                consumed.Components?.Clear();
             yield return null;
         }
         _log.Debug($"Started up {Result.Entities.Count} entities in {_stopwatch.Elapsed}");
