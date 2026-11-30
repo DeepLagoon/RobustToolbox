@@ -2,6 +2,7 @@ using System.Linq;
 using System.Numerics;
 using System.Threading.Tasks;
 using NUnit.Framework;
+using Robust.Server.GameStates;
 using Robust.Shared;
 using Robust.Shared.GameObjects;
 using Robust.Shared.Map;
@@ -18,7 +19,7 @@ public sealed class PvsStableVisibilityTest : RobustIntegrationTest
         await using var pair = await StartConnectedPair(new() { Pool = false }, new() { Pool = false });
         var (client, server) = pair;
         await RunTicksSync(server, client, 10);
-        EntityUid map = default, first = default, second = default;
+        EntityUid map = default, first = default, second = default, player = default;
         NetEntity firstNet = default, secondNet = default;
         await server.WaitPost(() =>
         {
@@ -26,7 +27,7 @@ public sealed class PvsStableVisibilityTest : RobustIntegrationTest
             server.CfgMan.SetCVar(CVars.NetPvsAsync, asyncPvs);
             server.CfgMan.SetCVar(CVars.ThreadParallelCount, workers);
             map = server.System<SharedMapSystem>().CreateMap();
-            var player = server.EntMan.SpawnEntity(null, new EntityCoordinates(map, Vector2.Zero));
+            player = server.EntMan.SpawnEntity(null, new EntityCoordinates(map, Vector2.Zero));
             first = server.EntMan.SpawnEntity(null, new EntityCoordinates(map, Vector2.One));
             second = server.EntMan.SpawnEntity(null, new EntityCoordinates(map, new Vector2(100, 100)));
             firstNet = server.EntMan.GetNetEntity(first);
@@ -57,6 +58,34 @@ public sealed class PvsStableVisibilityTest : RobustIntegrationTest
                 Assert.That(metadata.Flags.HasFlag(MetaDataFlags.Detached), Is.False);
             });
         }
+
+        var near = Vector2.One * (PvsSystem.ChunkSize / 2);
+        await server.WaitPost(() =>
+        {
+            var transforms = server.System<SharedTransformSystem>();
+            transforms.SetCoordinates(first, new EntityCoordinates(map, near));
+            transforms.SetCoordinates(second, new EntityCoordinates(map, near + Vector2.UnitX * PvsSystem.ChunkSize));
+        });
+        // Cross the equal-distance line: chunk order changes while both objects remain visible.
+        foreach (var side in new[] { -.1f, .1f, -.1f, .1f })
+        {
+            var name = "reordered-" + side;
+            await server.WaitPost(() =>
+            {
+                server.System<SharedTransformSystem>().SetCoordinates(player,
+                    new EntityCoordinates(map, new Vector2(PvsSystem.ChunkSize + side, near.Y)));
+                server.System<MetaDataSystem>().SetEntityName(first, name);
+            });
+            await RunTicksSync(server, client, 10);
+            await client.WaitAssertion(() =>
+            {
+                Assert.That(client.MetaData(client.EntMan.GetEntity(firstNet)).Flags.HasFlag(MetaDataFlags.Detached), Is.False);
+                Assert.That(client.MetaData(client.EntMan.GetEntity(secondNet)).Flags.HasFlag(MetaDataFlags.Detached), Is.False);
+                Assert.That(client.MetaData(client.EntMan.GetEntity(firstNet)).EntityName, Is.EqualTo(name));
+            });
+        }
+        await server.WaitPost(() => server.System<SharedTransformSystem>().SetCoordinates(player,
+            new EntityCoordinates(map, Vector2.Zero)));
 
         async Task Swap(bool firstVisible)
         {

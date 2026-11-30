@@ -37,6 +37,9 @@ public sealed class PvsDeletionIsolationTest : RobustIntegrationTest
             for (var i = 0; i < ticks; i++)
             {
                 await server.WaitRunTicks(1);
+                // A manual tick completes before the asynchronous sender. Drain it before
+                // advancing receivers, without advancing simulation time or relaxing the lag checks.
+                await server.WaitPost(() => server.System<PvsSystem>().ProcessDisconnections());
                 await stalled.WaitRunTicks(1);
                 await healthy.WaitRunTicks(1);
             }

@@ -179,6 +179,7 @@ internal sealed partial class PvsSystem : EntitySystem
         ClearPvsData();
         ShutdownDirty();
         _getStateHandlers = null;
+        ClearComponentCandidates();
     }
 
     public override void Update(float frameTime)
@@ -219,7 +220,14 @@ internal sealed partial class PvsSystem : EntitySystem
         _pvsDiagnosticGeneration = timing?.CaptureGeneration ?? 0;
         _componentSampleSession = _detailPvs && timing!.DetailLevel >= 2 && _sessions.Length > 0
             ? (int)(_gameTiming.CurTick.Value % (uint)_sessions.Length) : -2;
-        SerializeStates();
+        try
+        {
+            SerializeStates();
+        }
+        finally
+        {
+            ClearComponentCandidates();
+        }
         timing?.Mark(ServerTickTiming.Phase.PvsSerialize);
 
         foreach (var uid in _toDelete)
@@ -362,10 +370,11 @@ internal sealed partial class PvsSystem : EntitySystem
         var toSend = session.ToSend!;
         session.ToSend = null;
 
-        // Identical index sequences cannot contain an entity that left visibility.
-        // Compare the contiguous histories instead of touching every session record again.
+        // Every accepted entity is unique and carries its previous LastSeen stamp.
+        // Counting the intersection during construction also handles reordered chunks.
         if (session.LastSent is { } previous &&
-            CollectionsMarshal.AsSpan(previous.PreviouslySent).SequenceEqual(CollectionsMarshal.AsSpan(toSend)))
+            session.LastSerializedTick != GameTick.Zero && session.LastSerializedTick == _gameTiming.CurTick - 1 &&
+            session.PreviousVisibleCount == previous.PreviouslySent.Count)
             session.LastSent = null;
 
         // Add the constructed list of visible entities to this client's history.
@@ -460,6 +469,7 @@ internal sealed partial class PvsSystem : EntitySystem
         {
             GetVisibleChunks();
             ProcessVisibleChunks();
+            PrepareComponentCandidates();
         }
         else
         {

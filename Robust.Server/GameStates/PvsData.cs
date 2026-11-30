@@ -54,6 +54,7 @@ internal sealed class PvsSession(ICommonSession session, ResizableMemoryRegion<P
     /// The list that is currently being prepared for sending.
     /// </summary>
     public List<PvsIndex>? ToSend;
+    public int PreviousVisibleCount;
 
     /// <summary>
     /// The <see cref="ToSend"/> list from the previous tick. Also caches the current tick that the PVS leave message

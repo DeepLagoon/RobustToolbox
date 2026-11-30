@@ -819,6 +819,13 @@ public sealed partial class EntityLookupSystem : EntitySystem
             return;
         }
 
+        if (xform.ParentUid == broadUid)
+        {
+            AddOrUpdateEntityTreeLocal(broadUid, broadphase, uid, xform,
+                xform.LocalPosition, xform.LocalRotation, recursive);
+            return;
+        }
+
         var (worldPos, worldRot) = _transform.GetWorldPositionRotation(xform);
         AddOrUpdateEntityTreeDown(
             broadUid,
@@ -841,15 +848,30 @@ public sealed partial class EntityLookupSystem : EntitySystem
         Angle worldRot,
         bool recursive = true)
     {
+        if (xform.Broadphase is { Valid: false })
+            return;
+
+        var relativePosition = Vector2.Transform(worldPos, broadphaseXform.InvLocalMatrix);
+        var relativeRotation = worldRot - broadphaseXform.LocalRotation;
+        AddOrUpdateEntityTreeLocal(broadUid, broadphase, uid, xform,
+            relativePosition, relativeRotation, recursive);
+    }
+
+    private void AddOrUpdateEntityTreeLocal(
+        EntityUid broadUid,
+        BroadphaseComponent broadphase,
+        EntityUid uid,
+        TransformComponent xform,
+        Vector2 relativePosition,
+        Angle relativeRotation,
+        bool recursive)
+    {
         if (xform.Broadphase != null && !xform.Broadphase.Value.IsValid())
         {
             // This entity was explicitly removed from lookup trees, possibly because it is in a container or has
             // been detached by the PVS system. Do nothing.
             return;
         }
-
-        var relativePosition = Vector2.Transform(worldPos, broadphaseXform.InvLocalMatrix);
-        var relativeRotation = worldRot - broadphaseXform.LocalRotation;
 
         if (!_physicsQuery.TryGetComponent(uid, out var body) || !body.CanCollide)
         {
@@ -871,16 +893,15 @@ public sealed partial class EntityLookupSystem : EntitySystem
             foreach (var child in xform._children)
             {
                 var childXform = _xformQuery.GetComponent(child);
-                var childWorldPos = worldRot.RotateVec(childXform.LocalPosition) + worldPos;
-                var childWorldRot = worldRot + childXform.LocalRotation;
-                AddOrUpdateEntityTreeDown(
+                var childPosition = relativeRotation.RotateVec(childXform.LocalPosition) + relativePosition;
+                var childRotation = relativeRotation + childXform.LocalRotation;
+                AddOrUpdateEntityTreeLocal(
                     broadUid,
                     broadphase,
-                    broadphaseXform,
                     child,
                     childXform,
-                    childWorldPos,
-                    childWorldRot,
+                    childPosition,
+                    childRotation,
                     recursive);
             }
 
@@ -893,16 +914,15 @@ public sealed partial class EntityLookupSystem : EntitySystem
                 continue;
 
             var childXform = _xformQuery.GetComponent(child);
-            var childWorldPos = worldRot.RotateVec(childXform.LocalPosition) + worldPos;
-            var childWorldRot = worldRot + childXform.LocalRotation;
-            AddOrUpdateEntityTreeDown(
+            var childPosition = relativeRotation.RotateVec(childXform.LocalPosition) + relativePosition;
+            var childRotation = relativeRotation + childXform.LocalRotation;
+            AddOrUpdateEntityTreeLocal(
                 broadUid,
                 broadphase,
-                broadphaseXform,
                 child,
                 childXform,
-                childWorldPos,
-                childWorldRot,
+                childPosition,
+                childRotation,
                 recursive);
         }
     }

@@ -160,6 +160,13 @@ namespace Robust.Shared.Serialization
             EndMeasureSerialize(stream, start, typeof(T));
         }
 
+        void IRobustSerializerInternal.SerializeDirectUntracked<T>(Stream stream, T toSerialize)
+        {
+            DebugTools.Assert(toSerialize == null || typeof(T) == toSerialize.GetType(),
+                "Object must be of exact type specified in the generic parameter.");
+            _serializer.SerializeDirect(stream, toSerialize);
+        }
+
         public T Deserialize<T>(Stream stream)
             => (T) Deserialize(stream);
 

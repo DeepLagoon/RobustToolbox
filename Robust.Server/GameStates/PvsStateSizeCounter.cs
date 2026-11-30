@@ -21,7 +21,10 @@ internal sealed class PvsStateSizeCounter : Stream
         counter._active = true;
         try
         {
-            serializer.SerializeDirect(counter, state);
+            if (serializer is IRobustSerializerInternal native)
+                native.SerializeDirectUntracked(counter, state);
+            else
+                serializer.SerializeDirect(counter, state);
             return counter.Length;
         }
         finally

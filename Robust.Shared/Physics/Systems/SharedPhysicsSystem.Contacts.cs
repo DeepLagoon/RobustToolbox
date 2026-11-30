@@ -263,15 +263,27 @@ public abstract partial class SharedPhysicsSystem
         // Broadphase has already done the faster check for collision mask / layers
         // so no point duplicating
 
-        DebugTools.Assert(!fixtureA.Contacts.ContainsKey(fixtureB),
-            $"{ToPrettyString(entB)} fixture {fixtureBId} was already in contact with {ToPrettyString(entA)} fixture {fixtureAId}");
-        DebugTools.Assert(!fixtureB.Contacts.ContainsKey(fixtureA),
-            $"{ToPrettyString(entA)} fixture {fixtureAId} was already in contact with {ToPrettyString(entB)} fixture {fixtureBId}");
         var xformA = entA.Comp2;
         var xformB = entB.Comp2;
 
+        // The broadphase buffers proxy pairs before registering contacts. Several child proxies, or
+        // callbacks while processing an earlier pair, can therefore produce an already registered pair.
+        if (fixtureA.Contacts.ContainsKey(fixtureB) || fixtureB.Contacts.ContainsKey(fixtureA) ||
+            !IsCurrentContactFixture(entA, fixtureAId, fixtureA, indexA) ||
+            !IsCurrentContactFixture(entB, fixtureBId, fixtureB, indexB) ||
+            xformA.MapUid == null || xformA.MapUid != xformB.MapUid || entA.Owner == entB.Owner)
+            return;
+
         // Does a joint override collision? Is at least one body dynamic?
         if (!ShouldCollideSlow(entA.Owner, entB.Owner, bodyA, bodyB, fixtureA, fixtureB, xformA, xformB))
+            return;
+
+        // PreventCollideEvent can create this contact, remove a fixture, or move a body to another map.
+        // Revalidate before taking a pooled contact or linking anything into the world/body lists.
+        if (fixtureA.Contacts.ContainsKey(fixtureB) || fixtureB.Contacts.ContainsKey(fixtureA) ||
+            !IsCurrentContactFixture(entA, fixtureAId, fixtureA, indexA) ||
+            !IsCurrentContactFixture(entB, fixtureBId, fixtureB, indexB) ||
+            xformA.MapUid == null || xformA.MapUid != xformB.MapUid)
             return;
 
         // Call the factory.
@@ -308,6 +320,15 @@ public abstract partial class SharedPhysicsSystem
         {
             WakeBody(entB.Owner, body: bodyB);
         }
+    }
+
+    private bool IsCurrentContactFixture(Entity<PhysicsComponent, TransformComponent> ent,
+        string fixtureId, Fixture fixture, int childIndex)
+    {
+        return !ent.Comp1.Deleted && ent.Comp1.CanCollide && !ent.Comp2.Deleted &&
+               childIndex >= 0 && childIndex < fixture.Shape.ChildCount &&
+               _fixturesQuery.TryComp(ent.Owner, out var fixtures) &&
+               fixtures.Fixtures.TryGetValue(fixtureId, out var current) && ReferenceEquals(current, fixture);
     }
 
     /// <summary>

@@ -78,6 +78,9 @@ namespace Robust.Shared.Serialization
     {
         Dictionary<Type, uint> GetTypeMap();
 
+        // Dry-run sizing uses the same codec without counting a second transmitted payload.
+        void SerializeDirectUntracked<T>(Stream stream, T toSerialize);
+
         long LargestObjectSerializedBytes { get; }
         Type? LargestObjectSerializedType { get; }
         long BytesSerialized { get; }

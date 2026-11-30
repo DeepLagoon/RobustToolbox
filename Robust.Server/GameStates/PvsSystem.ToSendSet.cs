@@ -78,6 +78,7 @@ internal sealed partial class PvsSystem
                 && meta.LifeStage < EntityLifeStage.Terminating
                 && CanReuseEntityVisibility(ref data, meta.LastModifiedTick, fromTick, previousTick, requestedFull))
             {
+                session.PreviousVisibleCount++;
                 data.LastSeen = currentTick;
                 toSend.Add(ent.Ptr);
                 continue;
@@ -184,6 +185,7 @@ internal sealed partial class PvsSystem
         // transform lookups, state construction or size serialization for each client/tick.
         if (CanReuseEntityVisibility(ref data, modified, fromTick, session.LastSerializedTick, session.RequestedFull))
         {
+            session.PreviousVisibleCount++;
             data.LastSeen = _gameTiming.CurTick;
             session.ToSend!.Add(index);
             return true;
@@ -244,6 +246,8 @@ internal sealed partial class PvsSystem
         }
 
         // Deferred entities must not enter send/ACK history. Their old per-entity baseline retains all changes.
+        if (data.LastSeen == session.LastSerializedTick)
+            session.PreviousVisibleCount++;
         data.LastSeen = _gameTiming.CurTick;
         session.ToSend!.Add(index);
         if (state != null)

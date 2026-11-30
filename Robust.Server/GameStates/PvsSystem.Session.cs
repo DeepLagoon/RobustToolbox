@@ -71,6 +71,7 @@ internal sealed partial class PvsSystem
 
     private void UpdateSession(PvsSession session)
     {
+        session.PreviousVisibleCount = 0;
         DebugTools.AssertEqual(session.LeftView.Count, 0);
         DebugTools.AssertEqual(session.LeftViewChunkEntities.Count, 0);
         DebugTools.AssertEqual(session.PlayerStates.Count, 0);

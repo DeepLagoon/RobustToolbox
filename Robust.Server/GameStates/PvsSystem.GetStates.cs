@@ -30,7 +30,7 @@ internal sealed partial class PvsSystem
         HashSet<ushort>? netComps = sendCompList ? GetNetComponentSet() : null;
         var stateEv = new ComponentGetState(player, fromTick);
 
-        foreach (var (netId, component) in meta.NetComponents)
+        foreach (var (netId, component) in StateComponents(entityUid, meta, fromTick, sendCompList))
         {
             DebugTools.Assert(component.NetSyncEnabled);
 

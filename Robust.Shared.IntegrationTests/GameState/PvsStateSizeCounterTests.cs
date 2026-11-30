@@ -48,6 +48,26 @@ internal sealed class PvsStateSizeCounterTests : OurRobustUnitTest
     }
 
     [Test]
+    public void DryRunDoesNotCountAsAnotherTransmittedPayload()
+    {
+        var stats = (IRobustSerializerInternal)_serializer;
+        var state = State(257);
+        using var payload = new MemoryStream();
+        _serializer.SerializeDirect(payload, state);
+        var objects = stats.ObjectsSerialized;
+        var bytes = stats.BytesSerialized;
+        Parallel.For(0, 120, _ =>
+            Assert.That(PvsStateSizeCounter.Measure(_serializer, state), Is.EqualTo(payload.Length)));
+        Assert.That(stats.ObjectsSerialized, Is.EqualTo(objects));
+        Assert.That(stats.BytesSerialized, Is.EqualTo(bytes));
+        using var next = new MemoryStream();
+        _serializer.SerializeDirect(next, state);
+        Assert.That(next.ToArray(), Is.EqualTo(payload.ToArray()));
+        Assert.That(stats.ObjectsSerialized, Is.EqualTo(objects + 1));
+        Assert.That(stats.BytesSerialized, Is.EqualTo(bytes + next.Length));
+    }
+
+    [Test]
     public void CounterSupportsSeekBackpatchAndSparseWrites()
     {
         using var expected = new MemoryStream();
