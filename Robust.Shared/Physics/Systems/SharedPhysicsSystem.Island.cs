@@ -343,6 +343,7 @@ public abstract partial class SharedPhysicsSystem
             ReturnIsland(island);
         }
 
+        _islands.Clear();
         Cleanup(frameTime);
         diagnostic?.Invoke("physics.cleanup", System.Diagnostics.Stopwatch.GetTimestamp() - started, 0);
     }
@@ -677,6 +678,7 @@ public abstract partial class SharedPhysicsSystem
         _islandBodies.Clear();
         _bodyStack.Clear();
         _awakeBodyList.Clear();
+        _islandJoints.Clear();
     }
 
     private void SolveIslands(float frameTime, float dtRatio, float invDt, bool prediction)

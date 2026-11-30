@@ -179,6 +179,14 @@ namespace Robust.Shared.Physics.Systems
             }, enlargedAABB, true);
         }
 
+        private void ClearContactScratch()
+        {
+            _gridMoveBuffer.Clear();
+            _gridSundriesMoveBuffer.Clear();
+            _contactJob.MoveBuffer.Clear();
+            _contactJob.Pairs.Clear();
+        }
+
         /// <summary>
         /// Go through every single created, moved, or touched proxy on the map and try to find any new contacts that should be created.
         /// </summary>
@@ -206,8 +214,12 @@ namespace Robust.Shared.Physics.Systems
             HandleGridCollisions(movedGrids);
 
             movedGrids.Clear();
+
             if (moveBuffer.Count == 0)
+            {
+                ClearContactScratch();
                 return;
+            }
 
             _contactJob.MoveBuffer.Clear();
 
@@ -246,6 +258,7 @@ namespace Robust.Shared.Physics.Systems
             }
 
             moveBuffer.Clear();
+            ClearContactScratch();
         }
 
         private void HandleGridCollisions(HashSet<EntityUid> movedGrids)

@@ -1,9 +1,10 @@
-﻿using System;
+using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using JetBrains.Annotations;
+using System.Diagnostics.CodeAnalysis;
 
 namespace Robust.Shared.Utility
 {
@@ -37,6 +38,12 @@ namespace Robust.Shared.Utility
         private void InitializedCheck()
         {
             if (_index == null) throw new NotSupportedException("UniqueIndexHkm instances must use the non-default constructor.");
+        }
+
+        public bool TryGetValues(TKey key,[NotNullWhen(true)] out HashSet<TValue>? values)
+        {
+            InitializedCheck();
+            return _index.TryGetValue(key, out values);
         }
 
         /// <inheritdoc />

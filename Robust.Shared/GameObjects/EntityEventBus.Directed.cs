@@ -474,13 +474,19 @@ namespace Robust.Shared.GameObjects
 
         private static void GrowEventTable(EventTable table)
         {
-            var newSize = table.ComponentLists.Length * 2;
-
             var oldArray = table.ComponentLists;
-            var newArray = GC.AllocateUninitializedArray<EventTableListEntry>(newSize);
+
+            var newSize = Math.Max(
+                EventTable.InitialListSize,
+                oldArray.Length * 2);
+
+            var newArray =
+                GC.AllocateUninitializedArray<EventTableListEntry>(newSize);
+
             Array.Copy(oldArray, newArray, oldArray.Length);
 
-            InitEventTableFreeList(newArray, newArray.Length, oldArray.Length);
+            InitEventTableFreeList(
+                newArray, newArray.Length, oldArray.Length);
 
             table.Free = oldArray.Length;
             table.ComponentLists = newArray;
@@ -748,7 +754,7 @@ namespace Robust.Shared.GameObjects
 
         internal sealed class EventTable
         {
-            private const int InitialListSize = 8;
+            internal const int InitialListSize = 8;
 
             // Event -> { Comp, Comp, ... } is stored in a simple linked list.
             // EventIndices contains indices into ComponentLists where linked list nodes start.
@@ -757,18 +763,13 @@ namespace Robust.Shared.GameObjects
             // ComponentList is the actual region of memory containing linked list nodes.
             // Dense bus-local IDs make the backing entries reference-free for the GC.
             public readonly Dictionary<int, EventTableIndices> EventIndices = new();
-            public int Free;
+            public int Free = -1;
             public int Version;
 #if DEBUG
             public int DirectedDispatchDepth;
 #endif
-            public EventTableListEntry[] ComponentLists = new EventTableListEntry[InitialListSize];
-
-            public EventTable()
-            {
-                InitEventTableFreeList(ComponentLists, ComponentLists.Length, 0);
-                Free = 0;
-            }
+            public EventTableListEntry[] ComponentLists =
+                Array.Empty<EventTableListEntry>();
         }
 
         [StructLayout(LayoutKind.Sequential)]

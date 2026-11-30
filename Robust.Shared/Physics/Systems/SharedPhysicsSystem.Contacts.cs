@@ -616,7 +616,7 @@ public abstract partial class SharedPhysicsSystem
             RunContactEvents(contactStatus, contact, worldPoints[i]);
         }
 
-        ArrayPool<Contact>.Shared.Return(contacts);
+        ArrayPool<Contact>.Shared.Return(contacts, clearArray: true);
         ArrayPool<ContactStatus>.Shared.Return(status);
         ArrayPool<FixedArray4<Vector2>>.Shared.Return(worldPoints);
         diagnostic?.Invoke("contacts.content_events", System.Diagnostics.Stopwatch.GetTimestamp() - started, eventContacts);

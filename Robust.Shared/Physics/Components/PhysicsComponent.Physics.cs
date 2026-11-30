@@ -54,8 +54,10 @@ public sealed partial class PhysicsComponent : Component, IComponentDelta
     ///     Store the body's index within the island so we can lookup its data.
     ///     Key is Island's ID and value is our index.
     /// </summary>
+    private Dictionary<int, int>? _islandIndex;
+
     [Access(typeof(SharedPhysicsSystem))]
-    public Dictionary<int, int> IslandIndex = new();
+    public Dictionary<int, int> IslandIndex => _islandIndex ??= new();
 
     [ViewVariables] public int ContactCount => Contacts.Count;
 

@@ -219,12 +219,11 @@ public sealed partial class EntityLookupSystem : EntitySystem
         EnsureComp<BroadphaseComponent>(ev.EntityUid);
     }
 
-    private void OnBroadphaseAdd(Entity<BroadphaseComponent> broadphase, ref ComponentAdd args)
+    private void OnBroadphaseAdd(Entity<BroadphaseComponent> broadphase,ref ComponentAdd args)
     {
-        broadphase.Comp.StaticSundriesTree = new DynamicTree<EntityUid>(
-            (in EntityUid value) => GetTreeAABB(value, broadphase.Owner));
-        broadphase.Comp.SundriesTree = new DynamicTree<EntityUid>(
-            (in EntityUid value) => GetTreeAABB(value, broadphase.Owner));
+        broadphase.Comp.StaticSundriesTree = new DynamicTree<EntityUid>((in EntityUid value) => GetTreeAABB(value, broadphase.Owner),capacity: 64);
+
+        broadphase.Comp.SundriesTree = new DynamicTree<EntityUid>((in EntityUid value) => GetTreeAABB(value, broadphase.Owner),capacity: 64);
     }
 
     private void OnBroadphaseInit(Entity<BroadphaseComponent> broadphase, ref ComponentInit args)
