@@ -75,10 +75,8 @@ internal sealed partial class PvsSystem : EntitySystem
     /// <summary>
     /// Per-tick ack data to avoid re-allocating.
     /// </summary>
-    private readonly List<PvsSession> _toAck = new();
     internal readonly HashSet<ICommonSession> PendingAcks = new();
 
-    private PvsAckJob _ackJob;
     private PvsChunkJob _chunkJob;
     private PvsLeaveJob _leaveJob;
     private PvsDeletionsJob _deletionJob;
@@ -129,7 +127,6 @@ internal sealed partial class PvsSystem : EntitySystem
         _sendJob = new PvsSendJob(this);
         _leaveJob = new PvsLeaveJob(this);
         _chunkJob = new PvsChunkJob(this);
-        _ackJob = new PvsAckJob(this);
 
         _eyeQuery = GetEntityQuery<EyeComponent>();
         _metaQuery = GetEntityQuery<MetaDataComponent>();
@@ -365,6 +362,12 @@ internal sealed partial class PvsSystem : EntitySystem
         var toSend = session.ToSend!;
         session.ToSend = null;
 
+        // Identical index sequences cannot contain an entity that left visibility.
+        // Compare the contiguous histories instead of touching every session record again.
+        if (session.LastSent is { } previous &&
+            CollectionsMarshal.AsSpan(previous.PreviouslySent).SequenceEqual(CollectionsMarshal.AsSpan(toSend)))
+            session.LastSent = null;
+
         // Add the constructed list of visible entities to this client's history.
         if (!session.PreviouslySent.Add(_gameTiming.CurTick, toSend, out var oldEntry))
             return;
@@ -450,7 +453,7 @@ internal sealed partial class PvsSystem : EntitySystem
         DebugTools.Assert(_chunks.Values.All(x => Exists(x.Map) && Exists(x.Root)));
         DebugTools.Assert(_chunkSets.Keys.All(Exists));
 
-        var ackJob = ProcessQueuedAcks();
+        ProcessQueuedAcks();
 
         // Figure out what chunks players can see and cache some chunk data.
         if (CullingEnabled)
@@ -464,13 +467,14 @@ internal sealed partial class PvsSystem : EntitySystem
                 PrepareSessionViewData(session);
         }
 
-        ackJob?.WaitOne();
     }
 
     internal void ProcessDisconnections(ServerTickTiming? timing = null)
     {
         WaitSendTask();
         WaitLeaveTask();
+        if (_disconnected.Count > 0)
+            WaitDeletionTask();
         timing?.Mark(ServerTickTiming.Phase.PvsWaitPrevious);
         foreach (var session in _sessions)
         {
@@ -490,6 +494,7 @@ internal sealed partial class PvsSystem : EntitySystem
                 FreeSessionDataMemory(pvsSession);
             }
         }
+        _disconnected.Clear();
     }
 
     private WaitHandle? _sendTask;

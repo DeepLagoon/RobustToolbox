@@ -16,6 +16,8 @@ namespace Robust.Server.GameStates;
 // This partial class contains code relating to acknowledging game states received by clients.
 internal sealed partial class PvsSystem
 {
+    private int _nextDirtyChunk;
+
     /// <summary>
     ///     Invoked when a client ack message is received. Queues up for processing in parallel prior to sending game
     ///     state data.
@@ -37,71 +39,68 @@ internal sealed partial class PvsSystem
     }
 
     /// <summary>
-    ///     Processes queued client acks in parallel
+    ///     Assign client acks to the worker that will build that client's next state.
     /// </summary>
     /// <param name="histogram"></param>
-    private WaitHandle? ProcessQueuedAcks()
+    private void ProcessQueuedAcks()
     {
         // ProcessDisconnections has already waited for the send job and this runs on the game thread too sooo.
         // ReSharper disable InconsistentlySynchronizedField
         if (PendingAcks.Count == 0)
-            return null;
-
-        _toAck.Clear();
+            return;
 
         foreach (var session in PendingAcks)
         {
-            if (session.Status != SessionStatus.Disconnected)
-                _toAck.Add(GetOrNewPvsSession(session));
+            if (session.Status == SessionStatus.Disconnected)
+                continue;
+            var data = GetOrNewPvsSession(session);
+            data.QueuedAck = true;
+            // Non-serialized sessions still consume ACKs without retaining a pending job.
+            if (Array.IndexOf(_sessions, data) < 0)
+                ProcessSessionQueuedAck(data);
         }
 
         PendingAcks.Clear();
         // ReSharper restore InconsistentlySynchronizedField
 
-        if (!_async)
-        {
-            using var _= Histogram.WithLabels("Process Acks").NewTimer();
-            _parallelManager.ProcessNow(_ackJob, _ackJob.Count);
-            return null;
-        }
-
-        return _parallelManager.Process(_ackJob, _ackJob.Count);
     }
 
-    private record struct PvsAckJob(PvsSystem _pvs) : IParallelRobustJob
+    private void ProcessSessionQueuedAck(PvsSession data)
     {
-        public int BatchSize => 2;
-        private PvsSystem _pvs = _pvs;
-        public int Count => _pvs._toAck.Count;
-
-        public void Execute(int index)
+        if (!data.QueuedAck)
+            return;
+        data.QueuedAck = false;
+        try
         {
-            try
-            {
-                _pvs.ProcessQueuedAck(_pvs._toAck[index]);
-            }
-            catch (Exception e)
-            {
-                _pvs.Log.Log(LogLevel.Error, e, $"Caught exception while processing PVS acks.");
-            }
+            ProcessQueuedAck(data);
+        }
+        catch (Exception e)
+        {
+            Log.Log(LogLevel.Error, e, "Caught exception while processing PVS acks.");
         }
     }
 
     private record struct PvsChunkJob(PvsSystem _pvs) : IParallelRobustJob
     {
-        public int BatchSize => 2;
+        public int BatchSize => 1;
         private PvsSystem _pvs = _pvs;
-        public int Count => _pvs._dirtyChunks.Count;
+        public int Count => Math.Min(_pvs._dirtyChunks.Count, _pvs._parallelManager.ParallelProcessCount);
 
-        public void Execute(int index)
+        public void Execute(int _)
         {
-            try
+            while (true)
             {
-                _pvs.UpdateDirtyChunks(index);
-            }
-            catch (Exception e)
-            {
-                _pvs.Log.Log(LogLevel.Error, e, $"Caught exception while updating dirty PVS chunks.");
+                var index = Interlocked.Increment(ref _pvs._nextDirtyChunk);
+                if (index >= _pvs._dirtyChunks.Count)
+                    return;
+                try
+                {
+                    _pvs.UpdateDirtyChunks(index);
+                }
+                catch (Exception e)
+                {
+                    _pvs.Log.Log(LogLevel.Error, e, $"Caught exception while updating dirty PVS chunks.");
+                }
             }
         }
     }
@@ -132,9 +131,10 @@ internal sealed partial class PvsSystem
         else if (!session.PreviouslySent.TryGetValue(ackedTick, out ackedEnts))
             return;
 
+        var sessionData = session.DataMemory.GetSpan();
         foreach (ref var intPtr in CollectionsMarshal.AsSpan(ackedEnts))
         {
-            ref var data = ref session.DataMemory.GetRef(intPtr.Index);
+            ref var data = ref sessionData[intPtr.Index];
             DebugTools.AssertNotEqual(data.LastSeen, GameTick.Zero);
             DebugTools.Assert(data.LastSeen >= ackedTick); // LastSent may equal ackedTick if the packet was sent reliably.
             data.EntityLastAcked = ackedTick;

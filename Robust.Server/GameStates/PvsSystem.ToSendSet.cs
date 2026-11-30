@@ -55,13 +55,44 @@ internal sealed partial class PvsSystem
 
         // Send entities on the chunk.
         var span = CollectionsMarshal.AsSpan(chunk.Contents)[..count];
+        var metadata = _metadataMemory.GetSpan();
+        var sessionData = session.DataMemory.GetSpan();
+        var currentTick = _gameTiming.CurTick;
+        var previousTick = session.LastSerializedTick;
+        var requestedFull = session.RequestedFull;
+        var toSend = session.ToSend!;
         foreach (ref var ent in span)
         {
-            ref var meta = ref _metadataMemory.GetRef(ent.Ptr.Index);
+            ref var meta = ref metadata[ent.Ptr.Index];
             meta.Validate(ent.Meta);
-            if ((mask & meta.VisMask) == meta.VisMask)
-                AddEntity(session, ref ent, ref meta, fromTick);
+            if ((mask & meta.VisMask) != meta.VisMask)
+                continue;
+
+            ref var data = ref sessionData[ent.Ptr.Index];
+            if (data.LastSeen == currentTick)
+                continue;
+
+            // Keep the unchanged, acknowledged case inside the chunk loop. It still
+            // enters the same send/ACK history, without calling the state builder.
+            if (meta.LifeStage >= EntityLifeStage.Initialized
+                && meta.LifeStage < EntityLifeStage.Terminating
+                && CanReuseEntityVisibility(ref data, meta.LastModifiedTick, fromTick, previousTick, requestedFull))
+            {
+                data.LastSeen = currentTick;
+                toSend.Add(ent.Ptr);
+                continue;
+            }
+
+            AddEntity(session, ref ent, ref meta, ref data, fromTick);
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool CanReuseEntityVisibility(ref PvsData data, GameTick modified, GameTick fromTick,
+        GameTick previousTick, bool requestedFull)
+    {
+        return !requestedFull && modified <= fromTick && data.EntityLastAcked == fromTick
+            && data.LastSeen == previousTick && data.LastLeftView < fromTick;
     }
 
     /// <summary>
@@ -72,8 +103,15 @@ internal sealed partial class PvsSystem
     private void AddEntity(PvsSession session, ref PvsChunk.ChunkEntity ent, ref PvsMetadata meta,
         GameTick fromTick)
     {
-        DebugTools.Assert(fromTick < _gameTiming.CurTick);
         ref var data = ref session.DataMemory.GetRef(ent.Ptr.Index);
+        AddEntity(session, ref ent, ref meta, ref data, fromTick);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void AddEntity(PvsSession session, ref PvsChunk.ChunkEntity ent, ref PvsMetadata meta,
+        ref PvsData data, GameTick fromTick)
+    {
+        DebugTools.Assert(fromTick < _gameTiming.CurTick);
 
         if (data.LastSeen == _gameTiming.CurTick)
             return;
@@ -84,7 +122,7 @@ internal sealed partial class PvsSystem
             return;
         }
 
-        TryAddEntityState(session, ent.Uid, ent.Meta, ent.Ptr, meta.LastModifiedTick, fromTick);
+        TryAddEntityState(session, ent.Uid, ent.Meta, ent.Ptr, ref data, meta.LastModifiedTick, fromTick);
     }
 
     /// <summary>
@@ -126,27 +164,25 @@ internal sealed partial class PvsSystem
             return false;
         }
 
-        return TryAddEntityState(session, uid, meta, meta.PvsData, meta.EntityLastModifiedTick, fromTick);
+        return TryAddEntityState(session, uid, meta, meta.PvsData, ref data, meta.EntityLastModifiedTick, fromTick);
     }
 
     // Fifty entities can still contain many MiB. Keep their creation states atomic and the wire protocol unchanged.
     internal const int EntryStateByteBudget = 32 * 1024;
 
     private bool TryAddEntityState(PvsSession session, EntityUid uid, MetaDataComponent meta,
-        PvsIndex index, GameTick modified, GameTick fromTick)
+        PvsIndex index, ref PvsData data, GameTick modified, GameTick fromTick)
     {
         // An incremental loader can attach an allocation before component startup.
         // It must not enter the client's known set until initialization completes.
         if (meta.EntityLifeStage < EntityLifeStage.Initialized)
             return false;
-        ref var data = ref session.DataMemory.GetRef(index.Index);
         if (data.LastSeen == _gameTiming.CurTick)
             return true;
 
         // Most visible entities are unchanged. Keep this path on the cached PVS data: no
         // transform lookups, state construction or size serialization for each client/tick.
-        if (!session.RequestedFull && modified <= fromTick && data.EntityLastAcked == fromTick
-            && data.LastSeen == session.LastSerializedTick && data.LastLeftView < fromTick)
+        if (CanReuseEntityVisibility(ref data, modified, fromTick, session.LastSerializedTick, session.RequestedFull))
         {
             data.LastSeen = _gameTiming.CurTick;
             session.ToSend!.Add(index);

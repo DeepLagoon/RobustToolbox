@@ -16,9 +16,10 @@ public abstract partial class EntityManager
         }
 
         ulong fields = 0;
-        for (var i = 0; i < delta.LastModifiedFields.Length; i++)
+        var modified = delta.LastModifiedFields;
+        for (var i = 0; i < modified.Length; i++)
         {
-            var lastUpdate = delta.LastModifiedFields[i];
+            var lastUpdate = modified[i];
 
             // Field not dirty
             if (lastUpdate <= fromTick)

@@ -16,6 +16,7 @@ namespace Robust.Server.GameStates;
 internal sealed partial class PvsSystem
 {
     private WaitHandle? _leaveTask;
+    private int _nextLeave;
 
     private void ProcessLeavePvs()
     {
@@ -23,6 +24,7 @@ internal sealed partial class PvsSystem
             return;
 
         DebugTools.AssertNull(_leaveTask);
+        _nextLeave = -1;
 
         if (_async)
         {
@@ -48,17 +50,20 @@ internal sealed partial class PvsSystem
 
         var (toTick, lastSent) = session.LastSent.Value;
 
+        var sessionData = session.DataMemory.GetSpan();
+        var metadata = _metadataMemory.GetSpan();
         foreach (var intPtr in CollectionsMarshal.AsSpan(lastSent))
         {
-            ref var data = ref session.DataMemory.GetRef(intPtr.Index);
+            ref var data = ref sessionData[intPtr.Index];
             if (data.LastSeen == toTick)
                 continue;
 
-            ref var meta = ref _metadataMemory.GetRef(intPtr.Index);
+            ref var meta = ref metadata[intPtr.Index];
+            DebugTools.Assert(_assignedEnts.Contains(intPtr));
             if (meta.IsChunkEntity)
-                session.LeftViewChunkEntities.Add(IndexToNetEntity(intPtr));
+                session.LeftViewChunkEntities.Add(meta.NetEntity);
             else
-                session.LeftView.Add(IndexToNetEntity(intPtr));
+                session.LeftView.Add(meta.NetEntity);
 
             data.LastLeftView = toTick;
         }
@@ -84,23 +89,29 @@ internal sealed partial class PvsSystem
 
     private record struct PvsLeaveJob(PvsSystem _pvs) : IParallelRobustJob
     {
-        public int BatchSize => 2;
+        public int BatchSize => 1;
         private PvsSystem _pvs = _pvs;
-        public int Count => _pvs._sessions.Length;
+        public int Count => Math.Min(_pvs._sessions.Length, _pvs._parallelMgr.ParallelProcessCount);
 
 
-        public void Execute(int index)
+        public void Execute(int _)
         {
-            try
+            while (true)
             {
-                _pvs.ProcessLeavePvs(_pvs._sessions[index]);
-            }
-            catch (Exception e)
-            {
-                _pvs.Log.Log(LogLevel.Error, e, $"Caught exception while processing pvs-leave messages.");
+                var index = Interlocked.Increment(ref _pvs._nextLeave);
+                if (index >= _pvs._sessions.Length)
+                    return;
+                try
+                {
+                    _pvs.ProcessLeavePvs(_pvs._sessions[index]);
+                }
+                catch (Exception e)
+                {
+                    _pvs.Log.Log(LogLevel.Error, e, $"Caught exception while processing pvs-leave messages.");
 #if !EXCEPTION_TOLERANCE
-                throw;
+                    throw;
 #endif
+                }
             }
         }
     }

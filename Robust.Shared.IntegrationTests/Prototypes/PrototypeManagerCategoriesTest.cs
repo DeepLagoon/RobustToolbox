@@ -1,5 +1,8 @@
 using System;
 using System.Linq;
+using System.Collections.Generic;
+using System.Reflection;
+using System.Text;
 using JetBrains.Annotations;
 using NUnit.Framework;
 using Robust.Shared.GameObjects;
@@ -39,6 +42,42 @@ internal sealed class PrototypeManagerCategoriesTest : OurRobustUnitTest
         Assert.That(hide.Categories.Count, Is.EqualTo(1));
         Assert.That(hide.CategoriesInternal?.Count, Is.EqualTo(1));
         Assert.That(hide.HideSpawnMenu, Is.True);
+    }
+
+    [Test]
+    public void DeepDiamondCategoriesVisitEachAncestorOnceAndKeepInheritanceRules()
+    {
+        const int levels = 20;
+        var yaml = new StringBuilder("""
+            - type: entityCategory
+              id: DiamondHidden
+              hideSpawnMenu: true
+            - type: entityCategory
+              id: DiamondLocalOnly
+              inheritable: false
+            - type: entity
+              id: DiamondRoot
+              abstract: true
+              categories: [DiamondHidden, DiamondLocalOnly]
+            """);
+        yaml.AppendLine();
+        for (var i = 0; i < levels; i++)
+            foreach (var side in new[] { "L", "R" })
+            {
+                var parents = i == 0 ? "DiamondRoot" : $"[DiamondL{i-1}, DiamondR{i-1}]";
+                yaml.AppendLine($"- type: entity\n  id: Diamond{side}{i}\n  abstract: true\n  parent: {parents}");
+            }
+        yaml.AppendLine($"- type: entity\n  id: DiamondLeaf\n  parent: [DiamondL{levels-1}, DiamondR{levels-1}]");
+        _protoMan.LoadString(yaml.ToString());
+        _protoMan.ResolveResults();
+        var leaf = _protoMan.Index<EntityPrototype>("DiamondLeaf");
+        Assert.That(leaf.Categories.Select(c => c.ID), Is.EquivalentTo(new[] { "DiamondHidden" }));
+        Assert.That(leaf.HideSpawnMenu, Is.True);
+        var enumerate = typeof(PrototypeManager).GetMethod("EnumerateCategoryAncestors", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .CreateDelegate<Func<string, IEnumerable<string>>>(_protoMan);
+        var ancestors = enumerate("DiamondLeaf").ToArray();
+        Assert.That(ancestors, Has.Length.EqualTo(levels * 2 + 1));
+        Assert.That(ancestors.Distinct().Count(), Is.EqualTo(ancestors.Length));
     }
 
     [Test]

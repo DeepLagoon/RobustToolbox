@@ -17,7 +17,7 @@ namespace Robust.Shared.Serialization;
 /// unchanged fields.
 /// If you misuse this your networked states will probably explode!
 /// </summary>
-internal sealed class NetComponentDeltaStateSerializer : IDynamicTypeSerializer
+internal sealed class NetComponentDeltaStateSerializer(bool useDirectWriters = true) : IDynamicTypeSerializer
 {
     public bool Handles(Type type)
     {
@@ -66,10 +66,16 @@ internal sealed class NetComponentDeltaStateSerializer : IDynamicTypeSerializer
 
             // Primitive types count as sealed
             // We need this to handle inheritors of abstract types, such as SoundSpecifier
+            // Resolve the selected writer once while generating IL, rather than looking up
+            // its generic delegate for every field of every PVS delta. This retains the
+            // serializer's float policy and exact wire format, including polymorphic fields.
             var writeField = field.FieldType.IsSealed
-                ? WriteFieldMethod.MakeGenericMethod(field.FieldType)
+                ? useDirectWriters && GetDirectWriter != null
+                    ? GetDirectWriter(serializer, field.FieldType)
+                    : WriteFieldMethod.MakeGenericMethod(field.FieldType)
                 : WriteFieldObjectMethod;
-            il.Emit(OpCodes.Ldarg_0);
+            if (writeField.GetParameters().Length == 3)
+                il.Emit(OpCodes.Ldarg_0);
             il.Emit(OpCodes.Ldarg_1);
             il.Emit(OpCodes.Ldarg_2);
             il.Emit(OpCodes.Ldfld, field);
@@ -154,6 +160,12 @@ internal sealed class NetComponentDeltaStateSerializer : IDynamicTypeSerializer
 
     private static readonly MethodInfo WriteFieldMethod = typeof(NetComponentDeltaStateSerializer)
         .GetMethod(nameof(WriteField), BindingFlags.Static | BindingFlags.NonPublic)!;
+
+    // NetSerializer exposes this generator hook internally to its built-in serializers.
+    // Keep the original generic path available for older library versions and profiles.
+    private static readonly Func<Serializer, Type, MethodInfo>? GetDirectWriter = typeof(Serializer)
+        .GetMethod("GetDirectWriter", BindingFlags.Instance | BindingFlags.NonPublic)?
+        .CreateDelegate<Func<Serializer, Type, MethodInfo>>();
 
     private static readonly MethodInfo WriteFieldObjectMethod = typeof(NetComponentDeltaStateSerializer)
         .GetMethod(nameof(WriteFieldObject), BindingFlags.Static | BindingFlags.NonPublic)!;

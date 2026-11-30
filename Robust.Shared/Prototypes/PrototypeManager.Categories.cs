@@ -93,6 +93,33 @@ public abstract partial class PrototypeManager
         return dict;
     }
 
+    private IEnumerable<string> EnumerateCategoryAncestors(string id)
+    {
+        var kind = _kinds[typeof(EntityPrototype)];
+        if (!kind.Inheritance!.TryGetParents(id, out var parents))
+            yield break;
+
+        // Categories are sets. Visiting every path through a diamond contributes
+        // nothing new, but can expand the queue exponentially on deep hierarchies.
+        var seen = new HashSet<string> { id };
+        var pending = new Queue<string>(parents);
+        while (pending.TryDequeue(out var parent))
+        {
+            if (!seen.Add(parent))
+                continue;
+            if (!kind.Results.ContainsKey(parent))
+            {
+                Sawmill.Error($"Encountered invalid prototype while enumerating categories. Child: {id}. Invalid: {parent}");
+                continue;
+            }
+
+            yield return parent;
+            if (kind.Inheritance.TryGetParents(parent, out var ancestors))
+                foreach (var ancestor in ancestors)
+                    if (!seen.Contains(ancestor)) pending.Enqueue(ancestor);
+        }
+    }
+
     private IReadOnlySet<EntityCategoryPrototype> UpdateCategories(EntProtoId id,
         Dictionary<EntProtoId, IReadOnlySet<EntityCategoryPrototype>> cache,
         Dictionary<string, HashSet<EntityCategoryPrototype>> autoCategories,
@@ -127,7 +154,7 @@ public abstract partial class PrototypeManager
                               set.Any(y => y.ID == x)));
 
         // Get inherited categories
-        foreach (var (parentId, _) in EnumerateAllParents<EntityPrototype>(id))
+        foreach (var parentId in EnumerateCategoryAncestors(id))
         {
             var parentCategories = UpdateCategories(parentId, cache, autoCategories, categories);
             foreach (var category in parentCategories)

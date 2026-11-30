@@ -28,6 +28,7 @@ internal sealed partial class PvsSystem
     {
         if (!PlayerData.TryGetValue(session, out var pvsSession))
         {
+            WaitDeletionTask();
             var memoryRegion = CreateSessionDataMemory();
             PlayerData[session] = pvsSession = new(session, memoryRegion);
         }
@@ -140,6 +141,7 @@ internal sealed partial class PvsSystem
 
     private void ClearSendHistory(PvsSession session)
     {
+        session.QueuedAck = false;
         session.StateStream?.Dispose();
         session.StateStream = null;
 

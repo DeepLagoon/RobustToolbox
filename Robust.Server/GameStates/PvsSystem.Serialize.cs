@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using System.Threading.Tasks;
 using Prometheus;
 using Lidgren.Network;
@@ -22,6 +23,8 @@ internal sealed partial class PvsSystem
     private int _componentSampleSession = -2;
     private int _pvsDiagnosticGeneration;
     private long _replayTiming;
+    private PvsSerializeJob? _serializeJob;
+    private Task[] _serializeTasks = Array.Empty<Task>();
 
     /// <summary>
     /// Get and serialize <see cref="GameState"/> objects for each player. Compressing & sending the states is done later.
@@ -29,9 +32,69 @@ internal sealed partial class PvsSystem
     private void SerializeStates()
     {
         using var _ = Histogram.WithLabels("Serialize States").NewTimer();
-        var opts = new ParallelOptions {MaxDegreeOfParallelism = _parallelMgr.ParallelProcessCount};
         _oldestAck = GameTick.MaxValue.Value;
-        Parallel.For(-1, _sessions.Length, opts, SerializeState);
+        var job = _serializeJob ??= new PvsSerializeJob(this);
+        var count = _sessions.Length + 1;
+        job.Reset(count);
+        var workers = Math.Min(count, _parallelMgr.ParallelProcessCount);
+        if (_serializeTasks.Length != workers - 1)
+        {
+            Array.Resize(ref _serializeTasks, workers - 1);
+            Array.Fill(_serializeTasks, Task.CompletedTask);
+        }
+        try
+        {
+            for (var i = 0; i < _serializeTasks.Length; i++)
+                _serializeTasks[i] = Task.Run(job.RunWorker);
+            job.Execute();
+        }
+        finally
+        {
+            Task.WaitAll(_serializeTasks);
+        }
+        if (job.Error != null)
+            throw new AggregateException(job.Error);
+    }
+
+    private sealed class PvsSerializeJob
+    {
+        private readonly PvsSystem _pvs;
+        private int _next;
+        private int _count;
+        public Exception? Error;
+        public readonly Action RunWorker;
+
+        public PvsSerializeJob(PvsSystem pvs)
+        {
+            _pvs = pvs;
+            RunWorker = Execute;
+        }
+
+        public void Reset(int count)
+        {
+            _next = -1;
+            _count = count;
+            Error = null;
+        }
+
+        public void Execute()
+        {
+            while (Volatile.Read(ref Error) == null)
+            {
+                var index = Interlocked.Increment(ref _next);
+                if (index >= _count)
+                    return;
+                try
+                {
+                    _pvs.SerializeState(index - 1);
+                }
+                catch (Exception e)
+                {
+                    Interlocked.CompareExchange(ref Error, e, null);
+                    return;
+                }
+            }
+        }
     }
 
     /// <summary>
@@ -82,6 +145,15 @@ internal sealed partial class PvsSystem
         data.ComponentTimings?.Clear();
         if (sampleComponents) data.Timing.Components = data.ComponentTimings ??= new();
 
+        if (data.QueuedAck)
+        {
+            var ackStart = _measurePvs ? Stopwatch.GetTimestamp() : 0;
+            ProcessSessionQueuedAck(data);
+            // ACK preparation is now part of this worker's build time, including deferred receivers.
+            if (_measurePvs)
+                data.Timing.Build = Stopwatch.GetTimestamp() - ackStart;
+        }
+
         // Medium reliable states can also outrun the 64-fragment transport window
         // at high RTT. Build a fresh state when capacity returns instead of queueing
         // a growing replay of obsolete movement. Keep the real ACK as the baseline.
@@ -108,7 +180,7 @@ internal sealed partial class PvsSystem
         var state = ComputeSessionState(data);
         if (_measurePvs)
         {
-            data.Timing.Build = Stopwatch.GetTimestamp() - start;
+            data.Timing.Build += Stopwatch.GetTimestamp() - start;
             data.Timing.Entities = data.States.Count;
             data.Timing.Chunks = data.Chunks.Count;
             data.Timing.Viewers = data.Viewers.Length;

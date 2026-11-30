@@ -1115,8 +1115,6 @@ public abstract partial class SharedTransformSystem
     internal void OnGetState(EntityUid uid, TransformComponent component, ref ComponentGetState args)
     {
         DebugTools.Assert(!component.ParentUid.IsValid() || (!Deleted(component.ParentUid) && !EntityManager.IsQueuedForDeletion(component.ParentUid)));
-        var parent = GetNetEntity(component.ParentUid);
-
         if (args.FromTick > component.CreationTick)
         {
             var aspects = EntityManager.GetModifiedAspects(component, args.FromTick);
@@ -1135,7 +1133,7 @@ public abstract partial class SharedTransformSystem
                     state.Rotation = component.LocalRotation;
 
                 if ((aspects & (1UL << TransformParentIndex)) != 0)
-                    state.ParentID = parent;
+                    state.ParentID = GetNetEntity(component.ParentUid);
 
                 if ((aspects & (1UL << TransformNoLocalRotationIndex)) != 0)
                     state.NoLocalRotation = component.NoLocalRotation;
@@ -1151,7 +1149,7 @@ public abstract partial class SharedTransformSystem
         args.State = new TransformComponentState(
             component.LocalPosition,
             component.LocalRotation,
-            parent,
+            GetNetEntity(component.ParentUid),
             component.NoLocalRotation,
             component.Anchored);
     }

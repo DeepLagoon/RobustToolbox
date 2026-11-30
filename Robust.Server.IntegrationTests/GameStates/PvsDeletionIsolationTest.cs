@@ -19,9 +19,12 @@ namespace Robust.UnitTesting.Server.GameStates;
 [TestFixture, NonParallelizable]
 public sealed class PvsDeletionIsolationTest : RobustIntegrationTest
 {
-    [TestCase(false)]
-    [TestCase(true)]
-    public async Task StalledAckDoesNotDelayHealthyClientAndRecovers(bool asyncPvs)
+    [TestCase(false, 0)]
+    [TestCase(true, 0)]
+    [TestCase(true, 1)]
+    [TestCase(true, 2)]
+    [TestCase(true, 4)]
+    public async Task StalledAckDoesNotDelayHealthyClientAndRecovers(bool asyncPvs, int parallelCount)
     {
         await using var pair = await StartConnectedPair(new() { Pool = false }, new() { Pool = false }, "stalled");
         var stalled = pair.Client;
@@ -50,6 +53,7 @@ public sealed class PvsDeletionIsolationTest : RobustIntegrationTest
             server.CfgMan.SetCVar(CVars.NetPVS, true);
             server.CfgMan.SetCVar(CVars.NetTickrate, 30);
             server.CfgMan.SetCVar(CVars.NetPvsAsync, asyncPvs);
+            server.CfgMan.SetCVar(CVars.ThreadParallelCount, parallelCount);
             map = server.System<SharedMapSystem>().CreateMap();
             stalledSession = server.PlayerMan.Sessions.Single(x => x.Name == "stalled");
             healthySession = server.PlayerMan.Sessions.Single(x => x.Name == "healthy");
