@@ -13,7 +13,7 @@ using Robust.Shared.Map;
 using Robust.Shared.Serialization;
 using Robust.Shared.Timing;
 
-namespace Robust.UnitTesting.Server.GameStates;
+namespace Robust.UnitTesting.Shared.GameState;
 
 [TestFixture]
 public sealed class PvsComponentCandidateTests : RobustIntegrationTest
