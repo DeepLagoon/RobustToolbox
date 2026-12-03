@@ -9,6 +9,7 @@ using Robust.Shared.Physics;
 using Robust.Shared.Physics.Components;
 using Robust.Shared.Prototypes;
 using Robust.Shared.Serialization.Manager;
+using Robust.Shared.Utility;
 using Robust.UnitTesting.Server;
 
 namespace Robust.UnitTesting.Shared.GameObjects
@@ -271,6 +272,43 @@ namespace Robust.UnitTesting.Shared.GameObjects
             Assert.That(entMan.EnsureComponent<DummyComponent>(entity, out var comp2), Is.False);
             Assert.That(comp2.LifeStage, Is.LessThanOrEqualTo(ComponentLifeStage.Running));
             Assert.That(component.LifeStage, Is.EqualTo(ComponentLifeStage.Deleted));
+        }
+
+        [Test]
+        public void ReadOnlyIndexLookupDoesNotInsertMissingKeys()
+        {
+            var index = new UniqueIndexHkm<int, int>(0);
+            Assert.That(index.TryGetValues(1, out var missing), Is.False);
+            Assert.That(missing, Is.Null);
+            Assert.That(index.KeyCount, Is.Zero);
+
+            var existing = index[1];
+            Assert.That(index.TryGetValues(1, out var values), Is.True);
+            Assert.That(values, Is.SameAs(existing));
+        }
+
+        [Test]
+        public void DeferredRemovalQueuedDuringCullSurvives()
+        {
+            var (sim, coords) = SimulationFactory();
+            var entMan = (EntityManager) sim.Resolve<IEntityManager>();
+            var first = entMan.SpawnEntity(null, coords);
+            var second = entMan.SpawnEntity(null, coords);
+            var firstComponent = entMan.AddComponent<DummyComponent>(first);
+            var secondComponent = entMan.AddComponent<DummyComponent>(second);
+            entMan.ComponentRemoved += args =>
+            {
+                if (args.BaseArgs.Component == firstComponent)
+                    entMan.RemoveComponentDeferred(second, secondComponent);
+            };
+
+            entMan.RemoveComponentDeferred(first, firstComponent);
+            entMan.CullRemovedComponents();
+            Assert.That(firstComponent.Deleted, Is.True);
+            Assert.That(secondComponent.LifeStage, Is.EqualTo(ComponentLifeStage.Stopped));
+
+            entMan.CullRemovedComponents();
+            Assert.That(secondComponent.Deleted, Is.True);
         }
 
         [Test]
