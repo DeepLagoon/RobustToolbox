@@ -231,6 +231,10 @@ internal struct PvsSessionTiming
     public bool Detailed, SampleComponents;
     public int ComponentCalls, ComponentFailures, NullStates, DeltaStates, UnclassifiedStates, TransformStates, PhysicsStates;
     public int ComponentCandidates, ComponentSamples;
+    public int CommonLookups, CommonHits, CommonBuilds, CommonMisses, CommonInvalidated, CommonRacedHits;
+    public int DeferredUpdates, PendingUpdates;
+    public int CommonPreparedSlots, CommonBaselines;
+    public long CommonPreparation;
     public Dictionary<ushort, PvsComponentTiming>? Components;
     public GameTick Tick;
     public bool Measured;

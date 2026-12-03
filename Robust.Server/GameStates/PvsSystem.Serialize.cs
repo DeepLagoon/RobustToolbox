@@ -141,6 +141,13 @@ internal sealed partial class PvsSystem
                 Tick = _gameTiming.CurTick, Measured = true, Detailed = _detailPvs,
                 Generation = _pvsDiagnosticGeneration, SampleComponents = sampleComponents,
             };
+        // Preparation is shared by the frame, not repeated for each recipient.
+        if (_detailPvs && ReferenceEquals(data, _sessions[0]))
+        {
+            data.Timing.CommonPreparation = _commonPreparationTicks;
+            data.Timing.CommonPreparedSlots = _commonSlotsUsed;
+            data.Timing.CommonBaselines = _commonStateBaselines.Count;
+        }
         // This session's previous worker result has already been consumed after WaitSendTask.
         data.ComponentTimings?.Clear();
         if (sampleComponents) data.Timing.Components = data.ComponentTimings ??= new();
@@ -186,6 +193,8 @@ internal sealed partial class PvsSystem
             data.Timing.Viewers = data.Viewers.Length;
             data.Timing.Full = data.RequestedFull || data.FromTick == GameTick.Zero;
             data.Timing.AckLag = _gameTiming.CurTick.Value - data.LastReceivedAck.Value;
+            data.Timing.DeferredUpdates = data.DeferredUpdates;
+            data.Timing.PendingUpdates = data.PendingUpdates.Count;
         }
         InterlockedHelper.Min(ref _oldestAck, data.FromTick.Value);
         DebugTools.AssertEqual(data.StateStream, null);

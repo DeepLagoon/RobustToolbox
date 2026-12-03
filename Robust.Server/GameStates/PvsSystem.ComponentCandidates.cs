@@ -16,6 +16,7 @@ internal sealed partial class PvsSystem
     private readonly Dictionary<PvsChunk, int> _candidateViewers = new();
     private readonly Dictionary<EntityUid, (int Start, int Count, int Total)> _candidateRanges = new();
     private readonly List<KeyValuePair<ushort, IComponent>> _candidateComponents = new();
+    private readonly Dictionary<EntityUid, TransformComponent> _frameTransforms = new();
     private GameTick _candidateTick;
     private GameTick _candidateFromTick;
 
@@ -65,18 +66,28 @@ internal sealed partial class PvsSystem
                         _candidateComponents.Add(entry);
                 }
                 _candidateRanges.Add(entity.Uid, (start, _candidateComponents.Count - start, meta.NetComponents.Count));
+                if (_updateLimit > 0 && _xformQuery.TryGetComponent(entity.Uid, out var transform))
+                    _frameTransforms.TryAdd(entity.Uid, transform);
             }
         }
     }
 
     private void ClearComponentCandidates()
     {
+        ClearCommonComponentStates();
         _candidateTick = default;
         _candidateFromTick = default;
         _candidateComponents.Clear();
         _candidateRanges.Clear();
         _candidateViewers.Clear();
+        _frameTransforms.Clear();
     }
+
+    // References only, published before workers start; no shared state result,
+    // visibility decision or ACK baseline is cached here.
+    private TransformComponent FrameTransform(EntityUid uid)
+        => _candidateTick == _gameTiming.CurTick && _frameTransforms.TryGetValue(uid, out var transform) && !transform.Deleted
+            ? transform : _xformQuery.GetComponent(uid);
 
     private ComponentCandidates StateComponents(EntityUid uid, MetaDataComponent meta, GameTick fromTick, bool componentList)
     {
@@ -93,6 +104,7 @@ internal sealed partial class PvsSystem
         private readonly ReadOnlySpan<KeyValuePair<ushort, IComponent>> _components;
         private Dictionary<ushort, IComponent>.Enumerator _dictionary;
         private int _index;
+        public readonly int Count;
 
         public ComponentCandidates(ReadOnlySpan<KeyValuePair<ushort, IComponent>> components)
         {
@@ -100,6 +112,7 @@ internal sealed partial class PvsSystem
             _components = components;
             _dictionary = default;
             _index = -1;
+            Count = components.Length;
         }
 
         public ComponentCandidates(Dictionary<ushort, IComponent> components)
@@ -108,6 +121,7 @@ internal sealed partial class PvsSystem
             _components = default;
             _dictionary = components.GetEnumerator();
             _index = -1;
+            Count = components.Count;
         }
 
         public ComponentCandidates GetEnumerator() => this;

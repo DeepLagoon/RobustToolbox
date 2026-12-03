@@ -39,6 +39,16 @@ namespace Robust.Client.ResourceManagement
         {
             var sawmill = _logManager.GetSawmill("res.preload");
 
+            // Non-rendering integration clients explicitly disable preloading. RSI
+            // atlases are textures too: decoding the complete content catalog here
+            // still consumes gigabytes before the old flag check below is reached.
+            // Keep the rendered client's atlas/preload behavior unchanged.
+            if (_clyde is ClydeHeadless && !_configurationManager.GetCVar(CVars.ResTexturePreloadingEnabled))
+            {
+                sawmill.Debug("Skipping headless texture and RSI preloading due to CVar value.");
+                return;
+            }
+
             PreloadRsis(sawmill);
             if (!_configurationManager.GetCVar(CVars.ResTexturePreloadingEnabled))
             {

@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using Robust.Shared.Enums;
@@ -14,6 +13,10 @@ namespace Robust.Server.GameStates;
 
 internal sealed partial class PvsSystem
 {
+#if DEBUG
+    // Empty worker-local scratch only; no references to entity states or sessions are retained.
+    [ThreadStatic] private static HashSet<NetEntity>? _stateEntityAssertions;
+#endif
     /// <summary>
     /// If PVS disabled then we'll track if we've dumped all entities on the player.
     /// This way any future ticks can be orders of magnitude faster as we only send what changes.
@@ -21,6 +24,8 @@ internal sealed partial class PvsSystem
     private HashSet<ICommonSession> _seenAllEnts = new();
 
     internal readonly Dictionary<ICommonSession, PvsSession> PlayerData = new();
+    // Rebuilt alongside _sessions on the game thread; workers never mutate this set.
+    private readonly HashSet<PvsSession> _serializationSessions = new();
 
     private List<ICommonSession> _disconnected = new();
 
@@ -52,7 +57,26 @@ internal sealed partial class PvsSystem
 
         // lastAck varies with each client based on lag and such, we can't just make 1 global state and send it to everyone
 
-        DebugTools.Assert(session.States.Select(x=> x.NetEntity).ToHashSet().Count == session.States.Count);
+#if DEBUG
+        // Keep the duplicate-state assertion without allocating a LINQ iterator and a
+        // fresh hash set for every recipient on every tick.
+        var stateEntities = _stateEntityAssertions ??= new();
+        stateEntities.Clear();
+        try
+        {
+            foreach (var entityState in session.States)
+            {
+                var unique = stateEntities.Add(entityState.NetEntity);
+                DebugTools.Assert(unique);
+            }
+        }
+        finally
+        {
+            stateEntities.Clear();
+            // A one-off full-world resync must not permanently size every worker's scratch.
+            if (stateEntities.EnsureCapacity(0) > 8192) _stateEntityAssertions = null;
+        }
+#endif
         var state = new GameState(
             session.FromTick,
             _gameTiming.CurTick,
@@ -72,6 +96,8 @@ internal sealed partial class PvsSystem
     private void UpdateSession(PvsSession session)
     {
         session.PreviousVisibleCount = 0;
+        session.DeferredUpdates = 0;
+        session.SuppressUpdateBudget = false;
         DebugTools.AssertEqual(session.LeftView.Count, 0);
         DebugTools.AssertEqual(session.LeftViewChunkEntities.Count, 0);
         DebugTools.AssertEqual(session.PlayerStates.Count, 0);

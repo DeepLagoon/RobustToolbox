@@ -66,6 +66,9 @@ internal sealed partial class PvsSystem
                 session.LeftView.Add(meta.NetEntity);
 
             data.LastLeftView = toTick;
+            // A re-entry builds from EntityLastAcked, so no held visibility-only
+            // baseline is needed once the entity has actually left the view.
+            session.PendingUpdates.Remove(intPtr);
         }
 
         if (session.LeftView.Count == 0 && session.LeftViewChunkEntities.Count == 0)

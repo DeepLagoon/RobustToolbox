@@ -10,6 +10,10 @@ internal sealed partial class ServerTickTiming
     private readonly List<KeyValuePair<ushort, PvsComponentTiming>> _componentRanking = new();
     private long _componentCalls, _componentFailures, _nullStates, _deltaStates, _unclassifiedStates, _transformStates, _physicsStates;
     private long _componentCandidates, _sampledComponentCalls, _componentCategoriesDropped, _sampledPackets;
+    private long _commonLookups, _commonHits, _commonBuilds, _commonMisses, _commonInvalidated, _commonRacedHits;
+    private long _commonPreparation, _commonPreparedSlots, _commonBaselines;
+    private long _deferredUpdates;
+    private int _pendingUpdatesPeak;
 
     private void RecordPvsPerformance(in PvsSessionTiming timing)
     {
@@ -23,6 +27,17 @@ internal sealed partial class ServerTickTiming
         _transformStates += timing.TransformStates;
         _physicsStates += timing.PhysicsStates;
         _componentCandidates += timing.ComponentCandidates;
+        _commonLookups += timing.CommonLookups;
+        _commonHits += timing.CommonHits;
+        _commonBuilds += timing.CommonBuilds;
+        _commonMisses += timing.CommonMisses;
+        _commonInvalidated += timing.CommonInvalidated;
+        _commonRacedHits += timing.CommonRacedHits;
+        _commonPreparation += timing.CommonPreparation;
+        _commonPreparedSlots += timing.CommonPreparedSlots;
+        _commonBaselines += timing.CommonBaselines;
+        _deferredUpdates += timing.DeferredUpdates;
+        _pendingUpdatesPeak = Math.Max(_pendingUpdatesPeak, timing.PendingUpdates);
         _sampledComponentCalls += timing.ComponentSamples;
         if (timing.SampleComponents && !timing.Deferred) _sampledPackets++;
         if (timing.Components == null) return;
@@ -42,13 +57,20 @@ internal sealed partial class ServerTickTiming
         _componentSamples.Clear();
         _componentCalls = _componentFailures = _nullStates = _deltaStates = _unclassifiedStates = _transformStates = _physicsStates = 0;
         _componentCandidates = _sampledComponentCalls = _componentCategoriesDropped = _sampledPackets = 0;
+        _commonLookups = _commonHits = _commonBuilds = _commonMisses = _commonInvalidated = _commonRacedHits = 0;
+        _commonPreparation = _commonPreparedSlots = _commonBaselines = 0;
+        _deferredUpdates = _pendingUpdatesPeak = 0;
     }
 
     private void LogPvsPerformanceDetails()
     {
         EmitPerformanceLine(FormattableString.Invariant(
             $"Performance PVS coverage: handler_calls={_componentCalls} failed_handler_calls={_componentFailures} null_states={_nullStates} delta_states={_deltaStates} unclassified_dirty_states={_unclassifiedStates} transform_calls={_transformStates} physics_calls={_physicsStates} timed_handler_samples={_sampledComponentCalls} candidates_in_sampled_packets={_componentCandidates} sampled_packets={_sampledPackets} sampling_stride=8 max_timed_calls_per_tick=64 categories_dropped={_componentCategoriesDropped} fallback_calls_included=True"));
+        EmitPerformanceLine(FormattableString.Invariant(
+            $"Performance PVS common cache: prepared_slots={_commonPreparedSlots} eligible_baselines={_commonBaselines} preparation_ms={_commonPreparation * MillisecondsPerTimestamp:F3} lookups={_commonLookups} hits={_commonHits} builds={_commonBuilds} avoided_handlers={_commonHits - _commonBuilds} misses={_commonMisses} invalidated={_commonInvalidated} raced_hits={_commonRacedHits} preparation_counted_once_per_frame=True"));
         _componentRanking.Clear();
+        EmitPerformanceLine(FormattableString.Invariant(
+            $"Performance PVS update budget: deferred_visible_updates={_deferredUpdates} pending_per_session_peak={_pendingUpdatesPeak} visibility_preserved=True baselines_advance_on_real_state_ack=True"));
         foreach (var entry in _componentSamples) _componentRanking.Add(entry);
         _componentRanking.Sort(static (a, b) => b.Value.Elapsed.CompareTo(a.Value.Elapsed));
         for (var i = 0; i < Math.Min(_detailTop, _componentRanking.Count); i++)

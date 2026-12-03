@@ -1,10 +1,31 @@
 using System;
+using System.Numerics;
+using System.Runtime.CompilerServices;
 using Robust.Shared.Timing;
 
 namespace Robust.Shared.GameObjects;
 
 public abstract partial class EntityManager
 {
+    /// <summary>
+    /// Engine-only fast path for fields whose indices are defined alongside their state serializer.
+    /// Retains classified delta dirtiness, including additional fields dirtied in the same tick.
+    /// No public content API or network field ordering is changed.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void DirtyFieldMask(EntityUid uid, IComponentDelta comp, ulong fields, MetaDataComponent? meta = null)
+    {
+        var ticks = comp.LastModifiedFields;
+        var tick = _gameTiming.CurTick;
+        while (fields != 0)
+        {
+            var index = BitOperations.TrailingZeroCount(fields);
+            ticks[index] = tick;
+            fields &= fields - 1;
+        }
+        DirtyInternal(uid, comp, meta, false);
+    }
+
     public static ulong GetModifiedAspects(IComponentDelta delta, GameTick fromTick)
     {
         if (delta.LastUnclassifiedDirty > fromTick)

@@ -115,6 +115,12 @@ internal sealed class PvsSession(ICommonSession session, ResizableMemoryRegion<P
     /// </summary>
     public PvsBudget Budget;
 
+    // Bounded, per-recipient state baselines for visible updates deferred by the
+    // optional update budget. Never shared with other recipients or the replay.
+    public readonly Dictionary<PvsIndex, PendingPvsUpdate> PendingUpdates = new();
+    public int DeferredUpdates;
+    public bool SuppressUpdateBudget;
+
     /// <summary>
     /// The tick of the last acknowledged game state.
     /// </summary>

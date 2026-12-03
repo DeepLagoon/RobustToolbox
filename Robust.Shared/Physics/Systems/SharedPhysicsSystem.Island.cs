@@ -188,6 +188,8 @@ public abstract partial class SharedPhysicsSystem
     private readonly Stack<Entity<PhysicsComponent, TransformComponent>> _bodyStack = new(64);
     private readonly List<Entity<PhysicsComponent, TransformComponent>> _awakeBodyList = new(256);
     private readonly List<IslandData> _islands = new(InitialIslandCapacity);
+    private readonly List<IslandData> _loneIslandBatches = new();
+    private readonly List<(int Start, int End)> _islandSolveRanges = new();
     private readonly SolveIslandsJob _solveIslandsJob = new();
     private readonly List<(Joint Original, Joint Joint)> _islandJoints = new(InitialIslandCapacity);
 
@@ -378,8 +380,16 @@ public abstract partial class SharedPhysicsSystem
             _islandBodyPool.Get(),
             _islandContactPool.Get(),
             EmptyIslandJoints);
+        // Free bodies have no shared constraints. A single giant lone island leaves
+        // their integration and pose preparation on one worker even at high online.
+        // Keep client prediction's island layout unchanged.
+        var loneBatchSize = _netMan.IsServer
+            ? Math.Clamp(_awakeBodyList.Count / Math.Max(1, _parallel.ParallelProcessCount * 4), 32, 128)
+            : int.MaxValue;
+        _loneIslandBatches.Clear();
 
         // Build the relevant islands / graphs for all bodies.
+        var dormant = _netMan.IsServer && !prediction ? DormantBodyPredicate : null;
         foreach (var ent in _awakeBodyList)
         {
             var xform = ent.Comp2;
@@ -417,6 +427,17 @@ public abstract partial class SharedPhysicsSystem
             // and no constraint will look up an island-local body index for them.
             if (seed.ContactCount == 0 && !JointQuery.HasComp(seedUid) && !RelayTargetQuery.HasComp(seedUid))
             {
+                // Only independent bodies can be suspended. Reuse the free-body
+                // classification; do not resolve the same joint/relay queries twice.
+                // A contact or force restores simulation immediately.
+                if (dormant != null && seed.Force == Vector2.Zero && seed.Torque == 0 && dormant(ent))
+                    continue;
+                if (loneIsland.Bodies.Count == loneBatchSize)
+                {
+                    _loneIslandBatches.Add(loneIsland);
+                    loneIsland = new IslandData(islandIndex++, true,
+                        _islandBodyPool.Get(), _islandContactPool.Get(), EmptyIslandJoints);
+                }
                 seed.Island = true;
                 _islandBodies.Add(ent);
                 SetAwake(ent, true, updateSleepTime: false);
@@ -614,6 +635,11 @@ public abstract partial class SharedPhysicsSystem
             }
         }
 
+        // Preserve the original application order: constrained islands first, then
+        // every free body in its original seed order. Do not interleave flushed
+        // free batches with constrained islands while building the graph.
+        _islands.AddRange(_loneIslandBatches);
+        _loneIslandBatches.Clear();
         // If we didn't use lone island just return it.
         if (loneIsland.Bodies.Count > 0)
         {
@@ -736,13 +762,22 @@ public abstract partial class SharedPhysicsSystem
         _solveIslandsJob.Prediction = prediction;
         // Cargo against static geometry creates many small independent islands.
         // Queue batches of those islands so each substep does not schedule a job per item.
+        var workCount = islands.Length;
+        _solveIslandsJob.Ranges = null;
         _solveIslandsJob.BatchSize = Math.Clamp(islands.Length / (Environment.ProcessorCount * 4), 1, 32);
+        if (_netMan.IsServer)
+        {
+            PrepareIslandSolveRanges(islands, totalBodies);
+            _solveIslandsJob.Ranges = _islandSolveRanges;
+            _solveIslandsJob.BatchSize = 1;
+            workCount = _islandSolveRanges.Count;
+        }
 
         _prof.WriteValue("Physics islands", islands.Length);
         var diagnostic = DiagnosticTiming;
         var started = diagnostic != null ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         using (_prof.Group("Island jobs"))
-            _parallel.ProcessNow(_solveIslandsJob, islands.Length);
+            _parallel.ProcessNow(_solveIslandsJob, workCount);
         diagnostic?.Invoke("physics.island_jobs_and_wait", System.Diagnostics.Stopwatch.GetTimestamp() - started, totalBodies);
 
         started = diagnostic != null ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
@@ -752,12 +787,29 @@ public abstract partial class SharedPhysicsSystem
         try
         {
             using var group = _prof.Group("Island body updates");
+            var firstLone = -1;
             for (var i = 0; i < islands.Length; i++)
             {
                 ref readonly var island = ref islands[i];
 
                 UpdateBodies(in island, solvedPositions, solvedAngles, linearVelocities, angularVelocities, preparedMoves, invDt);
-                SleepBodies(in island, sleepStatus);
+                if (island.LoneIsland)
+                {
+                    if (firstLone < 0) firstLone = i;
+                }
+                else
+                    SleepBodies(in island, sleepStatus);
+            }
+            // These batches were one lone island before partitioning. Keep all their
+            // move callbacks before any of their sleep callbacks, just as previously.
+            if (firstLone >= 0)
+            {
+                for (var i = firstLone; i < islands.Length; i++)
+                {
+                    ref readonly var island = ref islands[i];
+                    DebugTools.Assert(island.LoneIsland);
+                    SleepBodies(in island, sleepStatus);
+                }
             }
         }
         finally
@@ -766,6 +818,27 @@ public abstract partial class SharedPhysicsSystem
                 _prof.WriteValue("Prepared fixture moves", _lookup.EndPreparedFixtureMoves());
         }
         diagnostic?.Invoke("physics.apply_body_updates", System.Diagnostics.Stopwatch.GetTimestamp() - started, totalBodies);
+    }
+
+    private void PrepareIslandSolveRanges(ReadOnlySpan<IslandData> islands, int totalBodies)
+    {
+        _islandSolveRanges.Clear();
+        var target = Math.Clamp(totalBodies / Math.Max(1, _parallel.ParallelProcessCount * 4), 8, 128);
+        var start = 0;
+        var bodies = 0;
+        for (var i = 0; i < islands.Length; i++)
+        {
+            var count = islands[i].Bodies.Count;
+            if (i > start && (i - start >= 32 || bodies + count > target))
+            {
+                _islandSolveRanges.Add((start, i));
+                start = i;
+                bodies = 0;
+            }
+            bodies += count;
+        }
+        if (start < islands.Length)
+            _islandSolveRanges.Add((start, islands.Length));
     }
 
     // Kept on the worker's stack and discarded before body writes or contact events.
@@ -801,6 +874,7 @@ public abstract partial class SharedPhysicsSystem
         public bool[] SleepStatus = Array.Empty<bool>();
         public bool PrepareMoves;
         public EntityLookupSystem.PreparedFixtureMove[] PreparedMoves = Array.Empty<EntityLookupSystem.PreparedFixtureMove>();
+        public List<(int Start, int End)>? Ranges;
 
         public int BatchSize { get; set; } = 1;
         public int MinimumBatchParallel => 1;
@@ -822,6 +896,20 @@ public abstract partial class SharedPhysicsSystem
         }
 
         public void ExecuteRange(int startIndex, int endIndex)
+        {
+            if (Ranges == null)
+            {
+                ExecuteIslandRange(startIndex, endIndex);
+                return;
+            }
+            for (var i = startIndex; i < endIndex; i++)
+            {
+                var (start, end) = Ranges[i];
+                ExecuteIslandRange(start, end);
+            }
+        }
+
+        private void ExecuteIslandRange(int startIndex, int endIndex)
         {
             Span<CachedPhysicsPose<(Vector2 Position, float Angle)>> staticPoses =
                 stackalloc CachedPhysicsPose<(Vector2, float)>[PhysicsPoseCacheSize];
@@ -1205,9 +1293,6 @@ public abstract partial class SharedPhysicsSystem
         }
     }
 
-    private static readonly string[] SolverVelocityFields =
-        [nameof(PhysicsComponent.LinearVelocity), nameof(PhysicsComponent.AngularVelocity)];
-
     /// <summary>
     /// Updates the positions, rotations, and velocities of all of the solved bodies.
     /// Run sequentially to avoid threading issues.
@@ -1273,7 +1358,8 @@ public abstract partial class SharedPhysicsSystem
 
             // Temporary NaN guards until PVS is fixed.
             // May reparent object and change body's velocity.
-            if (!float.IsNaN(position.X) && !float.IsNaN(position.Y))
+            if ((position != Vector2.Zero || angle != 0f) &&
+                !float.IsNaN(position.X) && !float.IsNaN(position.Y))
             {
                 var newPosition = xform.LocalPosition + position;
                 var newRotation = xform.LocalRotation + angle;
@@ -1286,12 +1372,10 @@ public abstract partial class SharedPhysicsSystem
 
             // A full Dirty defeats Physics delta states for every observer. Move-event
             // handlers dirty their own fields; these are only the solver's changes.
-            if (linearChanged && angularChanged)
-                DirtyFields(uid, body, null, SolverVelocityFields);
-            else if (linearChanged)
-                DirtyField(uid, body, nameof(PhysicsComponent.LinearVelocity));
-            else if (angularChanged)
-                DirtyField(uid, body, nameof(PhysicsComponent.AngularVelocity));
+            var fields = (linearChanged ? 1UL << PhysicsComponentDeltaState.LinearVelocityIndex : 0)
+                       | (angularChanged ? 1UL << PhysicsComponentDeltaState.AngularVelocityIndex : 0);
+            if (fields != 0)
+                EntityManager.DirtyFieldMask(uid, body, fields);
         }
     }
 

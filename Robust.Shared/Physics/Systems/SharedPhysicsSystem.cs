@@ -23,6 +23,14 @@ namespace Robust.Shared.Physics.Systems
     {
         /// <summary>Optional server tick-thread measurements. Null on clients and when detailed logging is disabled.</summary>
         public Action<string, long, int>? DiagnosticTiming;
+
+        /// <summary>
+        /// Optional server-only policy for isolated bodies outside active simulation zones.
+        /// Invoked on the tick thread, never during prediction. Contacts, joints, relays and
+        /// applied forces always override dormancy. Skipping integration preserves pose and
+        /// velocities; resuming uses the ordinary step, without accumulated catch-up time.
+        /// </summary>
+        public Func<Entity<PhysicsComponent, TransformComponent>, bool>? DormantBodyPredicate;
         /*
          * TODO:
 

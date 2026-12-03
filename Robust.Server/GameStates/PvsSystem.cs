@@ -157,6 +157,7 @@ internal sealed partial class PvsSystem : EntitySystem
 
         InitializeDirty();
         InitializePvsArray();
+        InitializeUpdateBudget();
     }
 
     public override void Shutdown()
@@ -303,6 +304,7 @@ internal sealed partial class PvsSystem : EntitySystem
         WaitLeaveTask();
         session.LastReceivedAck = _gameTiming.CurTick;
         session.RequestedFull = true;
+        _seenAllEnts.Remove(session.Session);
         session.FullResyncTick = _gameTiming.CurTick;
         ClearSendHistory(session);
         ClearPlayerPvsData(session);
@@ -340,7 +342,9 @@ internal sealed partial class PvsSystem : EntitySystem
     private void GetEntityStates(PvsSession session)
     {
         // First, we send the client's own viewers. we want to ALWAYS send these, regardless of any pvs budget.
+        session.SuppressUpdateBudget = true;
         AddForcedEntities(session);
+        session.SuppressUpdateBudget = false;
 
         // After processing the entity's viewers, we set actual, budget limits.
         // ReSharper disable once ConditionIsAlwaysTrueOrFalseAccordingToNullableAPIContract
@@ -464,15 +468,24 @@ internal sealed partial class PvsSystem : EntitySystem
 
         ProcessQueuedAcks();
 
+        // Switching to an unculled/debug view must not abandon states retained
+        // by the visibility-only ACK path. Use the existing full-resync protocol,
+        // on the game thread before any current-frame serialization starts.
+        foreach (var session in _sessions)
+            if ((!CullingEnabled || session.DisableCulling) && session.PendingUpdates.Count != 0)
+                ForceFullState(session);
+
         // Figure out what chunks players can see and cache some chunk data.
         if (CullingEnabled)
         {
             GetVisibleChunks();
             ProcessVisibleChunks();
             PrepareComponentCandidates();
+            PrepareCommonComponentStates();
         }
         else
         {
+            ClearComponentCandidates();
             foreach (var session in _sessions)
                 PrepareSessionViewData(session);
         }
@@ -529,10 +542,12 @@ internal sealed partial class PvsSystem : EntitySystem
 
     internal void CacheSessionData(ICommonSession[] players)
     {
+        _serializationSessions.Clear();
         Array.Resize(ref _sessions, players.Length);
         for (var i = 0; i < players.Length; i++)
         {
             _sessions[i] = GetOrNewPvsSession(players[i]);
+            _serializationSessions.Add(_sessions[i]);
         }
     }
 

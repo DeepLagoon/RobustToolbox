@@ -24,13 +24,18 @@ internal sealed partial class PvsSystem
     /// <returns>New entity State for the given entity.</returns>
     private EntityState GetEntityState(ICommonSession? player, EntityUid entityUid, GameTick fromTick, MetaDataComponent meta, PvsSession? diagnostics = null)
     {
-        var changed = GetComponentChangeList(meta.NetComponents.Count);
-
         bool sendCompList = meta.LastComponentRemoved > fromTick;
+        var candidates = StateComponents(entityUid, meta, fromTick, sendCompList);
+        // The shared candidate snapshot often contains only one dirty component of a large
+        // entity. Reserve for that snapshot, not every component attached to the entity.
+        var changed = GetComponentChangeList(candidates.Count);
         HashSet<ushort>? netComps = sendCompList ? GetNetComponentSet() : null;
         var stateEv = new ComponentGetState(player, fromTick);
+        // Keep the disabled/empty cache off the component hot path. The experimental
+        // cache must not add another non-inlined call for every component by default.
+        var commonStates = player != null && HasCommonComponentStates;
 
-        foreach (var (netId, component) in StateComponents(entityUid, meta, fromTick, sendCompList))
+        foreach (var (netId, component) in candidates)
         {
             DebugTools.Assert(component.NetSyncEnabled);
 
@@ -53,12 +58,17 @@ internal sealed partial class PvsSystem
             if (component.SessionSpecific && player != null && !EntityManager.CanGetComponentState(component, player))
                 continue;
 
-            var state = ComponentState(entityUid, component, netId, ref stateEv, out var excludeReplays, diagnostics);
+            bool excludeReplays;
+            var state = commonStates
+                ? CommonComponentState(entityUid, component, netId, ref stateEv, out excludeReplays, diagnostics)
+                : BuildComponentState(entityUid, component, netId, ref stateEv, out excludeReplays, diagnostics);
 
             if (state is IComponentDeltaState && fromTick <= component.CreationTick)
             {
                 var fullStateEv = new ComponentGetState(player, GameTick.Zero);
-                state = ComponentState(entityUid, component, netId, ref fullStateEv, out excludeReplays, diagnostics);
+                state = commonStates
+                    ? CommonComponentState(entityUid, component, netId, ref fullStateEv, out excludeReplays, diagnostics)
+                    : BuildComponentState(entityUid, component, netId, ref fullStateEv, out excludeReplays, diagnostics);
             }
 
             if (excludeReplays && player == null)
@@ -66,11 +76,13 @@ internal sealed partial class PvsSystem
 
             changed.Add(new ComponentChange(netId, state, component.LastModifiedTick));
 
-            if (state != null)
+#if DEBUG
+            if (state is IComponentDeltaState && fromTick <= component.CreationTick)
             {
-                DebugTools.Assert(fromTick > component.CreationTick || state is not IComponentDeltaState,
+                DebugTools.Assert(false,
                     $"Expected full state for {ToPrettyString(entityUid)} / {EntityManager.ComponentFactory.CompName(component.GetType())}; got {state.GetType().Name}. From={fromTick}, event from={stateEv.FromTick}, creation={component.CreationTick}, modified={component.LastModifiedTick}.");
             }
+#endif
 
             if (sendCompList)
                 netComps!.Add(netId);
@@ -83,9 +95,33 @@ internal sealed partial class PvsSystem
         return entState;
     }
 
-    private IComponentState? ComponentState(EntityUid uid, IComponent comp, ushort netId, ref ComponentGetState stateEv, out bool excludeReplays, PvsSession? diagnostics = null)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private IComponentState? BuildComponentState(EntityUid uid, IComponent comp, ushort netId,
+        ref ComponentGetState stateEv, out bool excludeReplays, PvsSession? diagnostics = null)
     {
-        DebugTools.Assert(comp.NetSyncEnabled, $"Attempting to get component state for an un-synced component: {comp.GetType()}");
+        if (diagnostics?.Timing.Detailed == true)
+            return BuildMeasuredComponentState(uid, comp, netId, ref stateEv, out excludeReplays, diagnostics);
+#if DEBUG
+        if (!comp.NetSyncEnabled)
+            DebugTools.Assert(false, $"Attempting to get component state for an un-synced component: {comp.GetType()}");
+#endif
+        // The ordinary path needs no sampling, dictionary aggregation or exception
+        // accounting. Let it inline into the recipient loop. Handler exceptions still
+        // reach the existing per-session serialization error boundary unchanged.
+        stateEv.State = null;
+        stateEv.ExcludeReplays = false;
+        _getStateHandlers![netId]?.Invoke(uid, comp, ref Unsafe.As<ComponentGetState, EntityEventBus.Unit>(ref stateEv));
+        excludeReplays = stateEv.ExcludeReplays;
+        return stateEv.State;
+    }
+
+    private IComponentState? BuildMeasuredComponentState(EntityUid uid, IComponent comp, ushort netId,
+        ref ComponentGetState stateEv, out bool excludeReplays, PvsSession diagnostics)
+    {
+#if DEBUG
+        if (!comp.NetSyncEnabled)
+            DebugTools.Assert(false, $"Attempting to get component state for an un-synced component: {comp.GetType()}");
+#endif
         // Reset the ComponentGetState data.
         stateEv.State = null;
         stateEv.ExcludeReplays = false;
@@ -147,6 +183,7 @@ internal sealed partial class PvsSystem
         var bus = EntityManager.EventBusInternal;
         var changed = GetComponentChangeList(meta.NetComponents.Count);
         var stateEv = new ComponentGetState(player, GameTick.Zero);
+        var commonStates = HasCommonComponentStates;
 
         HashSet<ushort> netComps = GetNetComponentSet();
 
@@ -160,7 +197,9 @@ internal sealed partial class PvsSystem
             if (component.SessionSpecific && !EntityManager.CanGetComponentState(bus, component, player))
                 continue;
 
-            var state = ComponentState(entityUid, component, netId, ref stateEv, out _, diagnostics);
+            var state = commonStates
+                ? CommonComponentState(entityUid, component, netId, ref stateEv, out _, diagnostics)
+                : BuildComponentState(entityUid, component, netId, ref stateEv, out _, diagnostics);
             DebugTools.Assert(state is not IComponentDeltaState);
             changed.Add(new ComponentChange(netId, state, component.LastModifiedTick));
             netComps.Add(netId);

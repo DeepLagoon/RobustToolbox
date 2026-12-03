@@ -1601,9 +1601,6 @@ public abstract partial class SharedTransformSystem
         }
     }
 
-    private static readonly string[] LocalPositionRotationFields =
-        [nameof(TransformComponent.LocalPosition), nameof(TransformComponent.LocalRotation)];
-
     [Obsolete("Use override with EntityUid")]
     public void SetLocalPositionRotation(TransformComponent xform, Vector2 pos, Angle rot)
         => SetLocalPositionRotation(xform.Owner, pos, rot, xform);
@@ -1647,12 +1644,9 @@ public abstract partial class SharedTransformSystem
             return;
 
         var meta = MetaData(uid);
-        if (positionChanged && rotationChanged)
-            DirtyFields(uid, xform, meta, LocalPositionRotationFields);
-        else if (positionChanged)
-            DirtyField(uid, xform, nameof(TransformComponent.LocalPosition), meta);
-        else
-            DirtyField(uid, xform, nameof(TransformComponent.LocalRotation), meta);
+        var fields = (positionChanged ? 1UL << TransformLocalPositionIndex : 0)
+                   | (rotationChanged ? 1UL << TransformLocalRotationIndex : 0);
+        EntityManager.DirtyFieldMask(uid, xform, fields, meta);
         xform.MatricesDirty = true;
 
         if (!xform.Initialized)

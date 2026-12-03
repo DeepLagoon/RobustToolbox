@@ -202,6 +202,7 @@ internal sealed partial class PvsSystem
     /// </summary>
     private void ClearPlayerPvsData(PvsSession session)
     {
+        session.PendingUpdates.Clear();
         session.DataMemory.Clear();
     }
 
@@ -214,6 +215,7 @@ internal sealed partial class PvsSystem
     {
         foreach (var playerData in PlayerData.Values)
         {
+            playerData.PendingUpdates.Remove(index);
             ref var entry = ref playerData.DataMemory.GetRef(index.Index);
             entry = default;
         }
@@ -239,6 +241,7 @@ internal sealed partial class PvsSystem
 
     private static void FreeSessionDataMemory(PvsSession session)
     {
+        session.PendingUpdates.Clear();
         session.DataMemory.Dispose();
     }
 

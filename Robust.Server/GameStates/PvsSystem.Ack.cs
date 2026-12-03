@@ -56,7 +56,7 @@ internal sealed partial class PvsSystem
             var data = GetOrNewPvsSession(session);
             data.QueuedAck = true;
             // Non-serialized sessions still consume ACKs without retaining a pending job.
-            if (Array.IndexOf(_sessions, data) < 0)
+            if (!_serializationSessions.Contains(data))
                 ProcessSessionQueuedAck(data);
         }
 
@@ -137,7 +137,7 @@ internal sealed partial class PvsSystem
             ref var data = ref sessionData[intPtr.Index];
             DebugTools.AssertNotEqual(data.LastSeen, GameTick.Zero);
             DebugTools.Assert(data.LastSeen >= ackedTick); // LastSent may equal ackedTick if the packet was sent reliably.
-            data.EntityLastAcked = ackedTick;
+            AcknowledgeEntityUpdate(session, intPtr, ref data, ackedTick);
         }
 
         // The client acked a tick. If they requested a full state, this ack happened some time after that, so we can safely set this to false

@@ -195,7 +195,7 @@ internal sealed partial class PvsSystem
         // parent was explicitly postponed by this tick's byte budget.
         if (session.Budget.EntryBytesExhausted)
         {
-            var parent = _xformQuery.GetComponent(uid).ParentUid;
+            var parent = FrameTransform(uid).ParentUid;
             if (parent.IsValid() && _metaQuery.TryGetComponent(parent, out var parentMeta)
                 && session.DataMemory.GetRef(parentMeta.PvsData.Index).ByteDeferredTick == _gameTiming.CurTick)
             {
@@ -204,7 +204,14 @@ internal sealed partial class PvsSystem
             }
         }
 
-        var (entered, exceeded) = IsEnteringPvsRange(ref data, fromTick, session.LastSerializedTick, ref session.Budget);
+        if (DeferKnownUpdate(session, uid, index, ref data, modified, out var stateBaseline))
+            return true;
+        // A held baseline does not make a continuously visible entity a new entry.
+        // On a genuine re-entry retain the ordinary creation/parent budgets.
+        var heldUpdate = session.PendingUpdates.Count != 0 && session.PendingUpdates.ContainsKey(index);
+        var (entered, exceeded) = IsEnteringPvsRange(ref data,
+            heldUpdate && !session.RequestedFull ? stateBaseline : fromTick,
+            session.LastSerializedTick, ref session.Budget);
         if (exceeded)
         {
             if (entered && session.Budget.EntryBytesExhausted)
@@ -218,8 +225,8 @@ internal sealed partial class PvsSystem
             state = GetFullEntityState(session.Session, uid, meta, _detailPvs ? session : null);
         else if (entered)
             state = GetEntityState(session.Session, uid, data.EntityLastAcked, meta, _detailPvs ? session : null);
-        else if (modified > fromTick)
-            state = GetEntityState(session.Session, uid, fromTick, meta, _detailPvs ? session : null);
+        else if (modified > stateBaseline)
+            state = GetEntityState(session.Session, uid, stateBaseline, meta, _detailPvs ? session : null);
 
         if (state != null && entered && session.Budget.EntryBytesLimit > 0)
         {
@@ -252,6 +259,9 @@ internal sealed partial class PvsSystem
         session.ToSend!.Add(index);
         if (state != null)
         {
+            session.Budget.DirtyCount++;
+            if (heldUpdate && session.PendingUpdates[index] is var pending && pending.Sent == GameTick.Zero)
+                session.PendingUpdates[index] = pending with { Sent = _gameTiming.CurTick };
             if (session.RequestedFull || entered || !state.Empty)
                 session.States.Add(state);
             else
