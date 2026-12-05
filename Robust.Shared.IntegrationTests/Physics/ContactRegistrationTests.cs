@@ -10,6 +10,7 @@ using Robust.Shared.Physics;
 using Robust.Shared.Physics.Collision.Shapes;
 using Robust.Shared.Physics.Components;
 using Robust.Shared.Physics.Dynamics;
+using Robust.Shared.Physics.Dynamics.Contacts;
 using Robust.Shared.Physics.Events;
 using Robust.Shared.Physics.Systems;
 using Robust.Shared.Reflection;
@@ -20,6 +21,67 @@ namespace Robust.UnitTesting.Shared.Physics;
 [TestFixture]
 public sealed class ContactRegistrationTests : RobustIntegrationTest
 {
+    [Test]
+    public void FilterCallbackCanGrowTheContactPassBeyondItsInitialBuffer()
+    {
+        var sim = RobustServerSimulation.NewSimulation()
+            .RegisterEntitySystems(factory => factory.LoadExtraSystemType<ContactFilterCallback>())
+            .InitializeInstance();
+        var entities = sim.Resolve<IEntityManager>();
+        var map = sim.CreateMap();
+        var physics = entities.System<SharedPhysicsSystem>();
+        var a = Spawn(entities, map.Uid, new PhysShapeCircle(.5f), BodyType.Static, Vector2.Zero);
+        for (var i = 0; i < 2; i++)
+        {
+            var b = Spawn(entities, map.Uid, new PhysShapeCircle(.5f), BodyType.Dynamic, new Vector2(.25f, 0));
+            physics.AddPair("body", "body", a.Fixture.Proxies[0], b.Fixture.Proxies[0]);
+        }
+        a.Body.Contacts.First!.Value.Flags |= ContactFlags.Filter;
+        entities.System<ContactFilterCallback>().OnFilter = () =>
+        {
+            for (var i = 0; i < 96; i++)
+            {
+                var b = Spawn(entities, map.Uid, new PhysShapeCircle(.5f), BodyType.Dynamic, new Vector2(.25f, 0));
+                physics.AddPair("body", "body", a.Fixture.Proxies[0], b.Fixture.Proxies[0]);
+            }
+        };
+
+        Assert.DoesNotThrow(() => physics.CollideContacts());
+        Assert.That(a.Fixture.Contacts, Has.Count.EqualTo(98));
+        Assert.That(a.Body.Contacts, Has.Count.EqualTo(98));
+        foreach (var contact in a.Body.Contacts)
+        {
+            Assert.That(contact.Enabled, Is.True);
+            Assert.That(contact.MapNode.List, Is.Not.Null);
+            Assert.That(contact.BodyANode.List, Is.SameAs(contact.BodyA!.Contacts));
+            Assert.That(contact.BodyBNode.List, Is.SameAs(contact.BodyB!.Contacts));
+        }
+        Assert.DoesNotThrow(() => physics.CollideContacts());
+        Assert.That(a.Body.Contacts, Has.Count.EqualTo(98));
+    }
+
+    [Test]
+    public void AThrowingFilterDoesNotBreakTheNextContactPass()
+    {
+        var sim = RobustServerSimulation.NewSimulation()
+            .RegisterEntitySystems(factory => factory.LoadExtraSystemType<ContactFilterCallback>())
+            .InitializeInstance();
+        var entities = sim.Resolve<IEntityManager>();
+        var map = sim.CreateMap();
+        var physics = entities.System<SharedPhysicsSystem>();
+        var a = Spawn(entities, map.Uid, new PhysShapeCircle(.5f), BodyType.Static, Vector2.Zero);
+        var b = Spawn(entities, map.Uid, new PhysShapeCircle(.5f), BodyType.Dynamic, new Vector2(.25f, 0));
+        physics.AddPair("body", "body", a.Fixture.Proxies[0], b.Fixture.Proxies[0]);
+        a.Body.Contacts.First!.Value.Flags |= ContactFlags.Filter;
+        entities.System<ContactFilterCallback>().OnFilter = () => throw new InvalidOperationException("test filter failure");
+        Assert.Throws<InvalidOperationException>(() => physics.CollideContacts());
+        AssertComplete(a, b);
+        Assert.DoesNotThrow(() => physics.CollideContacts());
+        AssertComplete(a, b);
+        physics.DestroyContact(a.Body.Contacts.First!.Value);
+        AssertEmpty(a, b);
+    }
+
     [Test, Combinatorial]
     public async Task RepeatedPairsLeaveOneCompleteContact(
         [Values] bool client, [Values] bool multipleChildren, [Values] bool hard)
