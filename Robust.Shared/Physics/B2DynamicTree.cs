@@ -894,6 +894,7 @@ namespace Robust.Shared.Physics
         {
             ref var leaf = ref _nodes[proxy];
             Assert(leaf.IsLeaf && aabb.IsValid());
+            if (leaf.Aabb.Equals(aabb)) return true;
             var parentIndex = leaf.Parent;
             if (parentIndex != Proxy.Free && !_nodes[parentIndex].Aabb.Contains(aabb))
                 return false;

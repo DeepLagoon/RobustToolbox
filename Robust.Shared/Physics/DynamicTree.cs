@@ -206,7 +206,8 @@ namespace Robust.Shared.Physics
                 return true;
             }
 
-            _b2Tree.MoveProxy(proxy, newBox.Value);
+            if (!_b2Tree.TryRefitProxy(proxy, newBox.Value))
+                _b2Tree.MoveProxy(proxy, newBox.Value);
             return true;
         }
 
@@ -347,7 +348,7 @@ namespace Robust.Shared.Physics
 
             if (proxy == DynamicTree.Proxy.Free)
                 proxy = _b2Tree.CreateProxy(aabb.Value, uint.MaxValue, item);
-            else
+            else if (!_b2Tree.TryRefitProxy(proxy, aabb.Value))
                 _b2Tree.MoveProxy(proxy, aabb.Value);
         }
 
