@@ -215,7 +215,6 @@ internal sealed partial class PvsSystem
     {
         foreach (var playerData in PlayerData.Values)
         {
-            playerData.PendingUpdates.Remove(index);
             ref var entry = ref playerData.DataMemory.GetRef(index.Index);
             entry = default;
         }
@@ -349,8 +348,18 @@ internal sealed partial class PvsSystem
         }
         #endif
 
-        if (_deletionJob.ToClear.Count > 16)
+        // PendingUpdates is an ordinary Dictionary also used by current ACK/state
+        // processing. Remove tombstones on the game thread before native-only workers
+        // start; neither workers nor parallel entity jobs may mutate that dictionary.
+        foreach (var session in PlayerData.Values)
         {
+            if (session.PendingUpdates.Count == 0) continue;
+            foreach (var index in _deletionJob.ToClear) session.PendingUpdates.Remove(index);
+        }
+
+        if (_deletionJob.ToClear.Count > 16 && PlayerData.Count > 0)
+        {
+            _deletionJob.Sessions.AddRange(PlayerData.Values);
             _deletionTask = _parallelManager.Process(_deletionJob, _deletionJob.Count);
             return;
         }
@@ -369,17 +378,20 @@ internal sealed partial class PvsSystem
         _dataFreeListHead = index;
     }
 
-    private record struct PvsDeletionsJob(PvsSystem _pvs) : IParallelRobustJob
+    private sealed class PvsDeletionsJob : IParallelRobustJob
     {
         public int BatchSize => 8;
-        private PvsSystem _pvs = _pvs;
         public List<PvsIndex> ToClear = new();
+        public List<PvsSession> Sessions = new();
 
-        public int Count => ToClear.Count;
+        // Partition by recipient: each worker writes one contiguous session region,
+        // avoiding cross-worker cache-line contention between adjacent entity entries.
+        public int Count => Sessions.Count;
 
         public void Execute(int index)
         {
-            _pvs.ClearEntityPvsData(ToClear[index]);
+            var memory = Sessions[index].DataMemory;
+            foreach (var entity in ToClear) memory.GetRef(entity.Index) = default;
         }
     }
 }

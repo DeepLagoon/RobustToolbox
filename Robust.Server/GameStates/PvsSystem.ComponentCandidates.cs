@@ -2,9 +2,17 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using Robust.Shared.GameObjects;
+using Robust.Shared.Configuration;
 using Robust.Shared.Timing;
 
 namespace Robust.Server.GameStates;
+
+[CVarDefs]
+internal static class PvsCandidateCacheCVars
+{
+    // Both paths retain recipient-specific state generation and authorization.
+    public static readonly CVarDef<bool> Enabled = CVarDef.Create("net.pvs_component_candidates", true, CVar.SERVERONLY);
+}
 
 internal sealed partial class PvsSystem
 {
@@ -25,20 +33,30 @@ internal sealed partial class PvsSystem
     private void PrepareComponentCandidates()
     {
         ClearComponentCandidates();
-        if (_sessions.Length < CandidateMinimumViewers || _gameTiming.CurTick.Value <= CandidateHistoryTicks)
+        if (!_configManager.GetCVar(PvsCandidateCacheCVars.Enabled) || _sessions.Length < CandidateMinimumViewers || _gameTiming.CurTick.Value <= CandidateHistoryTicks)
             return;
 
         _candidateTick = _gameTiming.CurTick;
         _candidateFromTick = _candidateTick - CandidateHistoryTicks;
         var references = 0;
         foreach (var session in _sessions)
-        foreach (var chunk in session.ChunkSet)
         {
-            if (++references > CandidateEntityLimit * CandidateMinimumViewers)
-                return;
-            ref var count = ref CollectionsMarshal.GetValueRefOrAddDefault(_candidateViewers, chunk, out _);
-            count++;
+            foreach (var chunk in session.ChunkSet)
+            {
+                if (references >= CandidateEntityLimit * CandidateMinimumViewers)
+                    break;
+                references++;
+                ref var count = ref CollectionsMarshal.GetValueRefOrAddDefault(_candidateViewers, chunk, out _);
+                count++;
+            }
+            if (references >= CandidateEntityLimit * CandidateMinimumViewers)
+                break;
         }
+
+        // The reference budget bounds preparation, not its usefulness. Keep
+        // candidates from the scanned prefix instead of discarding all work
+        // when a large number of viewers/chunks exceeds that budget. Uncached
+        // entities still follow the ordinary recipient-specific state path.
 
         var entities = 0;
         var remaining = CandidateComponentLimit;

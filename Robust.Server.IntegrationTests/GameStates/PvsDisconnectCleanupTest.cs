@@ -12,12 +12,91 @@ using Robust.Shared.Map;
 using Robust.Shared.Network;
 using Robust.Shared.Player;
 using Robust.Shared.Utility;
+using Robust.Shared.Timing;
 
 namespace Robust.UnitTesting.Server.GameStates;
 
 [TestFixture]
 public sealed class PvsDisconnectCleanupTest : RobustIntegrationTest
 {
+    [TestCase(2)]
+    [TestCase(200)]
+    public async Task BulkRetirementPartitionsNativeWritesByRecipientAndKeepsDictionariesOnTheGameThread(int players)
+    {
+        using var server = StartServer(new ServerIntegrationOptions { Pool = false });
+        await server.WaitIdleAsync();
+        var sessions = await server.AddDummySessions(players);
+        await server.WaitPost(() =>
+        {
+            var entities = server.EntMan;
+            var pvs = server.System<PvsSystem>();
+            server.CfgMan.SetCVar(CVars.NetForceAckThreshold, 2);
+            pvs.ProcessDisconnections();
+            pvs.CacheSessionData(sessions);
+            var map = server.System<SharedMapSystem>().CreateMap();
+            var kept = entities.SpawnEntity(null, new EntityCoordinates(map, Vector2.Zero));
+            var keep = entities.GetComponent<MetaDataComponent>(kept).PvsData;
+            var retired = Enumerable.Range(0, 1024).Select(_ => entities.SpawnEntity(null, new EntityCoordinates(map, Vector2.One))).ToArray();
+            var indexes = retired.Select(uid => entities.GetComponent<MetaDataComponent>(uid).PvsData).ToArray();
+            foreach (var session in sessions)
+            {
+                var data = pvs.PlayerData[session];
+                data.DataMemory.GetRef(keep.Index).LastSeen = new GameTick(17);
+                foreach (var index in indexes.Append(keep))
+                {
+                    data.PendingUpdates.Add(index, new(GameTick.Zero, new GameTick(1), GameTick.Zero));
+                    if (index == keep) continue;
+                    ref var entry = ref data.DataMemory.GetRef(index.Index);
+                    entry.LastSeen = new GameTick(10); entry.LastLeftView = new GameTick(11);
+                    entry.EntityLastAcked = new GameTick(12); entry.ByteDeferredTick = new GameTick(13);
+                }
+            }
+            foreach (var uid in retired) entities.DeleteEntity(uid);
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            void Process()
+            {
+                // Advance the dirty-ring end-of-tick contract together with the
+                // quarantine clock, so subsequent real allocations remain valid.
+                for (var tick = 0; tick <= pvs.ForceAckThreshold; tick++)
+                {
+                    typeof(PvsSystem).GetMethod("CleanupDirty", flags)!.Invoke(pvs, null);
+                    server.Timing.CurTick += 1;
+                }
+                typeof(PvsSystem).GetMethod("ProcessDeletions", flags)!.Invoke(pvs, null);
+            }
+            Process(); // Quarantine before retired indices are touched by workers.
+            Process();
+            var job = typeof(PvsSystem).GetField("_deletionJob", flags)!.GetValue(pvs)!;
+            Assert.That(job.GetType().GetProperty("Count")!.GetValue(job), Is.EqualTo(players),
+                "A mutable recipient region must belong to exactly one deletion work item.");
+            foreach (var session in sessions)
+                Assert.That(pvs.PlayerData[session].PendingUpdates.Keys, Is.EquivalentTo(new[] { keep }),
+                    "Mutable dictionaries must be cleaned before asynchronous native-only writes start.");
+            typeof(PvsSystem).GetMethod("WaitDeletionTask", flags)!.Invoke(pvs, null);
+            var retained = (List<PvsSession>)job.GetType().GetField("Sessions")!.GetValue(job)!;
+            Assert.That(retained, Is.Empty, "A completed deletion job must release recipient references.");
+            foreach (var session in sessions)
+            {
+                var data = pvs.PlayerData[session];
+                Assert.That(data.DataMemory.GetRef(keep.Index).LastSeen, Is.EqualTo(new GameTick(17)));
+                foreach (var index in indexes)
+                {
+                    ref var entry = ref data.DataMemory.GetRef(index.Index);
+                    Assert.That(entry.LastSeen, Is.EqualTo(GameTick.Zero));
+                    Assert.That(entry.LastLeftView, Is.EqualTo(GameTick.Zero));
+                    Assert.That(entry.EntityLastAcked, Is.EqualTo(GameTick.Zero));
+                    Assert.That(entry.ByteDeferredTick, Is.EqualTo(GameTick.Zero));
+                }
+            }
+            Process(); // Return fully cleared cells to the free list.
+            var replacement = entities.SpawnEntity(null, new EntityCoordinates(map, Vector2.Zero));
+            var reused = entities.GetComponent<MetaDataComponent>(replacement).PvsData;
+            Assert.That(indexes, Does.Contain(reused));
+            foreach (var session in sessions)
+                Assert.That(pvs.PlayerData[session].DataMemory.GetRef(reused.Index).LastSeen, Is.EqualTo(GameTick.Zero));
+        });
+    }
+
     [TestCase(false)]
     [TestCase(true)]
     public async Task DisconnectedSessionReleasesStorageAndLeavesNoPendingReference(bool asyncPvs)

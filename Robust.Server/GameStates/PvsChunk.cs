@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using Robust.Shared.GameObjects;
 using Robust.Shared.Map;
 using Robust.Shared.Maths;
@@ -12,6 +13,18 @@ namespace Robust.Server.GameStates;
 
 internal sealed class PvsChunk
 {
+    private readonly int _identityHash;
+
+    public PvsChunk()
+    {
+        // Chunk/viewer sets repeatedly hash these pooled reference objects. Keep
+        // precisely the normal identity hash, without returning to the runtime
+        // object-header helper on every lookup. Wipe must not change this value.
+        _identityHash = RuntimeHelpers.GetHashCode(this);
+    }
+
+    public override int GetHashCode() => _identityHash;
+
     /// <summary>
     /// The root of this chunk. This should either be a map or a grid.
     /// </summary>
@@ -146,8 +159,8 @@ internal sealed class PvsChunk
             if (!meta.TryGetComponent(chunkEntity, out var chunkMeta) ||
                 chunkMeta.EntityLifeStage >= EntityLifeStage.Terminating)
             {
-                DebugTools.Assert($"PVS chunk contains a deleted or terminating chunk entity: {chunkEntity}");
                 MarkDirty();
+                DebugTools.Assert($"PVS chunk contains a deleted or terminating chunk entity: {chunkEntity}");
                 return false;
             }
 
@@ -162,8 +175,8 @@ internal sealed class PvsChunk
                 || !xform.TryGetComponent(child, out var childXform)
                 || childMeta.EntityLifeStage >= EntityLifeStage.Terminating)
             {
-                DebugTools.Assert($"PVS chunk contains a delete or terminating entity: {child}");
                 MarkDirty();
+                DebugTools.Assert($"PVS chunk contains a delete or terminating entity: {child}");
                 return false;
             }
 
@@ -210,8 +223,8 @@ internal sealed class PvsChunk
                         || !xform.TryGetComponent(child, out var childXform)
                         || childMeta.EntityLifeStage >= EntityLifeStage.Terminating)
                     {
-                        DebugTools.Assert($"PVS chunk contains a delete or terminating entity: {child}");
                         MarkDirty();
+                        DebugTools.Assert($"PVS chunk contains a delete or terminating entity: {child}");
                         return false;
                     }
 

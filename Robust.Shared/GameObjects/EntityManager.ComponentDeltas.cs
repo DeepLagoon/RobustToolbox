@@ -1,6 +1,8 @@
 using System;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using Robust.Shared.Timing;
 
 namespace Robust.Shared.GameObjects;
@@ -38,7 +40,21 @@ public abstract partial class EntityManager
 
         ulong fields = 0;
         var modified = delta.LastModifiedFields;
-        for (var i = 0; i < modified.Length; i++)
+        var i = 0;
+        // GameTick is one unsigned 32-bit value. Compare four independent field
+        // timestamps at once; each comparison contributes exactly one mask bit.
+        // No overread is allowed, and unsigned comparisons retain long-uptime ticks.
+        if (Vector128.IsHardwareAccelerated && modified.Length >= 4)
+        {
+            ref var first = ref Unsafe.As<GameTick, uint>(ref MemoryMarshal.GetArrayDataReference(modified));
+            var baseline = Vector128.Create(fromTick.Value);
+            for (; i <= modified.Length - 4; i += 4)
+            {
+                var newer = Vector128.GreaterThan(Vector128.LoadUnsafe(ref first, (nuint)i), baseline);
+                fields |= (ulong)Vector128.ExtractMostSignificantBits(newer) << i;
+            }
+        }
+        for (; i < modified.Length; i++)
         {
             var lastUpdate = modified[i];
 

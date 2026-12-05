@@ -1,12 +1,14 @@
 using System;
 using System.IO;
+using System.Text;
+using NetSerializer;
 using Robust.Shared.GameObjects;
 using Robust.Shared.Serialization;
 
 namespace Robust.Server.GameStates;
 
 /// <summary>Counts the native codec's exact entry size without materializing a second payload.</summary>
-internal sealed class PvsStateSizeCounter : Stream
+internal sealed class PvsStateSizeCounter : Stream, ISerializationByteCounter
 {
     [ThreadStatic] private static PvsStateSizeCounter? _cached;
     private bool _active;
@@ -56,6 +58,20 @@ internal sealed class PvsStateSizeCounter : Stream
 
     public override void Write(ReadOnlySpan<byte> buffer) => Advance(buffer.Length);
     public override void WriteByte(byte value) => Advance(1);
+    void ISerializationByteCounter.CountUtf8String(string value)
+    {
+        // Preserve the native string headers exactly. The mapped-string writer
+        // already handles null/mapped values before reaching this count-only path.
+        if (value.Length == 0)
+        {
+            Primitives.WritePrimitive(this, 1u);
+            return;
+        }
+        var bytes = Encoding.UTF8.GetByteCount(value);
+        Primitives.WritePrimitive(this, (uint) bytes + 1);
+        Primitives.WritePrimitive(this, (uint) value.Length);
+        Advance(bytes);
+    }
 
     private void Advance(int count)
     {

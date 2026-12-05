@@ -24,7 +24,8 @@ internal static class PvsCommonStateCVars
 internal sealed partial class PvsSystem
 {
     private const int CommonStateLimit = 8192;
-    private readonly Dictionary<(EntityUid Entity, ushort Component, GameTick From), CommonStateSlot> _commonStates = new();
+    private readonly Dictionary<(EntityUid Entity, ushort Component, ulong Shape), CommonStateSlot> _commonStates = new();
+    private readonly HashSet<EntityUid> _commonStateEntities = new();
     private readonly Dictionary<GameTick, int> _commonStateViewers = new();
     private readonly List<GameTick> _commonStateBaselines = new();
     private readonly List<CommonStateSlot> _commonStateSlots = new();
@@ -37,23 +38,19 @@ internal sealed partial class PvsSystem
         public IComponent? Component;
         public GameTick Modified;
         public GameTick Created;
-        private GameTick _from;
-        private ulong _aspects;
+        private ulong _shape;
         public IComponentState? State;
         public bool ExcludeReplays;
         public int Ready;
         private (Vector2, Angle, EntityUid, bool, bool) _transform;
         private (bool, bool, bool, BodyStatus, Vector2, float, BodyType, float, float, float, Vector2, float) _physics;
 
-        public void Capture(IComponent component, GameTick from)
+        public void Capture(IComponent component, ulong shape)
         {
             Component = component;
             Modified = component.LastModifiedTick;
             Created = component.CreationTick;
-            _from = from;
-            _aspects = from > Created && component is IComponentDelta delta
-                ? Robust.Shared.GameObjects.EntityManager.GetModifiedAspects(delta, from)
-                : 0;
+            _shape = shape;
             if (component is TransformComponent x)
                 _transform = (x.LocalPosition, x.LocalRotation, x.ParentUid, x.NoLocalRotation, x.Anchored);
             else if (component is PhysicsComponent p)
@@ -61,21 +58,40 @@ internal sealed partial class PvsSystem
                     p.AngularVelocity, p.BodyType, p.Friction, p.LinearDamping, p.AngularDamping, p.Force, p.Torque);
         }
 
-        public bool Matches(IComponent component) => ReferenceEquals(Component, component)
+        public bool Matches(IComponent component, ulong shape) => ReferenceEquals(Component, component)
             && Modified == component.LastModifiedTick && Created == component.CreationTick
             && !component.Deleted && component.Initialized
             && !component.SendOnlyToOwner && !component.SessionSpecific
             // Dirty ticks have tick precision: a second mutation in the same tick must
             // invalidate the snapshot as well. Compare exact native inputs, not a hash.
-            && (component is TransformComponent x
-                ? _transform.Equals((x.LocalPosition, x.LocalRotation, x.ParentUid, x.NoLocalRotation, x.Anchored))
-                : component is PhysicsComponent p && _physics.Equals((p.CanCollide, p.SleepingAllowed,
-                    p.FixedRotation, p.BodyStatus, p.LinearVelocity, p.AngularVelocity, p.BodyType,
-                    p.Friction, p.LinearDamping, p.AngularDamping, p.Force, p.Torque)))
+            && NativeValuesMatch(component, shape)
             // DirtyField can widen a delta within this tick without changing a value.
             // Matching values alone would reuse a state that omits that forced field.
-            && (_from <= Created || component is not IComponentDelta delta
-                || _aspects == Robust.Shared.GameObjects.EntityManager.GetModifiedAspects(delta, _from));
+            && _shape == shape;
+
+        private bool NativeValuesMatch(IComponent component, ulong shape)
+        {
+            // Movement deltas are the common case. Unsent fields cannot change
+            // their payload; dirtying another field changes the shape separately.
+            if (component is TransformComponent x)
+            {
+                const ulong position = 1UL << SharedTransformSystem.TransformLocalPositionIndex;
+                const ulong rotation = 1UL << SharedTransformSystem.TransformLocalRotationIndex;
+                if (shape == position) return _transform.Item1.Equals(x.LocalPosition);
+                if (shape == (position | rotation))
+                    return _transform.Item1.Equals(x.LocalPosition) && _transform.Item2.Equals(x.LocalRotation);
+                return _transform.Equals((x.LocalPosition, x.LocalRotation, x.ParentUid, x.NoLocalRotation, x.Anchored));
+            }
+            if (component is not PhysicsComponent p) return false;
+            const ulong linear = 1UL << PhysicsComponentDeltaState.LinearVelocityIndex;
+            const ulong angular = 1UL << PhysicsComponentDeltaState.AngularVelocityIndex;
+            if (shape == linear) return _physics.Item5.Equals(p.LinearVelocity);
+            if (shape == (linear | angular))
+                return _physics.Item5.Equals(p.LinearVelocity) && _physics.Item6.Equals(p.AngularVelocity);
+            return _physics.Equals((p.CanCollide, p.SleepingAllowed, p.FixedRotation, p.BodyStatus,
+                p.LinearVelocity, p.AngularVelocity, p.BodyType, p.Friction, p.LinearDamping,
+                p.AngularDamping, p.Force, p.Torque));
+        }
 
         public void Clear()
         {
@@ -117,9 +133,10 @@ internal sealed partial class PvsSystem
                 CountCommonBaseline(session.LastReceivedAck);
         }
 
-        foreach (var (from, viewers) in _commonStateViewers)
-            if (viewers >= CandidateMinimumViewers)
-                _commonStateBaselines.Add(from);
+        // Candidate chunks already have several viewers. Their ACKs need not be
+        // equal: native deltas with exactly the same fields have equal payloads.
+        foreach (var from in _commonStateViewers.Keys)
+            _commonStateBaselines.Add(from);
         if (_commonStateBaselines.Count == 0)
             return;
 
@@ -141,13 +158,17 @@ internal sealed partial class PvsSystem
                 {
                     if (component.LastModifiedTick <= from)
                         continue;
+                    var shape = NativeStateShape(component, from);
+                    if (_commonStates.ContainsKey((uid, netId, shape)))
+                        continue;
                     if (_commonSlotsUsed == CommonStateLimit)
                         return;
                     if (_commonSlotsUsed == _commonStateSlots.Count)
                         _commonStateSlots.Add(new CommonStateSlot());
                     var slot = _commonStateSlots[_commonSlotsUsed++];
-                    slot.Capture(component, from);
-                    _commonStates.Add((uid, netId, from), slot);
+                    slot.Capture(component, shape);
+                    _commonStates.Add((uid, netId, shape), slot);
+                    _commonStateEntities.Add(uid);
                 }
             }
         }
@@ -160,12 +181,23 @@ internal sealed partial class PvsSystem
         _commonStateViewers[from] = _commonStateViewers.GetValueOrDefault(from) + 1;
     }
 
+    // Both native handlers use this exact full/delta decision. A shape of zero
+    // means full state, not an empty delta. Never apply this to content handlers.
+    private static ulong NativeStateShape(IComponent component, GameTick from)
+    {
+        if (from <= component.CreationTick || component is not IComponentDelta delta)
+            return 0;
+        var aspects = Robust.Shared.GameObjects.EntityManager.GetModifiedAspects(delta, from);
+        return aspects > 0 && aspects < DeltaAspect.Unclassified ? aspects : 0;
+    }
+
     private void ClearCommonComponentStates()
     {
         // All state-construction workers have joined before this is called. Clearing a
         // slot releases references, without mutating states still owned by recipients.
         _commonStateTick = default;
         _commonStates.Clear();
+        _commonStateEntities.Clear();
         _commonStateViewers.Clear();
         _commonStateBaselines.Clear();
         _commonPreparationTicks = 0;
@@ -176,6 +208,8 @@ internal sealed partial class PvsSystem
 
     private bool HasCommonComponentStates => _commonSlotsUsed != 0 && _commonStateTick == _gameTiming.CurTick;
 
+    private bool HasCommonStatesForEntity(EntityUid uid) => HasCommonComponentStates && _commonStateEntities.Contains(uid);
+
     private IComponentState? CommonComponentState(EntityUid uid, IComponent comp, ushort netId,
         ref ComponentGetState stateEv, out bool excludeReplays, PvsSession? diagnostics = null)
     {
@@ -185,12 +219,13 @@ internal sealed partial class PvsSystem
 
         var detailed = diagnostics?.Timing.Detailed == true;
         if (detailed) diagnostics!.Timing.CommonLookups++;
-        if (!_commonStates.TryGetValue((uid, netId, stateEv.FromTick), out var slot))
+        var shape = NativeStateShape(comp, stateEv.FromTick);
+        if (!_commonStates.TryGetValue((uid, netId, shape), out var slot))
         {
             if (detailed) diagnostics!.Timing.CommonMisses++;
             return BuildComponentState(uid, comp, netId, ref stateEv, out excludeReplays, diagnostics);
         }
-        if (!slot.Matches(comp))
+        if (!slot.Matches(comp, shape))
         {
             if (detailed) diagnostics!.Timing.CommonInvalidated++;
             return BuildComponentState(uid, comp, netId, ref stateEv, out excludeReplays, diagnostics);
