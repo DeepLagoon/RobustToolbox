@@ -54,6 +54,9 @@ public sealed class IncrementalEntityWriterTests
         Assert.That(deserializer.TryProcessData(), Is.True);
         foreach (var _ in deserializer.CreateEntitySteps(allowPostMapInit: true)) { }
         entities.System<SharedTransformSystem>().SetParent(deserializer.Result.Grids.Single().Owner, simulation.CreateMap().Uid);
+        // Match MapLoaderSystem.MergeMaps: a grid adopted by an existing map
+        // is no longer an orphan root in this deserialization result.
+        deserializer.Result.Orphans.Remove(deserializer.Result.Grids.Single().Owner);
         var yaml = CaptureGridYaml(deserializer);
         if (incremental)
             foreach (var _ in deserializer.StartEntitySteps()) { }

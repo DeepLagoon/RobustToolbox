@@ -43,6 +43,9 @@ public sealed partial class MapLoaderSystem
         private readonly long _started = Clock.GetTimestamp();
         private readonly long[] _phaseTicks = new long[8];
         private bool _disposed;
+        private Task? _read;
+        /// <summary>A cancelled caller may yield until its isolated parser releases the large snapshot.</summary>
+        public bool IsReading => _read is { IsCompleted: false };
         public GridLoadPhase Phase { get; private set; }
         public bool Completed { get; private set; }
         public bool RequiresSynchronousLoad { get; private set; }
@@ -123,10 +126,12 @@ public sealed partial class MapLoaderSystem
                     return (Data: (MappingDataNode) documents[0].Root, Time: Clock.GetElapsedTime(start));
                 }
             });
+            _read = read;
             _ = read.ContinueWith(t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
             while (!read.IsCompleted) yield return GridLoadPhase.Read;
             var parsed = read.GetAwaiter().GetResult();
             ReadTime = parsed.Time;
+            _read = null;
             var ev = new BeforeEntityReadEvent();
             _loader.RaiseLocalEvent(ev);
             _deserializer = new(_loader._dependency, parsed.Data, _options, ev.RenamedPrototypes, ev.DeletedPrototypes);

@@ -26,6 +26,55 @@ namespace Robust.UnitTesting.Shared.Serialization;
 [TestFixture]
 public sealed class IncrementalEntityLoadTests
 {
+    [Test]
+    public void CancelledGridParserReportsPendingWorkWithoutAllocatingWorldEntities()
+    {
+        var simulation = Simulation();
+        var entities = simulation.Resolve<IEntityManager>();
+        var maps = entities.System<SharedMapSystem>();
+        var source = maps.CreateGridEntity(simulation.CreateMap().MapId);
+        var serializer = new EntitySerializer(entities.EntitySysManager.DependencyCollection,
+            new SerializationOptions { Category = FileCategory.Grid, ExpectPreInit = false });
+        serializer.SerializeEntityRecursive(source.Owner);
+        using var writer = new StringWriter();
+        new YamlDotNet.RepresentationModel.YamlStream(new YamlDotNet.RepresentationModel.YamlDocument(serializer.Write().ToYaml())).Save(writer, false);
+        var staging = maps.CreateMap(out var mapId, runMapInit: false);
+        maps.SetPaused(mapId, true);
+        using var reader = new GatedReader(writer.ToString());
+        using var load = entities.System<MapLoaderSystem>().BeginIncrementalGridLoad(mapId, () => reader, allowPostMapInit: true);
+        try
+        {
+            Assert.That(load.MoveNext(), Is.True);
+            Assert.That(SpinWait.SpinUntil(() => reader.Waiting, TimeSpan.FromSeconds(5)), Is.True);
+            Assert.That(load.IsReading, Is.True);
+            load.Dispose();
+            Assert.That(load.IsReading, Is.True, "Disposal cannot pretend the isolated parser has stopped.");
+            Assert.That(load.Entities, Is.Empty);
+            Assert.That(entities.GetComponent<TransformComponent>(staging).ChildCount, Is.Zero);
+            Assert.Throws<ObjectDisposedException>(() => load.MoveNext());
+        }
+        finally { reader.Release.Set(); }
+        Assert.That(SpinWait.SpinUntil(() => !load.IsReading, TimeSpan.FromSeconds(5)), Is.True);
+        Assert.That(load.Entities, Is.Empty);
+        Assert.That(entities.Deleted(source.Owner), Is.False);
+        Assert.That(entities.GetComponent<TransformComponent>(staging).ChildCount, Is.Zero);
+    }
+
+    private sealed class GatedReader(string text) : StringReader(text)
+    {
+        public readonly ManualResetEventSlim Release = new(false);
+        private int _waiting;
+        public bool Waiting => Volatile.Read(ref _waiting) != 0;
+        private void Enter()
+        {
+            Volatile.Write(ref _waiting, 1);
+            if (!Release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("Parser gate timed out.");
+        }
+        public override int Read() { Enter(); return base.Read(); }
+        public override int Read(char[] buffer, int index, int count) { Enter(); return base.Read(buffer, index, count); }
+        public override int Read(Span<char> buffer) { Enter(); return base.Read(buffer); }
+    }
+
     private static ISimulation Simulation() => RobustServerSimulation.NewSimulation()
         .RegisterEntitySystems(systems => systems.LoadExtraSystemType<MapLoaderSystem>())
         .RegisterPrototypes(prototypes => prototypes.RegisterKind(typeof(TileAliasPrototype)))
