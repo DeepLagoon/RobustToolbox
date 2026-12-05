@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using JetBrains.Annotations;
 using Robust.Shared.GameObjects;
 using Robust.Shared.Map.Components;
@@ -114,6 +115,27 @@ namespace Robust.Shared.Map
         public Tile GetTile(Vector2i indices)
         {
             return Tiles[indices.X, indices.Y];
+        }
+
+        /// <summary>Independent row-major tile snapshot for network grid states.</summary>
+        public Tile[] CopyTileData(ushort chunkSize)
+        {
+            var data = new Tile[chunkSize * (uint)chunkSize];
+            if (chunkSize == ChunkSize)
+            {
+                // CLR rectangular arrays are contiguous with the rightmost index
+                // varying fastest, matching the network's x * size + y order.
+                if (data.Length != 0)
+                    MemoryMarshal.CreateReadOnlySpan(ref Tiles[0, 0], data.Length).CopyTo(data);
+                return data;
+            }
+
+            // Preserve the previous behavior for inconsistent grid/chunk sizes,
+            // including the bounds error instead of sending a malformed snapshot.
+            for (var x = 0; x < chunkSize; x++)
+            for (var y = 0; y < chunkSize; y++)
+                data[x * chunkSize + y] = GetTile((ushort)x, (ushort)y);
+            return data;
         }
 
         /// <summary>
