@@ -16,6 +16,12 @@ namespace Robust.Server.Console
         ICommonSession? ExecutingSession { get; }
 
         /// <summary>
+        /// True while executing a console command, including commands from the server console without a session.
+        /// This context is synchronous and is restored after nested commands and exceptions.
+        /// </summary>
+        bool IsExecutingCommand { get; }
+
+        /// <summary>
         /// Initializes the ConsoleShell service.
         /// </summary>
         void Initialize();
