@@ -2,10 +2,12 @@ using System;
 using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.Linq;
+using System.Numerics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Robust.Shared.Reflection;
+using Robust.Shared.Prototypes;
 using Robust.Shared.Utility;
 
 namespace Robust.Shared.GameObjects
@@ -434,6 +436,39 @@ namespace Robust.Shared.GameObjects
             _entEventTables.Remove(euid);
         }
 
+        private readonly ConditionalWeakTable<EntityPrototype, EventTableCapacity> _prototypeEventCapacities = new();
+
+        // A prototype's immutable subscription shape is shared, but component
+        // instances and dispatch lists always remain private to each entity.
+        internal void PrepareEntityPrototypeTable(EntityUid uid, EntityPrototype prototype)
+        {
+            DebugTools.Assert(_subscriptionLock);
+            if (!_prototypeEventCapacities.TryGetValue(prototype, out var capacity))
+            {
+                var components = new HashSet<CompIdx> { CompIdx.Index<MetaDataComponent>(), CompIdx.Index<TransformComponent>() };
+                foreach (var entry in prototype.Components.Values)
+                    if (_comFac.TryGetRegistration(entry.Component.GetType(), out var registration))
+                        components.Add(registration.Idx);
+                var events = new HashSet<int>();
+                var nodes = 0;
+                foreach (var component in components)
+                {
+                    var subscriptions = _eventSubs[component.Value];
+                    nodes = checked(nodes + subscriptions.Count);
+                    foreach (var subscription in subscriptions.Values) events.Add(subscription.EventId);
+                }
+                capacity = new EventTableCapacity(nodes, events.Count);
+                _prototypeEventCapacities.Add(prototype, capacity);
+            }
+            var table = _entEventTables[uid];
+            table.EventIndices.EnsureCapacity(capacity.Events);
+            if (capacity.Nodes > table.ComponentLists.Length)
+                GrowEventTable(table, checked((int) BitOperations.RoundUpToPowerOf2((uint) capacity.Nodes)));
+            table.Version++;
+        }
+
+        private sealed record EventTableCapacity(int Nodes, int Events);
+
         private void EntAddComponent(EntityUid euid, CompIdx compType, IComponent component)
         {
             DebugTools.Assert(_subscriptionLock);
@@ -473,14 +508,18 @@ namespace Robust.Shared.GameObjects
         }
 
         private static void GrowEventTable(EventTable table)
-        {
-            var newSize = table.ComponentLists.Length * 2;
+            => GrowEventTable(table, checked(table.ComponentLists.Length * 2));
 
+        private static void GrowEventTable(EventTable table, int newSize)
+        {
             var oldArray = table.ComponentLists;
             var newArray = GC.AllocateUninitializedArray<EventTableListEntry>(newSize);
             Array.Copy(oldArray, newArray, oldArray.Length);
 
             InitEventTableFreeList(newArray, newArray.Length, oldArray.Length);
+            // Pre-sizing can happen after the required metadata/transform
+            // components were added. Preserve their remaining free entries.
+            newArray[^1].Next = table.Free;
 
             table.Free = oldArray.Length;
             table.ComponentLists = newArray;
@@ -701,6 +740,7 @@ namespace Robust.Shared.GameObjects
 
         public void ClearSubscriptions()
         {
+            _prototypeEventCapacities.Clear();
             _subscriptionLock = false;
             _eventDataUnfrozen.Clear();
             _entEventTables.Clear();

@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.IO;
 using Robust.Shared.EntitySerialization;
 using Robust.Shared.GameObjects;
 using Robust.Shared.IoC;
@@ -35,7 +36,14 @@ public sealed class FixtureSerializer : ITypeSerializer<Dictionary<string, Fixtu
                 continue;
             }
 
-            seq.Add(serializationManager.ValidateNode<Fixture>(subNode.Value, context));
+            try
+            {
+                seq.Add(serializationManager.ValidateNode<Fixture>(RestoreLegacyShapeTag(subNode.Key, subNode.Value), context));
+            }
+            catch (InvalidDataException error)
+            {
+                seq.Add(new ErrorNode(subNode.Value, error.Message));
+            }
         }
 
         return new ValidatedSequenceNode(seq);
@@ -48,11 +56,59 @@ public sealed class FixtureSerializer : ITypeSerializer<Dictionary<string, Fixtu
 
         foreach (var subNode in node)
         {
-            var fixture = serializationManager.Read<Fixture>(subNode.Value, hookCtx, context, notNullableOverride: true);
+            var data = RestoreLegacyShapeTag(subNode.Key, subNode.Value);
+            var fixture = serializationManager.Read<Fixture>(data, hookCtx, context, notNullableOverride: true);
             value.Add(subNode.Key, fixture);
         }
 
         return value;
+    }
+
+    /// <summary>
+    /// Some historical entity snapshots retained complete shape fields but lost YAML type tags.
+    /// Recover only recognized layouts. Never mutate the source mapping (it can be shared with
+    /// prototype data), replace geometry with a default, or override an explicitly tagged shape.
+    /// </summary>
+    private static DataNode RestoreLegacyShapeTag(string fixtureId, DataNode data)
+    {
+        if (data is not MappingDataNode fixture ||
+            !fixture.TryGet<MappingDataNode>("shape", out var shape) ||
+            !string.IsNullOrEmpty(shape.Tag))
+            return data;
+
+        string? type = null;
+        if (shape.ContainsKey("bounds") && shape.Count == 1)
+            type = "PhysShapeAabb";
+        else if (shape.ContainsKey("vertex1") && shape.ContainsKey("vertex2") &&
+                 OnlyFields(shape, "vertex0", "vertex1", "vertex2", "vertex3", "oneSided", "radius"))
+            type = "EdgeShape";
+        else if (shape.ContainsKey("vertices") && shape.ContainsKey("prevVertex") && shape.ContainsKey("nextVertex") &&
+                 OnlyFields(shape, "vertices", "prevVertex", "nextVertex", "radius"))
+            type = "ChainShape";
+        else if (shape.ContainsKey("vertices") && shape.ContainsKey("radius") && shape.Count == 2)
+            type = "PolygonShape";
+        else if (shape.ContainsKey("position") && shape.ContainsKey("radius") && shape.Count == 2)
+            type = "PhysShapeCircle";
+
+        if (type == null)
+            throw new InvalidDataException($"Fixture '{fixtureId}' has a shape without a !type tag and no recognized legacy shape layout. Geometry was not replaced.");
+
+        var restoredShape = shape.ShallowClone();
+        restoredShape.Tag = "!type:" + type;
+        var restoredFixture = fixture.ShallowClone();
+        restoredFixture["shape"] = restoredShape;
+        return restoredFixture;
+    }
+
+    private static bool OnlyFields(MappingDataNode shape, params string[] fields)
+    {
+        foreach (var key in shape.Keys)
+        {
+            if (System.Array.IndexOf(fields, key) < 0)
+                return false;
+        }
+
+        return true;
     }
 
     public void CopyTo(ISerializationManager serializationManager, Dictionary<string, Fixture> source, ref Dictionary<string, Fixture> target,

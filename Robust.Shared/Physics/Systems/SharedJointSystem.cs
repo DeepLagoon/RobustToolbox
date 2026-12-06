@@ -654,7 +654,7 @@ public abstract partial class SharedJointSystem : EntitySystem
             {
                 // Flag the contact for filtering at the next time step (where either
                 // body is awake).
-                contact.Flags |= ContactFlags.Filter;
+                _physics.RefilterContact(contact);
             }
         }
     }

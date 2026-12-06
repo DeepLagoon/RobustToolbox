@@ -2,6 +2,10 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using System.Collections.Generic;
+using Stopwatch = System.Diagnostics.Stopwatch;
+using System.Reflection;
+using System.Text.Json;
 using Moq;
 using NUnit.Framework;
 using Robust.Shared.EntitySerialization;
@@ -26,6 +30,157 @@ namespace Robust.UnitTesting.Shared.Serialization;
 [TestFixture]
 public sealed class IncrementalEntityLoadTests
 {
+    [Test]
+    public void CoreComponentSerializedFieldContract()
+    {
+        string[] Fields(Type type)
+        {
+            var names = new List<string>();
+            for (var current = type; current != null; current = current.BaseType)
+                foreach (var member in current.GetMembers(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+                    if (member.GetCustomAttributes(false).Any(a => a is DataFieldAttribute or IncludeDataFieldAttribute))
+                        names.Add(member.Name);
+            names.Sort(StringComparer.Ordinal); return names.ToArray();
+        }
+        Assert.That(Fields(typeof(MetaDataComponent)), Is.EquivalentTo(new[] { "_entityName", "_entityDescription", "_netSync" }));
+        Assert.That(Fields(typeof(TransformComponent)), Is.EquivalentTo(new[] { "_parent", "_localPosition", "_localRotation", "_noLocalRotation", "_anchored", "GridTraversal", "_netSync" }));
+        Assert.That(typeof(ISerializationHooks).IsAssignableFrom(typeof(MetaDataComponent)), Is.False);
+        Assert.That(typeof(ISerializationHooks).IsAssignableFrom(typeof(TransformComponent)), Is.False);
+    }
+
+    [TestCase(false), TestCase(true)]
+    public void CoreReadsResetAbsentFieldsAndPreserveRuntimeIdentity(bool inPlace)
+    {
+        var simulation = Simulation(); var em = simulation.Resolve<IEntityManager>();
+        var root = em.SpawnEntity(null, new EntityCoordinates(simulation.CreateMap().Uid, 2,3));
+        em.System<MetaDataSystem>().SetEntityName(root, "include metadata in snapshot");
+        var serializer = new EntitySerializer(em.EntitySysManager.DependencyCollection,
+            new SerializationOptions { Category = FileCategory.Entity, ExpectPreInit = false });
+        serializer.SerializeEntityRecursive(root);
+        var load = new EntityDeserializer(em.EntitySysManager.DependencyCollection, serializer.Write(), DeserializationOptions.Default)
+            { ReadCoreComponentsInPlace = inPlace };
+        Assert.That(load.TryProcessData(), Is.True);
+        var data = load.YamlEntities.Values.Single();
+        Assert.That(data.Components, Does.ContainKey("MetaData"));
+        data.Components!["MetaData"].Clear(); data.Components["Transform"].Clear();
+        using var steps = load.CreateEntitySteps(allowPostMapInit: true).GetEnumerator();
+        Assert.That(steps.MoveNext(), Is.True); Assert.That(steps.Current, Is.EqualTo(GridLoadPhase.Allocate));
+        var uid = load.Result.Entities.Single(); var meta = em.GetComponent<MetaDataComponent>(uid);
+        var transform = em.GetComponent<TransformComponent>(uid); var net = meta.NetEntity; var components = meta.NetComponents;
+        meta._entityName = "stale"; meta._entityDescription = "stale"; meta.NetSyncEnabled = false;
+        transform._localPosition = new System.Numerics.Vector2(77,99); transform._localRotation = new Angle(.5);
+        transform._noLocalRotation = true; transform._anchored = true; transform.GridTraversal = false; transform.NetSyncEnabled = false;
+        while (steps.MoveNext()) { }
+        Assert.Multiple(() =>
+        {
+            Assert.That(em.GetComponent<MetaDataComponent>(uid), Is.SameAs(meta));
+            Assert.That(em.GetComponent<TransformComponent>(uid), Is.SameAs(transform));
+            Assert.That(meta._entityName, Is.Null); Assert.That(meta._entityDescription, Is.Null);
+            Assert.That(meta.NetSyncEnabled, Is.True); Assert.That(transform.NetSyncEnabled, Is.True);
+            Assert.That(meta.NetEntity, Is.EqualTo(net)); Assert.That(meta.NetComponents, Is.SameAs(components));
+            Assert.That(transform._parent, Is.EqualTo(EntityUid.Invalid));
+            Assert.That(transform._localPosition, Is.EqualTo(System.Numerics.Vector2.Zero));
+            Assert.That(transform._localRotation, Is.EqualTo(Angle.Zero));
+            Assert.That(transform._noLocalRotation, Is.False); Assert.That(transform._anchored, Is.False);
+            Assert.That(transform.GridTraversal, Is.True);
+            Assert.That(meta.Owner, Is.EqualTo(uid)); Assert.That(transform.Owner, Is.EqualTo(uid));
+        });
+    }
+
+    [Test, Explicit("Short same-process component deserialization CPU/allocation comparison.")]
+    public void CoreComponentReadAllocationMeasurement()
+    {
+        var simulation = Simulation(); var em = simulation.Resolve<IEntityManager>();
+        var root = em.SpawnEntity(null, new EntityCoordinates(simulation.CreateMap().Uid, 1,2));
+        var metadata = em.System<MetaDataSystem>(); metadata.SetEntityName(root, "root");
+        const int children = 4096;
+        for (var i = 0; i < children; i++)
+        {
+            var child = em.SpawnEntity(null, new EntityCoordinates(root,i%16,i/16));
+            metadata.SetEntityName(child,"item-"+i); metadata.SetEntityDescription(child,"saved description-"+i);
+        }
+        var serializer = new EntitySerializer(em.EntitySysManager.DependencyCollection,
+            new SerializationOptions { Category = FileCategory.Entity, ExpectPreInit = false });
+        serializer.SerializeEntityRecursive(root); var source = serializer.Write();
+        var results = new List<object>();
+        for (var run = -6; run < 12; run++)
+        {
+            var inPlace = run < 0 ? run % 2 != 0 : run%4 is 1 or 2;
+            var load = new EntityDeserializer(em.EntitySysManager.DependencyCollection,source.Copy(),DeserializationOptions.Default)
+                { ReadCoreComponentsInPlace = inPlace };
+            Assert.That(load.TryProcessData(), Is.True);
+            using var steps = load.CreateEntitySteps(allowPostMapInit: true).GetEnumerator();
+            // Allocation of world IDs and lookup tables is identical for both paths
+            // and grows at different UID thresholds. Measure component reading alone.
+            for (var i = 0; i <= children; i++)
+            {
+                Assert.That(steps.MoveNext(), Is.True);
+                Assert.That(steps.Current, Is.EqualTo(GridLoadPhase.Allocate));
+            }
+            GC.Collect();
+            var bytes = GC.GetAllocatedBytesForCurrentThread(); var watch = Stopwatch.StartNew();
+            while (steps.MoveNext()) { }
+            watch.Stop(); bytes = GC.GetAllocatedBytesForCurrentThread()-bytes;
+            Assert.That(load.Result.Entities.Count, Is.EqualTo(children + 1));
+            foreach (var uid in load.Result.Entities)
+            {
+                var meta = em.GetComponent<MetaDataComponent>(uid);
+                Assert.That(meta._entityName, Is.Not.Null);
+                Assert.That(em.GetComponent<TransformComponent>(uid).Owner, Is.EqualTo(uid));
+            }
+            if (run >= 0) results.Add(new { run, inPlace, bytes, ms=watch.Elapsed.TotalMilliseconds });
+            foreach (var uid in load.Result.Entities) if (em.EntityExists(uid)) em.DeleteEntity(uid);
+        }
+        var json = JsonSerializer.Serialize(results,new JsonSerializerOptions { WriteIndented=true });
+        TestContext.Out.WriteLine(json);
+        var output=Environment.GetEnvironmentVariable("DEEPLAGOON_CORE_READ_BENCH_OUTPUT");
+        if (!string.IsNullOrEmpty(output)) File.WriteAllText(output,json);
+    }
+
+    [TestCase(false), TestCase(true)]
+    public void CoreReadsPreservePrototypeDefaultsOverridesAndParentReferences(bool inPlace)
+    {
+        var simulation = Simulation();
+        var em = simulation.Resolve<IEntityManager>();
+        var prototypes = simulation.Resolve<IPrototypeManager>();
+        prototypes.LoadString("- type: entity\n  id: CoreReadDefaultsTest\n  components:\n  - type: Transform\n    gridTraversal: false\n");
+        prototypes.ResolveResults();
+        var root = em.SpawnEntity("CoreReadDefaultsTest", new EntityCoordinates(simulation.CreateMap().Uid, 2, 3));
+        var child = em.SpawnEntity("CoreReadDefaultsTest", new EntityCoordinates(root, 4, 5));
+        var meta = em.GetComponent<MetaDataComponent>(child);
+        meta._entityName = "saved name";
+        meta._entityDescription = "saved description";
+        meta.NetSyncEnabled = false;
+        var transform = em.GetComponent<TransformComponent>(child);
+        em.GetComponent<TransformComponent>(root)._localRotation = new Angle(.75);
+        transform._noLocalRotation = true;
+        transform.NetSyncEnabled = false;
+        var serializer = new EntitySerializer(em.EntitySysManager.DependencyCollection,
+            new SerializationOptions { Category = FileCategory.Entity, ExpectPreInit = false });
+        serializer.SerializeEntityRecursive(root);
+        var load = new EntityDeserializer(em.EntitySysManager.DependencyCollection, serializer.Write(), DeserializationOptions.Default)
+            { ReadCoreComponentsInPlace = inPlace };
+        Assert.That(load.TryProcessData(), Is.True);
+        foreach (var _ in load.CreateEntitySteps(allowPostMapInit: true)) { }
+        var restoredRoot = load.UidMap[serializer.YamlUidMap[root]];
+        var restoredChild = load.UidMap[serializer.YamlUidMap[child]];
+        var restoredMeta = em.GetComponent<MetaDataComponent>(restoredChild);
+        var restoredTransform = em.GetComponent<TransformComponent>(restoredChild);
+        Assert.Multiple(() =>
+        {
+            Assert.That(restoredMeta._entityName, Is.EqualTo("saved name"));
+            Assert.That(restoredMeta._entityDescription, Is.EqualTo("saved description"));
+            Assert.That(restoredMeta.NetSyncEnabled, Is.False);
+            Assert.That(restoredTransform.NetSyncEnabled, Is.False);
+            Assert.That(restoredTransform._localPosition, Is.EqualTo(new System.Numerics.Vector2(4, 5)));
+            Assert.That(restoredTransform._localRotation, Is.EqualTo(Angle.Zero));
+            Assert.That(em.GetComponent<TransformComponent>(restoredRoot)._localRotation, Is.EqualTo(new Angle(.75)));
+            Assert.That(restoredTransform._noLocalRotation, Is.True);
+            Assert.That(restoredTransform.GridTraversal, Is.False);
+            Assert.That(restoredTransform.ParentUid, Is.EqualTo(restoredRoot));
+        });
+    }
+
     [Test]
     public void CancelledGridParserReportsPendingWorkWithoutAllocatingWorldEntities()
     {

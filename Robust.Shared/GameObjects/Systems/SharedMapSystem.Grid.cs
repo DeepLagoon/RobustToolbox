@@ -591,6 +591,9 @@ public abstract partial class SharedMapSystem
 
     private void OnGridRemove(EntityUid uid, MapGridComponent component, ComponentShutdown args)
     {
+        // Grid lifecycle events have one authoritative component subscriber.
+        // Flush retained contacts before the carrier's broadphase disappears.
+        _physics.ReactivateDormantGridContacts(uid);
         Log.Info($"Removing grid {ToPrettyString(uid)}");
         if (TryComp(uid, out TransformComponent? xform) && xform.MapUid != null)
         {

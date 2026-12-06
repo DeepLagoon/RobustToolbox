@@ -87,7 +87,7 @@ public abstract partial class SharedPhysicsSystem
        }
    };
 
-    private int ContactCount => _activeContacts.Count;
+    private int ContactCount => _activeContacts.Count + _dormantGridContactCount;
 
     private const int ContactPoolInitialSize = 128;
     private const int ContactsPerThread = 32;
@@ -145,6 +145,7 @@ public abstract partial class SharedPhysicsSystem
 
         contact.Enabled = enabled;
         contact.IsTouching = false;
+        DebugTools.Assert(contact.DormantGrid == null && contact.MapNode.List == null);
         DebugTools.Assert(contact.Flags is ContactFlags.None or ContactFlags.PreInit or ContactFlags.Deleted);
         // TOIFlag = false;
 
@@ -186,15 +187,18 @@ public abstract partial class SharedPhysicsSystem
 
         InitializePool();
         EntityManager.EntityQueueDeleted += OnContactEntityQueueDel;
+        InitializeStaticGridContacts();
     }
 
     private void ShutdownContacts()
     {
         EntityManager.EntityQueueDeleted -= OnContactEntityQueueDel;
+        ShutdownStaticGridContacts();
     }
 
     private void OnContactEntityQueueDel(EntityUid obj)
     {
+        ReactivateDormantGridContacts(obj);
         // If an entity is queuedeleted then we want to purge its contacts before SimulateWorld runs in the same tick.
         if (!TryComp<PhysicsComponent>(obj, out var physicsComp))
             return;
@@ -297,9 +301,7 @@ public abstract partial class SharedPhysicsSystem
         var bodB = contact.BodyB!;
 
         // Insert into world
-        if (_activeContacts.Last?.Value is { } previous)
-            previous.NextActiveContact = contact;
-        _activeContacts.AddLast(contact.MapNode);
+        AddActiveContact(contact);
 
         // Connect to body A
         DebugTools.Assert(!fixA.Contacts.ContainsKey(fixB),
@@ -399,10 +401,7 @@ public abstract partial class SharedPhysicsSystem
         next = node?.Next;
 
         // Remove from the world
-        if (contact.MapNode.Previous?.Value is { } previous)
-            previous.NextActiveContact = contact.NextActiveContact;
-        contact.NextActiveContact = null;
-        _activeContacts.Remove(contact.MapNode);
+        RemoveWorldContact(contact);
 
         // Remove from body 1
         DebugTools.Assert(fixtureA.Contacts.ContainsKey(fixtureB));
@@ -428,7 +427,7 @@ public abstract partial class SharedPhysicsSystem
         var started = diagnostic != null ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         // Due to the fact some contacts may be removed (and we need to update this array as we iterate).
         // the length may not match the actual contact count, hence we track the index.
-        var contacts = ArrayPool<Contact>.Shared.Rent(ContactCount);
+        var contacts = ArrayPool<Contact>.Shared.Rent(_activeContacts.Count);
         var index = 0;
         ContactStatus[]? status = null;
         FixedArray4<Vector2>[]? worldPoints = null;
@@ -479,11 +478,15 @@ public abstract partial class SharedPhysicsSystem
                     continue;
                 }
 
-                // Dormant pairs still need the validity checks above. Only filtered pairs can
-                // wake while being processed, so the others can skip fetching fixtures and IDs.
+                // Ordinary dormant pairs can skip fixture lookup. Explicit invalidation also
+                // retains one geometry pass after movement/proxy changes without an impulse.
                 var needsFilter = (flags & ContactFlags.Filter) != 0;
-                if (!needsFilter && !HasAwakeContactBody(bodyA, bodyB))
+                var validateDormant = (flags & ContactFlags.ValidateDormant) != 0;
+                if (!needsFilter && !validateDormant && !HasAwakeContactBody(bodyA, bodyB))
+                {
+                    TrySleepStaticGridContact(contact);
                     continue;
+                }
 
                 var fixtureA = contact.FixtureA!;
                 var fixtureB = contact.FixtureB!;
@@ -509,8 +512,11 @@ public abstract partial class SharedPhysicsSystem
 
                     // Clear the filtering flag.
                     contact.Flags &= ~ContactFlags.Filter;
-                    if (!HasAwakeContactBody(bodyA, bodyB))
+                    if (!validateDormant && !HasAwakeContactBody(bodyA, bodyB))
+                    {
+                        TrySleepStaticGridContact(contact);
                         continue;
+                    }
                 }
 
                 if (xformA.MapUid == null || xformA.MapUid != xformB.MapUid)
@@ -536,7 +542,7 @@ public abstract partial class SharedPhysicsSystem
                     else
                     {
                         // Grid contact is still alive.
-                        contact.Flags &= ~ContactFlags.Island;
+                        contact.Flags &= ~(ContactFlags.Island | ContactFlags.ValidateDormant);
                         AppendContact(ref contacts, ref index, contact);
                     }
 
@@ -597,7 +603,7 @@ public abstract partial class SharedPhysicsSystem
 
                 // Contact is actually going to live for manifold generation and solving.
                 // This can also short-circuit above for grid contacts.
-                contact.Flags &= ~ContactFlags.Island;
+                contact.Flags &= ~(ContactFlags.Island | ContactFlags.ValidateDormant);
                 AppendContact(ref contacts, ref index, contact);
             }
 

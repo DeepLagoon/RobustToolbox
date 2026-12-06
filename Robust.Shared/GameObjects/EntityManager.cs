@@ -934,6 +934,8 @@ namespace Robust.Shared.GameObjects
         {
             var entity = AllocEntity(out metadata);
             metadata._entityPrototype = prototype;
+            if (prototype != null)
+                EventBusInternal.PrepareEntityPrototypeTable(entity, prototype);
             Dirty(entity, metadata, metadata);
             return entity;
         }

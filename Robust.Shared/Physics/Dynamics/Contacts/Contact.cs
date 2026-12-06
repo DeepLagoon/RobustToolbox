@@ -61,6 +61,10 @@ namespace Robust.Shared.Physics.Dynamics.Contacts
         // Mirrors MapNode.Next for the hot validation loop, which already has the contact in hand.
         internal Contact? NextActiveContact;
 
+        // MapNode belongs to this grid's dormant list instead of the active world list.
+        // Body/fixture links and the last manifold remain intact while both bodies sleep.
+        internal EntityUid? DormantGrid;
+
         /// <summary>
         /// The node of this contact on body A.
         /// </summary>
@@ -506,5 +510,8 @@ namespace Robust.Shared.Physics.Dynamics.Contacts
         /// Set after a contact has been deleted and returned to the contact pool.
         /// </summary>
         Deleted = 1 << 5,
+
+        /// <summary>A suspended contact was invalidated; validate its geometry once even if both bodies still sleep.</summary>
+        ValidateDormant = 1 << 6,
     }
 }

@@ -1,11 +1,63 @@
 using System;
 using System.Collections.Generic;
 using Robust.Shared.GameObjects;
+using Robust.Shared.Serialization.Manager;
+using Robust.Shared.Serialization.Markdown.Mapping;
 
 namespace Robust.Shared.EntitySerialization;
 
 public sealed partial class EntityDeserializer
 {
+    // Controlled regressions can select the previous path. Ordinary synchronous
+    // deserialization never uses this optimization; no CVar or wire change.
+    internal bool ReadCoreComponentsInPlace { get; set; } = true;
+    private IComponent? _coreReadTarget;
+    private ISerializationManager.InstantiationDelegate<MetaDataComponent>? _metadataProvider;
+    private ISerializationManager.InstantiationDelegate<TransformComponent>? _transformProvider;
+
+    private MetaDataComponent MetadataReadTarget() => (MetaDataComponent) _coreReadTarget!;
+    private TransformComponent TransformReadTarget() => (TransformComponent) _coreReadTarget!;
+
+    private bool TryReadCoreComponent(IComponent component, MappingDataNode data)
+    {
+        // These sealed, hook-free components already exist on a newly allocated,
+        // unpublished entity. Match a fresh temporary's serialized defaults,
+        // leaving Owner, lifecycle, network identity and runtime caches alone.
+        // CoreComponentSerializedFieldContract guards additions to this schema.
+        _coreReadTarget = component;
+        try
+        {
+            if (component is MetaDataComponent metadata)
+            {
+                metadata._entityName = null;
+                metadata._entityDescription = null;
+                metadata.NetSyncEnabled = true;
+                var result = _seriMan.Read(data, this,
+                    instanceProvider: _metadataProvider ??= MetadataReadTarget, notNullableOverride: true);
+                if (!ReferenceEquals(result, metadata))
+                    _seriMan.CopyTo(result, ref metadata, this, notNullableOverride: true);
+                return true;
+            }
+            if (component is TransformComponent transform)
+            {
+                transform._parent = default;
+                transform._localPosition = default;
+                transform._localRotation = default;
+                transform._noLocalRotation = false;
+                transform._anchored = false;
+                transform.GridTraversal = true;
+                transform.NetSyncEnabled = true;
+                var result = _seriMan.Read(data, this,
+                    instanceProvider: _transformProvider ??= TransformReadTarget, notNullableOverride: true);
+                if (!ReferenceEquals(result, transform))
+                    _seriMan.CopyTo(result, ref transform, this, notNullableOverride: true);
+                return true;
+            }
+            return false;
+        }
+        finally { _coreReadTarget = null; }
+    }
+
     /// <summary>
     /// Allocate all IDs before reading component references, then load one complete entity
     /// per step. Only for pre-mapinit data on a private paused staging map.

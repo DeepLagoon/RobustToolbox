@@ -21,6 +21,13 @@ public record struct SerializationOptions
     public MissingEntityBehaviour MissingEntityBehaviour = MissingEntityBehaviour.IncludeNullspace;
 
     /// <summary>
+    /// Fail a closed runtime snapshot instead of silently dropping a reference to
+    /// an existing entity outside its explicitly reserved graph. Deleted references
+    /// retain the normal missing-reference policy. Ordinary map saves are unchanged.
+    /// </summary>
+    public bool RejectExternalReferences;
+
+    /// <summary>
     /// What to do when an exception is thrown while trying to serialize an entity. The default behaviour is to abort
     /// the serialization.
     /// </summary>

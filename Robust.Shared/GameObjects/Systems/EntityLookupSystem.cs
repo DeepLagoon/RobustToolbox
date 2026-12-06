@@ -405,6 +405,7 @@ public sealed partial class EntityLookupSystem : EntitySystem
 
     internal void ReleaseProxies(Fixture fixture)
     {
+        _physics.InvalidateDormantFixtureContacts(fixture);
         DebugTools.Assert(fixture.ProxyCount == 0 || fixture.ProxyTree != null);
         var tree = fixture.ProxyTree;
         var buffer = _physics.MoveBuffer;
@@ -615,8 +616,8 @@ public sealed partial class EntityLookupSystem : EntitySystem
         // Rebuild cached lookup state against the grid broadphase and touch preserved proxies after the grid has a
         // valid destination map. This updates any local moves that happened while the grid was outside a map without
         // forcing proxy recreation.
-        var (worldPos, worldRot) = _transform.GetWorldPositionRotation(xform);
-        CleanupGridMapTransitionRecursive(grid, xform, grid, gridBroadphase, xform, worldPos, worldRot);
+        CleanupGridMapTransitionRecursive(grid, xform, grid, gridBroadphase,
+            Vector2.Zero, Angle.Zero, preserveLookup: oldMap.IsValid());
     }
 
     private void CleanupGridMapTransitionRecursive(
@@ -638,23 +639,24 @@ public sealed partial class EntityLookupSystem : EntitySystem
         TransformComponent xform,
         EntityUid broadUid,
         BroadphaseComponent broadphase,
-        TransformComponent broadphaseXform,
-        Vector2 worldPos,
-        Angle worldRot,
-        bool updateLookup = false)
+        Vector2 localPosition,
+        Angle localRotation,
+        bool updateLookup = false,
+        bool preserveLookup = false)
     {
         CleanupGridMapTransition(uid, xform);
 
-        if (updateLookup)
+        if (updateLookup && !(preserveLookup && TouchPreservedGridLookup(broadUid, broadphase, uid, xform)))
         {
-            AddOrUpdateEntityTreeDown(
+            // A map transfer does not move children relative to the grid. In
+            // particular, avoid a world-space round trip at distant map positions.
+            AddOrUpdateEntityTreeLocal(
                 broadUid,
                 broadphase,
-                broadphaseXform,
                 uid,
                 xform,
-                worldPos,
-                worldRot,
+                localPosition,
+                localRotation,
                 recursive: false);
         }
 
@@ -675,12 +677,37 @@ public sealed partial class EntityLookupSystem : EntitySystem
                     childXform,
                     broadUid,
                     broadphase,
-                    broadphaseXform,
-                    worldRot.RotateVec(childXform.LocalPosition) + worldPos,
-                    worldRot + childXform.LocalRotation,
-                    updateChild);
+                    localRotation.RotateVec(childXform.LocalPosition) + localPosition,
+                    localRotation + childXform.LocalRotation,
+                    updateChild,
+                    preserveLookup);
             }
         }
+    }
+
+    private bool TouchPreservedGridLookup(EntityUid grid, BroadphaseComponent broadphase,
+        EntityUid uid, TransformComponent xform)
+    {
+        if (xform.Broadphase is not { Valid: true } cached || cached.Uid != grid)
+            return false;
+        var body = _physicsQuery.CompOrNull(uid);
+        if (cached.CanCollide != (body?.CanCollide ?? false) ||
+            cached.Static != (body?.BodyType == BodyType.Static))
+            return false;
+        if (!cached.CanCollide)
+            return true; // The sundries AABB remains in exactly the same grid-local tree.
+        if (!_fixturesQuery.TryComp(uid, out var fixtures))
+            return false;
+        var tree = cached.Static ? broadphase.StaticTree : broadphase.DynamicTree;
+        foreach (var fixture in fixtures.Fixtures.Values)
+            if (fixture.ProxyCount != fixture.Shape.ChildCount || !ReferenceEquals(fixture.ProxyTree, tree))
+                return false;
+        // Old-map contacts and global buffer entries were cleared above. Requeue
+        // the unchanged local proxies to discover contacts in the destination map.
+        foreach (var fixture in fixtures.Fixtures.Values)
+            for (var i = 0; i < fixture.ProxyCount; i++)
+                _physics.MoveBuffer.Add(fixture.Proxies[i]);
+        return true;
     }
 
     private void CleanupGridMapTransition(EntityUid uid, TransformComponent xform, bool invalidateLookup = false)

@@ -711,6 +711,9 @@ public sealed partial class EntityDeserializer :
             }
 
             // TODO ENTITY SERIALIZATION
+            if (_preserveReadPauseTimes && ReadCoreComponentsInPlace && TryReadCoreComponent(existing, data))
+                continue;
+
             // Copy directly into the existing object
             // I'm scared turning over this rock will reveal a lot of bugs. So leaving that to a future PR.
             // I.e., creating "temp" here just unnecessarily slows everything down.
