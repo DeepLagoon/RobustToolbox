@@ -298,6 +298,11 @@ namespace Robust.Shared.Network
             if (isServer)
             {
                 _config.OnValueChanged(CVars.AuthMode, OnAuthModeChanged, invokeImmediately: true);
+                _config.OnValueChanged(CVars.NetRelayAddresses, RelayConnectionLimitsChanged);
+                _config.OnValueChanged(CVars.NetRelayMaxIpConnections, RelayConnectionLimitsChanged);
+                _config.OnValueChanged(CVars.NetRelayMaxRapidConnections, RelayConnectionLimitsChanged);
+                _config.OnValueChanged(CVars.NetRelayRapidConnectionWindow, RelayConnectionLimitsChanged);
+                _config.OnValueChanged(CVars.NetRelayRapidConnectionDecay, RelayConnectionLimitsChanged);
             }
 
             _config.OnValueChanged(CVars.NetFakeLoss, _fakeLossChanged);
@@ -600,6 +605,11 @@ namespace Robust.Shared.Network
             if (IsServer)
             {
                 _config.UnsubValueChanged(CVars.AuthMode, OnAuthModeChanged);
+                _config.UnsubValueChanged(CVars.NetRelayAddresses, RelayConnectionLimitsChanged);
+                _config.UnsubValueChanged(CVars.NetRelayMaxIpConnections, RelayConnectionLimitsChanged);
+                _config.UnsubValueChanged(CVars.NetRelayMaxRapidConnections, RelayConnectionLimitsChanged);
+                _config.UnsubValueChanged(CVars.NetRelayRapidConnectionWindow, RelayConnectionLimitsChanged);
+                _config.UnsubValueChanged(CVars.NetRelayRapidConnectionDecay, RelayConnectionLimitsChanged);
             }
 
             _config.UnsubValueChanged(CVars.NetFakeLoss, _fakeLossChanged);
@@ -833,6 +843,8 @@ namespace Robust.Shared.Network
 
             if (IsServer)
             {
+                TryGetRelayConnectionLimits(out var relayLimits);
+                netConfig.RelayConnectionLimits = relayLimits;
                 netConfig.EnableSendBackpressure = _config.GetCVar(CVars.NetSendBackpressure);
                 netConfig.ReliableSendWindowBytes = Math.Max(0, _config.GetCVar(CVars.NetReliableWindowBytes));
                 netConfig.SetMessageTypeEnabled(NetIncomingMessageType.ConnectionApproval, true);
