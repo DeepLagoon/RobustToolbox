@@ -30,6 +30,7 @@ namespace Robust.Server.Console
         public override event ConAnyCommandCallback? AnyCommandExecuted;
 
         public ICommonSession? ExecutingSession { get; private set; }
+        public bool IsExecutingCommand { get; private set; }
 
         /// <inheritdoc />
         public override void ExecuteCommand(ICommonSession? session, string command)
@@ -104,6 +105,8 @@ namespace Robust.Server.Console
         private void ExecuteInShell(IConsoleShell shell, string command)
         {
             var previousSession = ExecutingSession;
+            var wasExecuting = IsExecutingCommand;
+            IsExecutingCommand = true;
             ExecutingSession = shell is SudoShell sudo ? sudo.Invoker : shell.Player;
             try
             {
@@ -159,6 +162,7 @@ namespace Robust.Server.Console
             finally
             {
                 ExecutingSession = previousSession;
+                IsExecutingCommand = wasExecuting;
             }
         }
 

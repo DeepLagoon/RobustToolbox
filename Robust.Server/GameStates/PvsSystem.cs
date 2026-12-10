@@ -79,7 +79,7 @@ internal sealed partial class PvsSystem : EntitySystem
 
     private PvsChunkJob _chunkJob;
     private PvsLeaveJob _leaveJob;
-    private PvsDeletionsJob _deletionJob;
+    private readonly PvsDeletionsJob _deletionJob = new();
     private PvsSendJob _sendJob;
     private GameTick _sendTick;
 
@@ -123,7 +123,6 @@ internal sealed partial class PvsSystem : EntitySystem
         if (Marshal.SizeOf<PvsMetadata>() != Marshal.SizeOf<PvsData>())
             throw new Exception($"Pvs struct sizes must match");
 
-        _deletionJob = new PvsDeletionsJob(this);
         _sendJob = new PvsSendJob(this);
         _leaveJob = new PvsLeaveJob(this);
         _chunkJob = new PvsChunkJob(this);
@@ -538,6 +537,7 @@ internal sealed partial class PvsSystem : EntitySystem
     {
         _deletionTask?.WaitOne();
         _deletionTask = null;
+        _deletionJob.Sessions.Clear();
     }
 
     internal void CacheSessionData(ICommonSession[] players)

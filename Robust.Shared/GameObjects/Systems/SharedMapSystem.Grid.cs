@@ -465,18 +465,7 @@ public abstract partial class SharedMapSystem
                 if (chunk.LastTileModifiedTick < fromTick)
                     continue;
 
-                var tileBuffer = new Tile[component.ChunkSize * (uint) component.ChunkSize];
-
-                // Flatten the tile array.
-                // NetSerializer doesn't do multi-dimensional arrays.
-                // This is probably really expensive.
-                for (var x = 0; x < component.ChunkSize; x++)
-                {
-                    for (var y = 0; y < component.ChunkSize; y++)
-                    {
-                        tileBuffer[x * component.ChunkSize + y] = chunk.GetTile((ushort)x, (ushort)y);
-                    }
-                }
+                var tileBuffer = chunk.CopyTileData(component.ChunkSize);
 
                 // The client needs to clone the fixture set instead of storing a reference.
                 // TODO Game State
@@ -509,19 +498,11 @@ public abstract partial class SharedMapSystem
 
     private void GetFullState(EntityUid uid, MapGridComponent component, ref ComponentGetState args)
     {
-        var chunkData = new Dictionary<Vector2i, ChunkDatum>();
+        var chunkData = new Dictionary<Vector2i, ChunkDatum>(component.ChunkCount);
 
         foreach (var (index, chunk) in GetMapChunks(uid, component))
         {
-            var tileBuffer = new Tile[component.ChunkSize * (uint)component.ChunkSize];
-
-            for (var x = 0; x < component.ChunkSize; x++)
-            {
-                for (var y = 0; y < component.ChunkSize; y++)
-                {
-                    tileBuffer[x * component.ChunkSize + y] = chunk.GetTile((ushort)x, (ushort)y);
-                }
-            }
+            var tileBuffer = chunk.CopyTileData(component.ChunkSize);
 
             // The client needs to clone the fixture set instead of storing a reference.
             // TODO Game State
@@ -610,6 +591,9 @@ public abstract partial class SharedMapSystem
 
     private void OnGridRemove(EntityUid uid, MapGridComponent component, ComponentShutdown args)
     {
+        // Grid lifecycle events have one authoritative component subscriber.
+        // Flush retained contacts before the carrier's broadphase disappears.
+        _physics.ReactivateDormantGridContacts(uid);
         Log.Info($"Removing grid {ToPrettyString(uid)}");
         if (TryComp(uid, out TransformComponent? xform) && xform.MapUid != null)
         {

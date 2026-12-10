@@ -1,4 +1,5 @@
 using System;
+using System;
 using System.Linq;
 using System.Reflection;
 using System.Threading.Tasks;
@@ -15,6 +16,64 @@ namespace Robust.UnitTesting.Server.GameStates;
 [TestFixture, NonParallelizable]
 public sealed class PvsSnapshotRetryTest : RobustIntegrationTest
 {
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task FailedPayloadWriterReleasesStatesAndDoesNotPublishAPartialPacket(bool full)
+    {
+        using var server = StartServer(new ServerIntegrationOptions { Pool = false });
+        await server.WaitIdleAsync();
+        await server.WaitRunTicks(12);
+        await server.WaitPost(() =>
+        {
+            var pvs = server.System<PvsSystem>();
+            pvs.ProcessDisconnections();
+            server.CfgMan.SetCVar(Robust.Shared.CVars.NetPVS, false);
+            var map = server.System<Robust.Shared.GameObjects.SharedMapSystem>().CreateMap();
+            server.EntMan.SpawnEntity(null, new Robust.Shared.Map.EntityCoordinates(map, System.Numerics.Vector2.Zero));
+            var channel = new Mock<INetChannel>();
+            channel.Setup(c => c.CanSendImmediately(NetDeliveryMethod.ReliableUnordered, 0)).Returns(true);
+            var session = new Mock<ICommonSession>();
+            session.SetupGet(s => s.Channel).Returns(channel.Object);
+            session.SetupGet(s => s.UserId).Returns(new NetUserId(Guid.NewGuid()));
+            var data = new PvsSession(session.Object, null!)
+            {
+                RequestedFull = full, LastReceivedAck = new GameTick(5), FullResyncTick = new GameTick(4),
+            };
+            var field = typeof(PvsSystem).GetField("_serializer", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            var original = field.GetValue(pvs);
+            var failing = new Mock<Robust.Shared.Serialization.IRobustSerializer>();
+            System.IO.Stream? payload = null;
+            System.Collections.Generic.List<Robust.Shared.GameObjects.ComponentChange>[]? changes = null;
+            failing.Setup(s => s.SerializeDirect(It.IsAny<System.IO.Stream>(), It.IsAny<Robust.Shared.GameStates.GameState>()))
+                .Callback<System.IO.Stream, Robust.Shared.GameStates.GameState>((stream, state) =>
+                {
+                    payload = stream;
+                    changes = state.EntityStates.Value.Select(e =>
+                        (System.Collections.Generic.List<Robust.Shared.GameObjects.ComponentChange>)e.ComponentChanges.Value).ToArray();
+                    stream.WriteByte(123);
+                    throw new System.IO.InvalidDataException("Intentional payload writer failure.");
+                });
+            try
+            {
+                field.SetValue(pvs, failing.Object);
+                var method = typeof(PvsSystem).GetMethod("SerializeSessionState", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                var error = Assert.Throws<TargetInvocationException>(() => method.Invoke(pvs, [data, false]));
+                Assert.That(error!.InnerException, Is.TypeOf<System.IO.InvalidDataException>());
+                Assert.That(changes, Is.Not.Null.And.Not.Empty);
+                foreach (var list in changes!) Assert.That(list, Is.Empty);
+                Assert.That(payload!.CanWrite, Is.False);
+                Assert.That(data.StateStream, Is.Null);
+                Assert.That(data.States, Is.Empty);
+                Assert.That(data.ToSend, Is.Null);
+                Assert.That(data.LastSent, Is.Null);
+                Assert.That(data.RequestedFull, Is.EqualTo(full));
+                Assert.That(data.FullResyncTick, Is.EqualTo(new GameTick(4)));
+                Assert.That(data.LastReceivedAck, Is.EqualTo(new GameTick(5)), "Failure cannot invent an acknowledgement.");
+            }
+            finally { field.SetValue(pvs, original); }
+        });
+    }
+
     [TestCase(0)] // No bulk snapshot.
     [TestCase(1)] // A bulk snapshot is still being transferred.
     [TestCase(2)] // The snapshot has already been acknowledged.

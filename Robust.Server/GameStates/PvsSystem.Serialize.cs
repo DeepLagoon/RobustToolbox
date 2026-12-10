@@ -183,36 +183,72 @@ internal sealed partial class PvsSystem
             return;
         }
 
-        var start = _measurePvs ? Stopwatch.GetTimestamp() : 0;
-        var state = ComputeSessionState(data);
-        if (_measurePvs)
+        try
         {
-            data.Timing.Build += Stopwatch.GetTimestamp() - start;
-            data.Timing.Entities = data.States.Count;
-            data.Timing.Chunks = data.Chunks.Count;
-            data.Timing.Viewers = data.Viewers.Length;
-            data.Timing.Full = data.RequestedFull || data.FromTick == GameTick.Zero;
-            data.Timing.AckLag = _gameTiming.CurTick.Value - data.LastReceivedAck.Value;
-            data.Timing.DeferredUpdates = data.DeferredUpdates;
-            data.Timing.PendingUpdates = data.PendingUpdates.Count;
-        }
-        InterlockedHelper.Min(ref _oldestAck, data.FromTick.Value);
-        DebugTools.AssertEqual(data.StateStream, null);
-
-        // PVS benchmarks use dummy sessions.
-        // ReSharper disable once ConditionIsAlwaysTrueOrFalseAccordingToNullableAPIContract
-        if (data.Session.Channel is not DummyChannel)
-        {
-            start = _measurePvs ? Stopwatch.GetTimestamp() : 0;
-            data.StateStream = RobustMemoryManager.GetMemoryStream();
-            _serializer.SerializeDirect(data.StateStream, state);
+            var start = _measurePvs ? Stopwatch.GetTimestamp() : 0;
+            var state = ComputeSessionState(data);
             if (_measurePvs)
             {
-                data.Timing.Write = Stopwatch.GetTimestamp() - start;
-                data.Timing.Bytes = data.StateStream.Length;
+                data.Timing.Build += Stopwatch.GetTimestamp() - start;
+                data.Timing.Entities = data.States.Count;
+                data.Timing.Chunks = data.Chunks.Count;
+                data.Timing.Viewers = data.Viewers.Length;
+                data.Timing.Full = data.RequestedFull || data.FromTick == GameTick.Zero;
+                data.Timing.AckLag = _gameTiming.CurTick.Value - data.LastReceivedAck.Value;
+                data.Timing.DeferredUpdates = data.DeferredUpdates;
+                data.Timing.PendingUpdates = data.PendingUpdates.Count;
             }
-        }
+            InterlockedHelper.Min(ref _oldestAck, data.FromTick.Value);
+            DebugTools.AssertEqual(data.StateStream, null);
 
-        ClearSessionState(data);
+            // PVS benchmarks use dummy sessions.
+            // ReSharper disable once ConditionIsAlwaysTrueOrFalseAccordingToNullableAPIContract
+            if (data.Session.Channel is not DummyChannel)
+            {
+                start = _measurePvs ? Stopwatch.GetTimestamp() : 0;
+                // Publish only a complete payload. A throwing writer must not hand a
+                // partially serialized stream to the asynchronous send job.
+                var stream = RobustMemoryManager.GetMemoryStream();
+                try
+                {
+                    // Coalesce the codec's varint/field writes into worker-local blocks.
+                    // Flush before publishing, and discard buffered bytes on failure.
+                    using (var buffer = PvsWriteBuffer.Rent(stream))
+                    {
+                        _serializer.SerializeDirect(buffer, state);
+                        buffer.Flush();
+                    }
+                    data.StateStream = stream;
+                }
+                catch
+                {
+                    stream.Dispose();
+                    throw;
+                }
+                if (_measurePvs)
+                {
+                    data.Timing.Write = Stopwatch.GetTimestamp() - start;
+                    data.Timing.Bytes = data.StateStream.Length;
+                }
+            }
+
+            ClearSessionState(data);
+        }
+        catch
+        {
+            ClearSessionState(data);
+            // A builder may fail before transferring this list into ACK history.
+            if (data.ToSend is { } unsent)
+            {
+                data.ToSend = null;
+                _entDataListPool.Return(unsent);
+            }
+            data.LastSent = null;
+            // Retry from the real ACK and retain its deletion baseline. Failure is
+            // not a full-resync request: that would also require resetting the
+            // per-entity ACK history on the game thread.
+            InterlockedHelper.Min(ref _oldestAck, data.LastReceivedAck.Value);
+            throw;
+        }
     }
 }

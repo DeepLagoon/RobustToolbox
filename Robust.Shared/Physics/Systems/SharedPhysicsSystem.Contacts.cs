@@ -87,7 +87,7 @@ public abstract partial class SharedPhysicsSystem
        }
    };
 
-    private int ContactCount => _activeContacts.Count;
+    private int ContactCount => _activeContacts.Count + _dormantGridContactCount;
 
     private const int ContactPoolInitialSize = 128;
     private const int ContactsPerThread = 32;
@@ -145,6 +145,7 @@ public abstract partial class SharedPhysicsSystem
 
         contact.Enabled = enabled;
         contact.IsTouching = false;
+        DebugTools.Assert(contact.DormantGrid == null && contact.MapNode.List == null);
         DebugTools.Assert(contact.Flags is ContactFlags.None or ContactFlags.PreInit or ContactFlags.Deleted);
         // TOIFlag = false;
 
@@ -186,15 +187,18 @@ public abstract partial class SharedPhysicsSystem
 
         InitializePool();
         EntityManager.EntityQueueDeleted += OnContactEntityQueueDel;
+        InitializeStaticGridContacts();
     }
 
     private void ShutdownContacts()
     {
         EntityManager.EntityQueueDeleted -= OnContactEntityQueueDel;
+        ShutdownStaticGridContacts();
     }
 
     private void OnContactEntityQueueDel(EntityUid obj)
     {
+        ReactivateDormantGridContacts(obj);
         // If an entity is queuedeleted then we want to purge its contacts before SimulateWorld runs in the same tick.
         if (!TryComp<PhysicsComponent>(obj, out var physicsComp))
             return;
@@ -297,9 +301,7 @@ public abstract partial class SharedPhysicsSystem
         var bodB = contact.BodyB!;
 
         // Insert into world
-        if (_activeContacts.Last?.Value is { } previous)
-            previous.NextActiveContact = contact;
-        _activeContacts.AddLast(contact.MapNode);
+        AddActiveContact(contact);
 
         // Connect to body A
         DebugTools.Assert(!fixA.Contacts.ContainsKey(fixB),
@@ -399,10 +401,7 @@ public abstract partial class SharedPhysicsSystem
         next = node?.Next;
 
         // Remove from the world
-        if (contact.MapNode.Previous?.Value is { } previous)
-            previous.NextActiveContact = contact.NextActiveContact;
-        contact.NextActiveContact = null;
-        _activeContacts.Remove(contact.MapNode);
+        RemoveWorldContact(contact);
 
         // Remove from body 1
         DebugTools.Assert(fixtureA.Contacts.ContainsKey(fixtureB));
@@ -428,74 +427,39 @@ public abstract partial class SharedPhysicsSystem
         var started = diagnostic != null ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         // Due to the fact some contacts may be removed (and we need to update this array as we iterate).
         // the length may not match the actual contact count, hence we track the index.
-        var contacts = ArrayPool<Contact>.Shared.Rent(ContactCount);
+        var contacts = ArrayPool<Contact>.Shared.Rent(_activeContacts.Count);
         var index = 0;
-        var callbacksRan = false;
-
-        // Cross-grid pairs repeatedly use the same broadphase world transforms.
-        // Contact callbacks may move/reparent those grids, so invalidate before every callback.
-        Span<CachedPhysicsPose<Matrix3x2>> broadphasePoses =
-            stackalloc CachedPhysicsPose<Matrix3x2>[PhysicsPoseCacheSize];
-        broadphasePoses.Clear();
-        var nextContact = _activeContacts.First?.Value;
-        while (nextContact != null)
+        ContactStatus[]? status = null;
+        FixedArray4<Vector2>[]? worldPoints = null;
+        try
         {
-            var contact = nextContact;
-            // Capture the successor before callbacks, as with the world list.
-            nextContact = contact.NextActiveContact;
+            var callbacksRan = false;
 
-            if (!contact.Enabled || !scope.Includes(contact))
-                continue;
-
-            var flags = contact.Flags;
-            // A newly validated contact can now participate in the solver.
-            if ((flags & ContactFlags.PreInit) != 0)
-                contact.Flags = flags &= ~ContactFlags.PreInit;
-
-            var bodyA = contact.BodyA!;
-            var bodyB = contact.BodyB!;
-
-            // Do not try to collide disabled bodies
-            if (!bodyA.CanCollide || !bodyB.CanCollide)
+            // Cross-grid pairs repeatedly use the same broadphase world transforms.
+            // Contact callbacks may move/reparent those grids, so invalidate before every callback.
+            Span<CachedPhysicsPose<Matrix3x2>> broadphasePoses =
+                stackalloc CachedPhysicsPose<Matrix3x2>[PhysicsPoseCacheSize];
+            broadphasePoses.Clear();
+            var nextContact = _activeContacts.First?.Value;
+            while (nextContact != null)
             {
-                callbacksRan = true;
-                broadphasePoses.Clear();
-                DestroyContact(contact);
-                continue;
-            }
+                var contact = nextContact;
+                // Capture the successor before callbacks, as with the world list.
+                nextContact = contact.NextActiveContact;
 
-            var xformA = contact.XformA!;
-            var xformB = contact.XformB!;
+                if (!contact.Enabled || !scope.Includes(contact))
+                    continue;
 
-            if (xformA.MapID == MapId.Nullspace || xformB.MapID == MapId.Nullspace)
-            {
-                callbacksRan = true;
-                broadphasePoses.Clear();
-                DestroyContact(contact);
-                continue;
-            }
+                var flags = contact.Flags;
+                // A newly validated contact can now participate in the solver.
+                if ((flags & ContactFlags.PreInit) != 0)
+                    contact.Flags = flags &= ~ContactFlags.PreInit;
 
-            // Dormant pairs still need the validity checks above. Only filtered pairs can
-            // wake while being processed, so the others can skip fetching fixtures and IDs.
-            var needsFilter = (flags & ContactFlags.Filter) != 0;
-            if (!needsFilter && !HasAwakeContactBody(bodyA, bodyB))
-                continue;
+                var bodyA = contact.BodyA!;
+                var bodyB = contact.BodyB!;
 
-            var fixtureA = contact.FixtureA!;
-            var fixtureB = contact.FixtureB!;
-            var indexA = contact.ChildIndexA;
-            var indexB = contact.ChildIndexB;
-            var uidA = contact.EntityA;
-            var uidB = contact.EntityB;
-
-            if (needsFilter)
-            {
-                // Filtering can raise PreventCollideEvent.
-                broadphasePoses.Clear();
-                callbacksRan = true;
-                if (!ShouldCollide(fixtureA, fixtureB) ||
-                    !ShouldCollideSlow(uidA, uidB, bodyA, bodyB, fixtureA, fixtureB, xformA, xformB) ||
-                    !ShouldCollideJoints(uidA, uidB))
+                // Do not try to collide disabled bodies
+                if (!bodyA.CanCollide || !bodyB.CanCollide)
                 {
                     callbacksRan = true;
                     broadphasePoses.Clear();
@@ -503,146 +467,204 @@ public abstract partial class SharedPhysicsSystem
                     continue;
                 }
 
-                // Clear the filtering flag.
-                contact.Flags &= ~ContactFlags.Filter;
-                if (!HasAwakeContactBody(bodyA, bodyB))
-                    continue;
-            }
+                var xformA = contact.XformA!;
+                var xformB = contact.XformB!;
 
-            if (xformA.MapUid == null || xformA.MapUid != xformB.MapUid)
-            {
-                callbacksRan = true;
-                broadphasePoses.Clear();
-                DestroyContact(contact);
-                continue;
-            }
-
-            // Special-case grid contacts.
-            if ((contact.Flags & ContactFlags.Grid) != 0x0)
-            {
-                var gridABounds = fixtureA.Shape.ComputeAABB(GetPhysicsTransform(uidA, xformA), 0);
-                var gridBBounds = fixtureB.Shape.ComputeAABB(GetPhysicsTransform(uidB, xformB), 0);
-
-                if (!gridABounds.Intersects(gridBBounds))
+                if (xformA.MapID == MapId.Nullspace || xformB.MapID == MapId.Nullspace)
                 {
                     callbacksRan = true;
                     broadphasePoses.Clear();
                     DestroyContact(contact);
+                    continue;
                 }
-                else
+
+                // Ordinary dormant pairs can skip fixture lookup. Explicit invalidation also
+                // retains one geometry pass after movement/proxy changes without an impulse.
+                var needsFilter = (flags & ContactFlags.Filter) != 0;
+                var validateDormant = (flags & ContactFlags.ValidateDormant) != 0;
+                if (!needsFilter && !validateDormant && !HasAwakeContactBody(bodyA, bodyB))
                 {
-                    // Grid contact is still alive.
-                    contact.Flags &= ~ContactFlags.Island;
-                    if (index >= contacts.Length)
+                    TrySleepStaticGridContact(contact);
+                    continue;
+                }
+
+                var fixtureA = contact.FixtureA!;
+                var fixtureB = contact.FixtureB!;
+                var indexA = contact.ChildIndexA;
+                var indexB = contact.ChildIndexB;
+                var uidA = contact.EntityA;
+                var uidB = contact.EntityB;
+
+                if (needsFilter)
+                {
+                    // Filtering can raise PreventCollideEvent.
+                    broadphasePoses.Clear();
+                    callbacksRan = true;
+                    if (!ShouldCollide(fixtureA, fixtureB) ||
+                        !ShouldCollideSlow(uidA, uidB, bodyA, bodyB, fixtureA, fixtureB, xformA, xformB) ||
+                        !ShouldCollideJoints(uidA, uidB))
                     {
-                        Log.Error($"Insufficient contact length at 388! Index {index} and length is {contacts.Length}. Tell Sloth");
+                        callbacksRan = true;
+                        broadphasePoses.Clear();
+                        DestroyContact(contact);
+                        continue;
                     }
-                    contacts[index++] = contact;
+
+                    // Clear the filtering flag.
+                    contact.Flags &= ~ContactFlags.Filter;
+                    if (!validateDormant && !HasAwakeContactBody(bodyA, bodyB))
+                    {
+                        TrySleepStaticGridContact(contact);
+                        continue;
+                    }
                 }
 
-                continue;
-            }
-
-            var proxiesA = fixtureA.Proxies;
-            if (indexA >= proxiesA.Length)
-            {
-                Log.Error($"Found invalid contact index of {indexA} on {contact.FixtureAId} / {ToPrettyString(uidA)}, expected {proxiesA.Length}");
-                callbacksRan = true;
-                broadphasePoses.Clear();
-                DestroyContact(contact);
-                continue;
-            }
-
-            var proxiesB = fixtureB.Proxies;
-            if (indexB >= proxiesB.Length)
-            {
-                Log.Error($"Found invalid contact index of {indexB} on {contact.FixtureBId} / {ToPrettyString(uidB)}, expected {proxiesB.Length}");
-                callbacksRan = true;
-                broadphasePoses.Clear();
-                DestroyContact(contact);
-                continue;
-            }
-
-            var proxyA = proxiesA[indexA];
-            var proxyB = proxiesB[indexB];
-            var overlap = false;
-
-            // We can have cross-broadphase proxies hence need to change them to worldspace
-            if (xformA.Broadphase is { } broadphaseA && xformB.Broadphase is { } broadphaseB)
-            {
-                if (broadphaseA.Uid == broadphaseB.Uid)
+                if (xformA.MapUid == null || xformA.MapUid != xformB.MapUid)
                 {
-                    overlap = proxyA.AABB.Intersects(proxyB.AABB);
+                    callbacksRan = true;
+                    broadphasePoses.Clear();
+                    DestroyContact(contact);
+                    continue;
                 }
-                else
+
+                // Special-case grid contacts.
+                if ((contact.Flags & ContactFlags.Grid) != 0x0)
                 {
-                    // TODO maybe change this? Needs benchmarking.
-                    // Instead of transforming both boxes (which enlarges both aabbs), maybe just transform one box.
-                    // I.e. use (matrixA * invMatrixB).TransformBox(). Or (invMatrixB * matrixA), whichever is correct.
-                    // Alternatively, maybe just directly construct the relative transform matrix?
-                    var proxyAWorldAABB = GetContactBroadphaseMatrix(broadphaseA.Uid, broadphasePoses).TransformBox(proxyA.AABB);
-                    var proxyBWorldAABB = GetContactBroadphaseMatrix(broadphaseB.Uid, broadphasePoses).TransformBox(proxyB.AABB);
-                    overlap = proxyAWorldAABB.Intersects(proxyBWorldAABB);
+                    var gridABounds = fixtureA.Shape.ComputeAABB(GetPhysicsTransform(uidA, xformA), 0);
+                    var gridBBounds = fixtureB.Shape.ComputeAABB(GetPhysicsTransform(uidB, xformB), 0);
+
+                    if (!gridABounds.Intersects(gridBBounds))
+                    {
+                        callbacksRan = true;
+                        broadphasePoses.Clear();
+                        DestroyContact(contact);
+                    }
+                    else
+                    {
+                        // Grid contact is still alive.
+                        contact.Flags &= ~(ContactFlags.Island | ContactFlags.ValidateDormant);
+                        AppendContact(ref contacts, ref index, contact);
+                    }
+
+                    continue;
                 }
+
+                var proxiesA = fixtureA.Proxies;
+                if (indexA >= proxiesA.Length)
+                {
+                    Log.Error($"Found invalid contact index of {indexA} on {contact.FixtureAId} / {ToPrettyString(uidA)}, expected {proxiesA.Length}");
+                    callbacksRan = true;
+                    broadphasePoses.Clear();
+                    DestroyContact(contact);
+                    continue;
+                }
+
+                var proxiesB = fixtureB.Proxies;
+                if (indexB >= proxiesB.Length)
+                {
+                    Log.Error($"Found invalid contact index of {indexB} on {contact.FixtureBId} / {ToPrettyString(uidB)}, expected {proxiesB.Length}");
+                    callbacksRan = true;
+                    broadphasePoses.Clear();
+                    DestroyContact(contact);
+                    continue;
+                }
+
+                var proxyA = proxiesA[indexA];
+                var proxyB = proxiesB[indexB];
+                var overlap = false;
+
+                // We can have cross-broadphase proxies hence need to change them to worldspace
+                if (xformA.Broadphase is { } broadphaseA && xformB.Broadphase is { } broadphaseB)
+                {
+                    if (broadphaseA.Uid == broadphaseB.Uid)
+                    {
+                        overlap = proxyA.AABB.Intersects(proxyB.AABB);
+                    }
+                    else
+                    {
+                        // TODO maybe change this? Needs benchmarking.
+                        // Instead of transforming both boxes (which enlarges both aabbs), maybe just transform one box.
+                        // I.e. use (matrixA * invMatrixB).TransformBox(). Or (invMatrixB * matrixA), whichever is correct.
+                        // Alternatively, maybe just directly construct the relative transform matrix?
+                        var proxyAWorldAABB = GetContactBroadphaseMatrix(broadphaseA.Uid, broadphasePoses).TransformBox(proxyA.AABB);
+                        var proxyBWorldAABB = GetContactBroadphaseMatrix(broadphaseB.Uid, broadphasePoses).TransformBox(proxyB.AABB);
+                        overlap = proxyAWorldAABB.Intersects(proxyBWorldAABB);
+                    }
+                }
+
+                // Here we destroy contacts that cease to overlap in the broad-phase.
+                if (!overlap)
+                {
+                    callbacksRan = true;
+                    broadphasePoses.Clear();
+                    DestroyContact(contact);
+                    continue;
+                }
+
+                // Contact is actually going to live for manifold generation and solving.
+                // This can also short-circuit above for grid contacts.
+                contact.Flags &= ~(ContactFlags.Island | ContactFlags.ValidateDormant);
+                AppendContact(ref contacts, ref index, contact);
             }
 
-            // Here we destroy contacts that cease to overlap in the broad-phase.
-            if (!overlap)
+            status = ArrayPool<ContactStatus>.Shared.Rent(index);
+            worldPoints = ArrayPool<FixedArray4<Vector2>>.Shared.Rent(index);
+            diagnostic?.Invoke("contacts.filter_and_prune", System.Diagnostics.Stopwatch.GetTimestamp() - started, index);
+
+            // Update contacts all at once.
+            started = diagnostic != null ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            callbacksRan |= BuildManifolds(contacts, index, status, worldPoints);
+            diagnostic?.Invoke("contacts.manifolds_and_wake", System.Diagnostics.Stopwatch.GetTimestamp() - started, index);
+
+            // Single-threaded so content doesn't need to worry about race conditions.
+            started = diagnostic != null ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            var eventContacts = 0;
+            for (var i = 0; i < index; i++)
             {
+                var contactStatus = status[i];
+                if (contactStatus is ContactStatus.Touching or ContactStatus.NoContact)
+                    continue;
+
+                var contact = contacts[i];
+
+                // It's possible the contact was disabled above if DestroyContact lead to even more being destroyed.
+                if (!contact.Enabled)
+                {
+                    continue;
+                }
+
                 callbacksRan = true;
-                broadphasePoses.Clear();
-                DestroyContact(contact);
-                continue;
+                eventContacts++;
+                RunContactEvents(contactStatus, contact, worldPoints[i]);
             }
 
-            // Contact is actually going to live for manifold generation and solving.
-            // This can also short-circuit above for grid contacts.
-            contact.Flags &= ~ContactFlags.Island;
-            if (index >= contacts.Length)
-            {
-                Log.Error($"Insufficient contact length at 429! Index {index} and length is {contacts.Length}. Tell Sloth");
-            }
-
-            contacts[index++] = contact;
+            diagnostic?.Invoke("contacts.content_events", System.Diagnostics.Stopwatch.GetTimestamp() - started, eventContacts);
+            return callbacksRan;
         }
-
-        var status = ArrayPool<ContactStatus>.Shared.Rent(index);
-        var worldPoints = ArrayPool<FixedArray4<Vector2>>.Shared.Rent(index);
-        diagnostic?.Invoke("contacts.filter_and_prune", System.Diagnostics.Stopwatch.GetTimestamp() - started, index);
-
-        // Update contacts all at once.
-        started = diagnostic != null ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-        callbacksRan |= BuildManifolds(contacts, index, status, worldPoints);
-        diagnostic?.Invoke("contacts.manifolds_and_wake", System.Diagnostics.Stopwatch.GetTimestamp() - started, index);
-
-        // Single-threaded so content doesn't need to worry about race conditions.
-        started = diagnostic != null ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-        var eventContacts = 0;
-        for (var i = 0; i < index; i++)
+        finally
         {
-            var contactStatus = status[i];
-            if (contactStatus is ContactStatus.Touching or ContactStatus.NoContact)
-                continue;
-
-            var contact = contacts[i];
-
-            // It's possible the contact was disabled above if DestroyContact lead to even more being destroyed.
-            if (!contact.Enabled)
-            {
-                continue;
-            }
-
-            callbacksRan = true;
-            eventContacts++;
-            RunContactEvents(contactStatus, contact, worldPoints[i]);
+            // Content callbacks can throw. Always return scratch buffers, and do
+            // not let the shared array pool retain contact/body graphs afterwards.
+            Array.Clear(contacts, 0, Math.Min(index, contacts.Length));
+            ArrayPool<Contact>.Shared.Return(contacts);
+            if (status != null) ArrayPool<ContactStatus>.Shared.Return(status);
+            if (worldPoints != null) ArrayPool<FixedArray4<Vector2>>.Shared.Return(worldPoints);
         }
+    }
 
-        Array.Clear(contacts, 0, index);
-        ArrayPool<Contact>.Shared.Return(contacts);
-        ArrayPool<ContactStatus>.Shared.Return(status);
-        ArrayPool<FixedArray4<Vector2>>.Shared.Return(worldPoints);
-        diagnostic?.Invoke("contacts.content_events", System.Diagnostics.Stopwatch.GetTimestamp() - started, eventContacts);
-        return callbacksRan;
+    private static void AppendContact(ref Contact[] contacts, ref int count, Contact contact)
+    {
+        // Filtering/teardown callbacks may register more contacts than existed
+        // when this pass started. Grow scratch storage instead of overrunning it.
+        if (count == contacts.Length)
+        {
+            var larger = ArrayPool<Contact>.Shared.Rent(checked(contacts.Length * 2));
+            contacts.AsSpan(0, count).CopyTo(larger);
+            Array.Clear(contacts, 0, count);
+            ArrayPool<Contact>.Shared.Return(contacts);
+            contacts = larger;
+        }
+        contacts[count++] = contact;
     }
 
     // Allows controlled engine benchmarks to compare the equivalent uncached path.
@@ -725,36 +747,37 @@ public abstract partial class SharedPhysicsSystem
 
         using var _mz = _prof.Group("Generate Manifolds");
         var wake = ArrayPool<bool>.Shared.Rent(count);
-
-        _parallel.ProcessNow(new ManifoldsJob()
+        try
         {
-            Physics = this,
-            Status = status,
-            WorldPoints = worldPoints,
-            Contacts = contacts,
-            Wake = wake,
-        }, count);
+            _parallel.ProcessNow(new ManifoldsJob()
+            {
+                Physics = this,
+                Status = status,
+                WorldPoints = worldPoints,
+                Contacts = contacts,
+                Wake = wake,
+            }, count);
 
-        // Can't do this during UpdateContacts due to IoC threading issues.
-        var wokeBody = false;
-        for (var i = 0; i < count; i++)
-        {
-            var shouldWake = wake[i];
-            if (!shouldWake) continue;
+            // Can't do this during UpdateContacts due to IoC threading issues.
+            var wokeBody = false;
+            for (var i = 0; i < count; i++)
+            {
+                var shouldWake = wake[i];
+                if (!shouldWake) continue;
 
-            var contact = contacts[i];
-            var bodyA = contact.BodyA!;
-            var bodyB = contact.BodyB!;
-            var aUid = contact.EntityA;
-            var bUid = contact.EntityB;
+                var contact = contacts[i];
+                var bodyA = contact.BodyA!;
+                var bodyB = contact.BodyB!;
+                var aUid = contact.EntityA;
+                var bUid = contact.EntityB;
 
-            wokeBody |= !bodyA.Awake || !bodyB.Awake;
-            SetAwake((aUid, bodyA), true);
-            SetAwake((bUid, bodyB), true);
+                wokeBody |= !bodyA.Awake || !bodyB.Awake;
+                SetAwake((aUid, bodyA), true);
+                SetAwake((bUid, bodyB), true);
+            }
+            return wokeBody;
         }
-
-        ArrayPool<bool>.Shared.Return(wake);
-        return wokeBody;
+        finally { ArrayPool<bool>.Shared.Return(wake); }
     }
 
     private record struct ManifoldsJob : IParallelBulkRobustJob

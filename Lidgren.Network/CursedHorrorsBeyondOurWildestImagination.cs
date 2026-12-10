@@ -7,4 +7,5 @@
 // I could just put this in here... it wouldn't touch the main Lidgren repo at all...
 [assembly: InternalsVisibleTo("Robust.UnitTesting")]
 [assembly: InternalsVisibleTo("Robust.Shared.IntegrationTests")]
+[assembly: InternalsVisibleTo("Robust.Shared.Tests")]
 

@@ -10,13 +10,23 @@ namespace Robust.Server.GameStates;
 /// <summary>Bounded worker-local front cache for transient component-change lists.</summary>
 internal sealed class PvsComponentChangePool
 {
-    private const int ThreadCacheLimit = 256;
+    private const int DefaultThreadCacheLimit = 2048;
     private const int ThreadCapacityLimit = 64;
+    private readonly int _threadCacheLimit;
     // Controlled profiles can select the equivalent original shared-pool path.
     internal bool UseThreadCache = true;
     [ThreadStatic] private static Stack<List<ComponentChange>>? _threadCache;
     private readonly ObjectPool<List<ComponentChange>> _overflow =
         new DefaultObjectPool<List<ComponentChange>>(new ListPolicy<ComponentChange>(), 1024);
+
+    internal PvsComponentChangePool(int threadCacheLimit = DefaultThreadCacheLimit)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(threadCacheLimit, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(threadCacheLimit, 4096);
+        _threadCacheLimit = threadCacheLimit;
+    }
+
+    internal int CurrentThreadCacheCount => _threadCache?.Count ?? 0;
 
     public List<ComponentChange> Get()
     {
@@ -31,8 +41,8 @@ internal sealed class PvsComponentChangePool
         // survive its return, including when a worker is reused by another server.
         if (UseThreadCache && list.Capacity <= ThreadCapacityLimit)
         {
-            var cache = _threadCache ??= new(ThreadCacheLimit);
-            if (cache.Count < ThreadCacheLimit)
+            var cache = _threadCache ??= new(Math.Min(_threadCacheLimit, 256));
+            if (cache.Count < _threadCacheLimit)
             {
                 list.Clear();
                 cache.Push(list);

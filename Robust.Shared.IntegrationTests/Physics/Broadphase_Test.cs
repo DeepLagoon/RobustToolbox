@@ -325,6 +325,43 @@ internal sealed class Broadphase_Test
 #pragma warning restore NUnit2046
     }
 
+    [TestCase(false), TestCase(true)]
+    public void GridMapTransferKeepsLocalProxiesAccurateAtDistantCoordinates(bool throughNullspace)
+    {
+        var sim = RobustServerSimulation.NewSimulation().InitializeInstance();
+        var em = sim.Resolve<IEntityManager>();
+        var maps = em.System<SharedMapSystem>(); var transforms = em.System<SharedTransformSystem>();
+        var physics = em.System<SharedPhysicsSystem>(); var fixtures = em.System<FixtureSystem>();
+        var (_, origin) = sim.CreateMap(); var (destination, _) = sim.CreateMap();
+        var grid = maps.CreateGridEntity(origin);
+        for (var y = 0; y < 4; y++) for (var x = 0; x < 4; x++) maps.SetTile(grid, new Vector2i(x,y), new Tile(1));
+        var position = new Vector2(1.12345f, 1.67891f);
+        var child = em.SpawnEntity(null, new EntityCoordinates(grid, position));
+        var body = em.AddComponent<PhysicsComponent>(child);
+        physics.SetBodyType(child, BodyType.Dynamic, body: body);
+        fixtures.CreateFixture(child, "probe", new Fixture(new PhysShapeCircle(.1f), 1, 1, false), body: body);
+        physics.SetCanCollide(child, true, body: body);
+        var fixture = em.GetComponent<FixturesComponent>(child).Fixtures["probe"];
+        var originalProxy = fixture.Proxies[0];
+        if (throughNullspace)
+        {
+            transforms.DetachEntity(grid);
+            position += new Vector2(.125f, .25f);
+            transforms.SetLocalPosition(child, position);
+        }
+        transforms.SetCoordinates(grid, em.GetComponent<TransformComponent>(grid),
+            new EntityCoordinates(destination, new Vector2(8_000_000,-8_000_000)), rotation: new Angle(.83));
+        var expected = fixture.Shape.ComputeAABB(new Robust.Shared.Physics.Transform(position, Angle.Zero),0);
+        Assert.Multiple(() =>
+        {
+            Assert.That(fixture.Proxies[0], Is.SameAs(originalProxy));
+            Assert.That(fixture.Proxies[0].AABB, Is.EqualTo(expected));
+            Assert.That(em.GetComponent<TransformComponent>(child).MapUid, Is.EqualTo(destination));
+            Assert.That(em.GetComponent<TransformComponent>(child).Broadphase!.Value.Uid, Is.EqualTo(grid.Owner));
+            Assert.That(physics.MoveBuffer.Contains(fixture.Proxies[0]), Is.True);
+        });
+    }
+
     /// <summary>
     /// If an entity's broadphase is changed are its children's broadphases recursively changed.
     /// </summary>

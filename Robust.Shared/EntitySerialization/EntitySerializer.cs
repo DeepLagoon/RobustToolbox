@@ -792,7 +792,7 @@ public sealed partial class EntitySerializer : ISerializationContext,
         // Check that EntityData contains the expected number of entities.
         if (Options.EntityExceptionBehaviour != EntityExceptionBehaviour.IgnoreEntity
             && Options.EntityExceptionBehaviour != EntityExceptionBehaviour.IgnoreEntityAndChildren
-            && (YamlIds.Count != YamlUidMap.Count || YamlIds.Count != EntityData.Count))
+            && (YamlIds.Count != YamlUidMap.Count || YamlIds.Count - _externalMapAliases.Count != EntityData.Count))
         {
             // Maybe someone reserved a yaml id with ReserveYamlId() or implicitly with GetId() without actually
             // ever serializing the entity, This can lead to references to non-existent entities.
@@ -1018,6 +1018,9 @@ public sealed partial class EntitySerializer : ISerializationContext,
     {
         if (YamlUidMap.TryGetValue(value, out var yamlId))
             return new ValueDataNode(yamlId.ToString(CultureInfo.InvariantCulture));
+
+        if (Options.RejectExternalReferences && value != EntityUid.Invalid && value != Truncate && EntMan.EntityExists(value))
+            throw new InvalidOperationException($"Closed snapshot reference escapes its graph: {CurrentEntity}:{CurrentComponent} -> {value}.");
 
         if (CurrentComponent == _xformName)
         {

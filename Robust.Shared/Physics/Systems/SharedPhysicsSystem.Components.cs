@@ -521,6 +521,7 @@ public partial class SharedPhysicsSystem
 
         if (value)
         {
+            ReactivateDormantBodyContacts(body);
             var ev = new PhysicsWakeEvent(uid, body);
             RaiseLocalEvent(uid, ref ev, true);
         }
@@ -569,6 +570,8 @@ public partial class SharedPhysicsSystem
         if (body.BodyType == value)
             return;
 
+        ReactivateDormantGridContacts(uid);
+        ReactivateDormantBodyContacts(body);
         var oldType = body.BodyType;
         body.BodyType = value;
 

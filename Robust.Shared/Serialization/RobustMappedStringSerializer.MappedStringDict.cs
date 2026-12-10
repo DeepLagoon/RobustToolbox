@@ -439,7 +439,10 @@ namespace Robust.Shared.Serialization
 
                 // indicate not mapped
                 Primitives.WritePrimitive(stream, UnmappedString);
-                Primitives.WritePrimitive(stream, value);
+                if (value.Length != 0 && stream is ISerializationByteCounter counter)
+                    counter.CountUtf8String(value);
+                else
+                    Primitives.WritePrimitive(stream, value);
                 StringsMissMetric.Inc();
                 StringsMissCharsMetric.Inc(value.Length);
             }

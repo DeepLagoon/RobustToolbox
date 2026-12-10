@@ -220,13 +220,14 @@ internal sealed partial class PvsSystem
         }
 
         EntityState? state = null;
+        var builtState = session.RequestedFull || entered || modified > stateBaseline;
         if (session.RequestedFull || (entered && data.EntityLastAcked == GameTick.Zero
             && session.FullResyncTick != GameTick.Zero && meta.CreationTick <= session.FullResyncTick))
             state = GetFullEntityState(session.Session, uid, meta, _detailPvs ? session : null);
         else if (entered)
             state = GetEntityState(session.Session, uid, data.EntityLastAcked, meta, _detailPvs ? session : null);
         else if (modified > stateBaseline)
-            state = GetEntityState(session.Session, uid, stateBaseline, meta, _detailPvs ? session : null);
+            state = GetChangedEntityState(session.Session, uid, stateBaseline, meta, _detailPvs ? session : null);
 
         if (state != null && entered && session.Budget.EntryBytesLimit > 0)
         {
@@ -257,15 +258,20 @@ internal sealed partial class PvsSystem
             session.PreviousVisibleCount++;
         data.LastSeen = _gameTiming.CurTick;
         session.ToSend!.Add(index);
-        if (state != null)
+        if (builtState)
         {
+            // Empty recipient-filtered updates consumed this budget before the
+            // allocation optimization too. Preserve scheduling and held ACKs.
             session.Budget.DirtyCount++;
             if (heldUpdate && session.PendingUpdates[index] is var pending && pending.Sent == GameTick.Zero)
                 session.PendingUpdates[index] = pending with { Sent = _gameTiming.CurTick };
-            if (session.RequestedFull || entered || !state.Empty)
-                session.States.Add(state);
-            else
-                ReturnEntityState(state);
+            if (state != null)
+            {
+                if (session.RequestedFull || entered || !state.Empty)
+                    session.States.Add(state);
+                else
+                    ReturnEntityState(state);
+            }
         }
         return true;
     }

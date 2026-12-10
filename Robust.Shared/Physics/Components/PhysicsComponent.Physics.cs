@@ -64,6 +64,9 @@ public sealed partial class PhysicsComponent : Component, IComponentDelta
     /// </summary>
     internal readonly LinkedList<Contact> Contacts = new();
 
+    // Runtime-only server bookkeeping; not a component state or a saved data field.
+    internal int DormantGridContactCount;
+
     [DataField]
     public bool IgnorePaused;
 

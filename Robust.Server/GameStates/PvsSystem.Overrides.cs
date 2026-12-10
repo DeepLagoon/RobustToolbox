@@ -213,6 +213,12 @@ internal sealed partial class PvsSystem
     {
         xform = _xformQuery.GetComponent(uid);
 
+        // This cache is assembled on the game thread, without callbacks or
+        // hierarchy changes. An entry already cached here has all its parents.
+        // Unlike the per-session to-send set, it is safe to stop this walk early.
+        if (set.Contains(uid))
+            return true;
+
         if (xform.ParentUid != EntityUid.Invalid && !CacheOverrideParents(xform.ParentUid, list, set, out _))
             return false;
 

@@ -89,6 +89,26 @@ namespace Robust.Shared
         public static readonly CVarDef<int> NetRapidConnectionDecay =
             CVarDef.Create("net.rapid_connection_decay", 1, CVar.ARCHIVE);
 
+        /// <summary>Comma-separated exact IP addresses of game relays. Empty disables relay-specific limits.</summary>
+        public static readonly CVarDef<string> NetRelayAddresses =
+            CVarDef.Create("net.relay_addresses", "", CVar.SERVERONLY | CVar.ARCHIVE);
+
+        /// <summary>Concurrent connections per configured relay IP; the total server cap still applies.</summary>
+        public static readonly CVarDef<int> NetRelayMaxIpConnections =
+            CVarDef.Create("net.relay_max_ip_connections", 100, CVar.SERVERONLY | CVar.ARCHIVE);
+
+        /// <summary>Connection attempts per relay IP before applying the rapid-connection gate.</summary>
+        public static readonly CVarDef<int> NetRelayMaxRapidConnections =
+            CVarDef.Create("net.relay_max_rapid_connections", 200, CVar.SERVERONLY | CVar.ARCHIVE);
+
+        /// <summary>Seconds between relay attempt-debt decays, independently of ordinary IPs.</summary>
+        public static readonly CVarDef<double> NetRelayRapidConnectionWindow =
+            CVarDef.Create("net.relay_rapid_connection_window", 60.0, CVar.SERVERONLY | CVar.ARCHIVE);
+
+        /// <summary>Attempts forgotten per relay decay interval.</summary>
+        public static readonly CVarDef<int> NetRelayRapidConnectionDecay =
+            CVarDef.Create("net.relay_rapid_connection_decay", 100, CVar.SERVERONLY | CVar.ARCHIVE);
+
         /// <summary>
         /// UDP port to bind to for main game networking.
         /// Each address specified in <c>net.bindto</c> is bound with this port.
