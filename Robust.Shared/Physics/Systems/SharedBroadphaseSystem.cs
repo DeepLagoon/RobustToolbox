@@ -105,8 +105,6 @@ namespace Robust.Shared.Physics.Systems
             // This is so that if we're on a broadphase that's moving (e.g. a grid) we need to make sure anything
             // we move over is getting checked for collisions, and putting it on the movebuffer is the easiest way to do so.
             var moveBuffer = _physicsSystem.MoveBuffer;
-            _gridMoveBuffer.Clear();
-            _gridSundriesMoveBuffer.Clear();
 
             foreach (var gridUid in movedGrids)
             {
@@ -140,6 +138,7 @@ namespace Robust.Shared.Physics.Systems
             {
                 _traversal.CheckTraverse((uid, _xformQuery.GetComponent(uid)));
             }
+            _gridSundriesMoveBuffer.Clear();
         }
 
         private float GetBroadphaseExpand(PhysicsComponent body, float frameTime)
@@ -179,14 +178,19 @@ namespace Robust.Shared.Physics.Systems
             }, enlargedAABB, true);
         }
 
+        private void ClearContactScratch()
+        {
+            _gridMoveBuffer.Clear();
+            _contactJob.MoveBuffer.Clear();
+            _contactJob.Pairs.Clear();
+        }
+
         /// <summary>
         /// Go through every single created, moved, or touched proxy on the map and try to find any new contacts that should be created.
         /// </summary>
         internal void FindNewContacts()
         {
             _contactJob.FrameTime = _frameTime;
-            _contactJob.Pairs.Clear();
-
             var moveBuffer = _physicsSystem.MoveBuffer;
             var movedGrids = _physicsSystem.MovedGrids;
 
@@ -206,10 +210,12 @@ namespace Robust.Shared.Physics.Systems
             HandleGridCollisions(movedGrids);
 
             movedGrids.Clear();
-            if (moveBuffer.Count == 0)
-                return;
 
-            _contactJob.MoveBuffer.Clear();
+            if (moveBuffer.Count == 0)
+            {
+                ClearContactScratch();
+                return;
+            }
 
             foreach (var proxy in moveBuffer)
             {
@@ -246,6 +252,7 @@ namespace Robust.Shared.Physics.Systems
             }
 
             moveBuffer.Clear();
+            ClearContactScratch();
         }
 
         private void HandleGridCollisions(HashSet<EntityUid> movedGrids)

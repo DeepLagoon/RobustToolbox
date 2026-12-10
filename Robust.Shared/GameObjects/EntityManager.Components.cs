@@ -697,10 +697,16 @@ namespace Robust.Shared.GameObjects
         /// <inheritdoc />
         public void CullRemovedComponents()
         {
+            if (_deleteSet.Count == 0)
+                return;
+
             foreach (var component in InSafeOrder(_deleteSet))
             {
                 if (component.Deleted)
+                {
+                    _deleteSet.Remove(component);
                     continue;
+                }
                 var uid = component.Owner;
                 var idx = _componentFactory.GetIndex(component.GetType());
 
@@ -729,9 +735,9 @@ namespace Robust.Shared.GameObjects
 #endif
                 var meta = MetaQuery.GetComponent(uid);
                 DeleteComponent(uid, component, idx, false, meta);
+                // Removal handlers can defer additional components after the ordered snapshot was taken.
+                _deleteSet.Remove(component);
             }
-
-            _deleteSet.Clear();
         }
 
         private void DeleteComponent(
@@ -1233,10 +1239,13 @@ namespace Robust.Shared.GameObjects
         /// <inheritdoc />
         public IEnumerable<IComponent> GetComponents(EntityUid uid)
         {
-            // ReSharper disable once LoopCanBeConvertedToQuery
-            foreach (var comp in _entCompIndex[uid].ToArray())
+            if (!_entCompIndex.TryGetValues(uid, out var components))
+                yield break;
+
+            foreach (var comp in components.ToArray())
             {
-                if (comp.Deleted) continue;
+                if (comp.Deleted)
+                    continue;
 
                 yield return comp;
             }
@@ -1245,14 +1254,18 @@ namespace Robust.Shared.GameObjects
         /// <summary>
         /// Internal variant of <see cref="GetComponents"/> that directly returns the actual component set.
         /// </summary>
-        internal IReadOnlyCollection<IComponent> GetComponentsInternal(EntityUid uid) => _entCompIndex[uid];
+        internal IReadOnlyCollection<IComponent> GetComponentsInternal(EntityUid uid)
+            => _entCompIndex.TryGetValues(uid, out var components)
+                ? components
+                : Array.Empty<IComponent>();
 
         /// <inheritdoc />
         [Pure]
         public int ComponentCount(EntityUid uid)
         {
-            var comps = _entCompIndex[uid];
-            return comps.Count;
+            return _entCompIndex.TryGetValues(uid, out var comps)
+                ? comps.Count
+                : 0;
         }
 
         /// <summary>
@@ -1311,10 +1324,15 @@ namespace Robust.Shared.GameObjects
         /// <inheritdoc />
         public IEnumerable<T> GetComponents<T>(EntityUid uid)
         {
-            var comps = _entCompIndex[uid].ToArray();
+            if (!_entCompIndex.TryGetValues(uid, out var components))
+                yield break;
+
+            var comps = components.ToArray();
+
             foreach (var comp in comps)
             {
-                if (comp.Deleted || comp is not T tComp) continue;
+                if (comp.Deleted || comp is not T tComp)
+                    continue;
 
                 yield return tComp;
             }
