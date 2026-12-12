@@ -20,6 +20,7 @@ public abstract partial class SharedPhysicsSystem
     private readonly HashSet<EntityUid> _localStepNeighbors = new();
     private readonly List<EntityUid> _localStepQueue = new();
     private readonly HashSet<EntityUid> _localStepHierarchy = new();
+    private readonly HashSet<EntityUid> _localStepAncestors = new();
     private readonly Stack<EntityUid> _localStepChildren = new();
     private readonly List<(MapId Map, Box2 Bounds)> _localStepRegions = new();
 
@@ -104,6 +105,7 @@ public abstract partial class SharedPhysicsSystem
             _localStepChildren.Clear();
             _localStepQueue.Clear();
             _localStepHierarchy.Clear();
+            _localStepAncestors.Clear();
             _localStepNeighbors.Clear();
             _localStepRegions.Clear();
         }
@@ -299,6 +301,7 @@ public abstract partial class SharedPhysicsSystem
     private void ExpandStepScope(HashSet<EntityUid> scope)
     {
         _localStepHierarchy.Clear();
+        _localStepAncestors.Clear();
         for (var i = 0; i < _localStepQueue.Count; i++)
             AddStepConnections(scope, _localStepQueue[i], expandHierarchy: true);
         _localStepQueue.Clear();
@@ -310,19 +313,22 @@ public abstract partial class SharedPhysicsSystem
             return;
 
         AddStepBody(scope, xform.ParentUid);
-        if (xform.GridUid is { } grid)
+        if (xform.GridUid is { } grid && grid != xform.ParentUid)
             AddStepBody(scope, grid);
 
         if (expandHierarchy)
         {
-            for (var parent = xform.ParentUid; parent != xform.MapUid &&
+            // Siblings share the remainder of their parent chain. This expansion
+            // runs synchronously without callbacks; joins start a fresh traversal.
+            for (var parent = xform.ParentUid; parent != xform.MapUid && _localStepAncestors.Add(parent) &&
                  XformQuery.TryComp(parent, out var parentXform); parent = parentXform.ParentUid)
             {
-                AddStepBody(scope, parent);
+                if (parent != xform.ParentUid && parent != xform.GridUid)
+                    AddStepBody(scope, parent);
             }
 
             if (body.BodyType != BodyType.Static)
-                AddCarriedStepBodies(scope, xform);
+                AddCarriedStepBodies(scope, uid, xform);
         }
 
         foreach (var contact in body.Contacts)
@@ -356,8 +362,12 @@ public abstract partial class SharedPhysicsSystem
         }
     }
 
-    private void AddCarriedStepBodies(HashSet<EntityUid> scope, TransformComponent root)
+    private void AddCarriedStepBodies(HashSet<EntityUid> scope, EntityUid uid, TransformComponent root)
     {
+        // A body reached from its carrier already had all of its children traversed.
+        if (root.ChildCount == 0 || !_localStepHierarchy.Add(uid))
+            return;
+
         using var children = root.ChildEnumerator;
         while (children.MoveNext(out var child))
             _localStepChildren.Push(child);

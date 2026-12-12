@@ -127,15 +127,7 @@ internal sealed partial class PvsSystem
             if (!_chunks.TryGetValue(loc, out var chunk))
                 continue;
 
-            chunks.Add(chunk);
-            if (chunk.UpdateQueued)
-                continue;
-
-            chunk.UpdateQueued = true;
-            if (chunk.Dirty)
-                _dirtyChunks.Add(chunk);
-            else
-                _cleanChunks.Add(chunk);
+            AddVisibleChunk(chunk, chunks);
         }
 
         _grids.Clear();
@@ -145,7 +137,25 @@ internal sealed partial class PvsSystem
 
         foreach (var (grid, _) in _grids)
         {
+            if (!_chunkSets.TryGetValue(grid, out var locations) || locations.Count == 0)
+                continue;
+
             var localPos = Vector2.Transform(viewPos, _transform.GetInvWorldMatrix(grid));
+            // Small debris grids often have only one populated network chunk.
+            // Test it against the same inclusive bounds as the dense traversal.
+            if (locations.Count == 1)
+            {
+                var min = GetChunkIndices(localPos - rangeVec);
+                var max = GetChunkIndices(localPos + rangeVec);
+                foreach (var location in locations)
+                {
+                    var indices = location.Indices;
+                    if (indices.X >= min.X && indices.X <= max.X && indices.Y >= min.Y && indices.Y <= max.Y)
+                        AddVisibleChunk(_chunks[location], chunks);
+                }
+                continue;
+            }
+
             var gridChunkEnumerator = new ChunkIndicesEnumerator(localPos, range, ChunkSize);
             while (gridChunkEnumerator.MoveNext(out var gridChunkIndices))
             {
@@ -153,17 +163,22 @@ internal sealed partial class PvsSystem
                 if (!_chunks.TryGetValue(loc, out var chunk))
                     continue;
 
-                chunks.Add(chunk);
-                if (chunk.UpdateQueued)
-                    continue;
-
-                chunk.UpdateQueued = true;
-                if (chunk.Dirty)
-                    _dirtyChunks.Add(chunk);
-                else
-                    _cleanChunks.Add(chunk);
+                AddVisibleChunk(chunk, chunks);
             }
         }
+    }
+
+    private void AddVisibleChunk(PvsChunk chunk, HashSet<PvsChunk> chunks)
+    {
+        chunks.Add(chunk);
+        if (chunk.UpdateQueued)
+            return;
+
+        chunk.UpdateQueued = true;
+        if (chunk.Dirty)
+            _dirtyChunks.Add(chunk);
+        else
+            _cleanChunks.Add(chunk);
     }
 
     /// <summary>

@@ -493,10 +493,28 @@ internal sealed partial class PvsSystem : EntitySystem
 
     internal void ProcessDisconnections(ServerTickTiming? timing = null)
     {
+        var detailed = timing?.Collecting == true && timing.DetailLevel > 0;
+        var started = detailed ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         WaitSendTask();
+        if (detailed)
+        {
+            var now = System.Diagnostics.Stopwatch.GetTimestamp();
+            timing!.RecordDetail("pvs.wait_send", now - started, _sessions.Length);
+            started = now;
+        }
         WaitLeaveTask();
+        if (detailed)
+        {
+            var now = System.Diagnostics.Stopwatch.GetTimestamp();
+            timing!.RecordDetail("pvs.wait_leave", now - started, _sessions.Length);
+            started = now;
+        }
         if (_disconnected.Count > 0)
+        {
             WaitDeletionTask();
+            if (detailed)
+                timing!.RecordDetail("pvs.wait_deletion", System.Diagnostics.Stopwatch.GetTimestamp() - started, _disconnected.Count);
+        }
         timing?.Mark(ServerTickTiming.Phase.PvsWaitPrevious);
         foreach (var session in _sessions)
         {

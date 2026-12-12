@@ -36,9 +36,11 @@ internal sealed partial class PvsSystem
     {
         bool sendCompList = meta.LastComponentRemoved > fromTick;
         var candidates = StateComponents(entityUid, meta, fromTick, sendCompList);
-        // The shared candidate snapshot often contains only one dirty component of a large
-        // entity. Reserve for that snapshot, not every component attached to the entity.
-        var changed = GetComponentChangeList(candidates.Count);
+        if (omitEmpty && !sendCompList && candidates.Count == 0)
+            return null;
+        // A dirty candidate can still be unchanged for this ACK or invisible to
+        // this recipient. Only rent a change list once there is something to send.
+        List<ComponentChange>? changed = null;
         HashSet<ushort>? netComps = sendCompList ? GetNetComponentSet() : null;
         var stateEv = new ComponentGetState(player, fromTick);
         // Keep the disabled/empty cache off the component hot path. The experimental
@@ -86,7 +88,7 @@ internal sealed partial class PvsSystem
                 if (excludeReplays && player == null)
                     continue;
 
-                changed.Add(new ComponentChange(netId, state, component.LastModifiedTick));
+                (changed ??= GetComponentChangeList(candidates.Count)).Add(new ComponentChange(netId, state, component.LastModifiedTick));
 
     #if DEBUG
                 if (state is IComponentDeltaState && fromTick <= component.CreationTick)
@@ -102,11 +104,9 @@ internal sealed partial class PvsSystem
 
             DebugTools.Assert(meta.EntityLastModifiedTick >= meta.LastComponentRemoved);
             DebugTools.Assert(GetEntity(meta.NetEntity) == entityUid);
-            if (omitEmpty && changed.Count == 0 && netComps == null)
-            {
-                _componentChangeListPool.Return(changed);
+            if (omitEmpty && changed == null && netComps == null)
                 return null;
-            }
+            changed ??= GetComponentChangeList(0);
             var entState = new EntityState(meta.NetEntity, changed, meta.EntityLastModifiedTick, netComps);
 
             return entState;
@@ -115,7 +115,8 @@ internal sealed partial class PvsSystem
         {
             // A failing content GetState handler must release states already built
             // for this entity; ownership transfers only when EntityState is returned.
-            _componentChangeListPool.Return(changed);
+            if (changed != null)
+                _componentChangeListPool.Return(changed);
             if (netComps != null) _netComponentSetPool.Return(netComps);
             throw;
         }

@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using Prometheus;
 using Robust.Shared.Log;
 using Robust.Shared.Network.Messages;
@@ -16,6 +17,7 @@ internal sealed partial class PvsSystem
     // Ordinary reliable updates remain unpaced; only large snapshots wait for a real ACK.
     private const int BulkStateThreshold = 64 * 1024;
     private const uint SnapshotRetrySeconds = 5;
+    private int _nextSendSession;
 
     /// <summary>
     /// Compress and send game states to connected clients.
@@ -24,6 +26,7 @@ internal sealed partial class PvsSystem
     {
         DebugTools.AssertNull(_sendTask);
         _sendTick = _gameTiming.CurTick;
+        _nextSendSession = -1;
 
         if (_async)
         {
@@ -109,9 +112,23 @@ internal sealed partial class PvsSystem
     {
         public int BatchSize => 1;
         private PvsSystem _pvs = _pvs;
-        public int Count => _pvs._sessions.Length;
+        public int Count => Math.Min(_pvs._sessions.Length, _pvs._parallelMgr.ParallelProcessCount);
 
-        public void Execute(int index)
+        public void Execute(int _)
+        {
+            // Pull another session as soon as one finishes. Different recipients
+            // send very different state sizes, so fixed ranges can leave one
+            // worker holding several large sends while the others have finished.
+            while (true)
+            {
+                var index = Interlocked.Increment(ref _pvs._nextSendSession);
+                if (index >= _pvs._sessions.Length)
+                    return;
+                Send(index);
+            }
+        }
+
+        private void Send(int index)
         {
             var data = _pvs._sessions[index];
             var resource = _pvs._threadResourcesPool.Get();
