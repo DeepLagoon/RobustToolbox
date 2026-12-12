@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Numerics;
 using Robust.Shared.GameObjects;
 using Robust.Shared.Map.Components;
@@ -36,7 +37,13 @@ public abstract partial class SharedPhysicsSystem
     }
 
     private int GetGridMotionSubsteps(float deltaTime, bool prediction)
-        => EstimateGridMotionSubsteps(deltaTime, prediction, Math.Max(1, _substeps));
+    {
+        var diagnostic = DiagnosticTiming;
+        var started = diagnostic != null ? Stopwatch.GetTimestamp() : 0;
+        var substeps = EstimateGridMotionSubsteps(deltaTime, prediction, Math.Max(1, _substeps));
+        diagnostic?.Invoke("physics.estimate_substeps", Stopwatch.GetTimestamp() - started, substeps);
+        return substeps;
+    }
 
     private int EstimateGridMotionSubsteps(float deltaTime, bool prediction, int baseSteps,
         HashSet<EntityUid>? seeds = null)

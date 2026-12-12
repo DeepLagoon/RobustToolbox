@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Numerics;
 using System.Reflection;
 using NUnit.Framework;
@@ -137,7 +138,20 @@ public sealed class GridMotionSubstepTests
         var distant = BodyAt(100, 12);
         physics.SetLinearDamping(distant, distant.Comp, 6);
 
-        physics.Update(1f / 30);
+        var phases = new Dictionary<string, (int Calls, int Items)>();
+        physics.DiagnosticTiming = (name, _, items) =>
+        {
+            var sample = phases.GetValueOrDefault(name);
+            phases[name] = (sample.Calls + 1, sample.Items + items);
+        };
+        try
+        {
+            physics.Update(1f / 30);
+        }
+        finally
+        {
+            physics.DiagnosticTiming = null;
+        }
 
         Assert.Multiple(() =>
         {
@@ -148,6 +162,13 @@ public sealed class GridMotionSubstepTests
                 "A late join must leave independent bodies at their ordinary cadence.");
             Assert.That(transforms.GetWorldPosition(distant).X, Is.EqualTo(100.342f).Within(1e-3),
                 "An independent body must advance for the full tick.");
+            Assert.That(phases.GetValueOrDefault("physics.estimate_substeps").Calls, Is.Positive);
+            Assert.That(phases.GetValueOrDefault("physics.local_estimate_substeps").Items, Is.Positive);
+            Assert.That(phases.GetValueOrDefault("physics.local_build_scope").Items, Is.Positive);
+            Assert.That(phases.GetValueOrDefault("physics.local_join_bodies").Calls, Is.Positive);
+            Assert.That(phases.GetValueOrDefault("physics.local_clear_forces").Calls, Is.Positive);
+            if (attachDuringCollision)
+                Assert.That(phases.GetValueOrDefault("physics.local_join_bodies").Items, Is.Positive);
         });
     }
 

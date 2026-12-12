@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using Robust.Shared.GameObjects;
 using Robust.Shared.Map;
 using Robust.Shared.Map.Components;
@@ -52,6 +53,7 @@ public abstract partial class SharedPhysicsSystem
 
     private void SimulateLocalGridSubsteps(float deltaTime)
     {
+        var diagnostic = DiagnosticTiming;
         var baseSteps = Math.Max(1, _substeps);
         var interval = deltaTime / baseSteps;
         var maxExtraSteps = Math.Max(1, MaxGridMotionSubsteps / baseSteps);
@@ -69,15 +71,19 @@ public abstract partial class SharedPhysicsSystem
                 FindPhysicsContacts();
 
                 _fastCollisionSeeds.Clear();
+                var started = diagnostic != null ? Stopwatch.GetTimestamp() : 0;
                 var substeps = Math.Min(maxExtraSteps, EstimateGridMotionSubsteps(interval, false, 1, _fastCollisionSeeds));
+                diagnostic?.Invoke("physics.local_estimate_substeps", Stopwatch.GetTimestamp() - started, _fastCollisionSeeds.Count);
                 if (substeps <= 1 || _fastCollisionSeeds.Count == 0)
                 {
                     SolvePhysicsStep(false, interval);
                 }
                 else
                 {
+                    started = diagnostic != null ? Stopwatch.GetTimestamp() : 0;
                     using (_prof.Group("Local collision scope"))
                         BuildLocalStepScope(interval);
+                    diagnostic?.Invoke("physics.local_build_scope", Stopwatch.GetTimestamp() - started, _localStepBodies.Count);
 
                     RunLocalGridInterval(start, interval, substeps);
                 }
@@ -144,11 +150,20 @@ public abstract partial class SharedPhysicsSystem
         SolvePhysicsStep(false, interval, outside, clearForces: false);
 
         if (_autoClearForces)
+        {
+            var diagnostic = DiagnosticTiming;
+            var started = diagnostic != null ? Stopwatch.GetTimestamp() : 0;
             ClearForces(default);
+            diagnostic?.Invoke("physics.local_clear_forces", Stopwatch.GetTimestamp() - started, AwakeBodies.Count);
+        }
     }
 
     private bool JoinLocalStepBodies(TimeSpan start, float elapsed)
     {
+        var diagnostic = DiagnosticTiming;
+        var started = diagnostic != null ? Stopwatch.GetTimestamp() : 0;
+        var catchUpTicks = 0L;
+        var promoted = 0;
         var joined = false;
         while (CollectJoiningStepBodies())
         {
@@ -163,20 +178,32 @@ public abstract partial class SharedPhysicsSystem
                 {
                     EffectiveCurTime = start;
                     var joining = new SubstepScope(_joiningStepBodies, AdvancedBodies: _localStepBodies);
+                    var catchUpStart = diagnostic != null ? Stopwatch.GetTimestamp() : 0;
                     SolvePhysicsStep(false, elapsed, joining, clearForces: false);
+                    if (diagnostic != null)
+                        catchUpTicks += Stopwatch.GetTimestamp() - catchUpStart;
                     EffectiveCurTime = start + TimeSpan.FromSeconds(elapsed);
                 }
             }
 
+            if (diagnostic != null)
+                promoted += _joiningStepBodies.Count;
             _prof.WriteValue("Local step promoted bodies", _joiningStepBodies.Count);
             _localStepBodies.UnionWith(_joiningStepBodies);
             _joiningStepBodies.Clear();
 
             // The catch-up may have moved a body or triggered another connection.
             if (elapsed > 0)
+            {
+                var catchUpStart = diagnostic != null ? Stopwatch.GetTimestamp() : 0;
                 FindPhysicsContacts();
+                if (diagnostic != null)
+                    catchUpTicks += Stopwatch.GetTimestamp() - catchUpStart;
+            }
         }
 
+        // The catch-up contact, solver and broadphase timings are already reported by their own hooks.
+        diagnostic?.Invoke("physics.local_join_bodies", Stopwatch.GetTimestamp() - started - catchUpTicks, promoted);
         return joined;
     }
 
