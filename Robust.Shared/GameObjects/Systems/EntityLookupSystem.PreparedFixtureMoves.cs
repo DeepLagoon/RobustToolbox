@@ -25,6 +25,8 @@ public sealed partial class EntityLookupSystem
     private PreparedFixtureMove[]? _preparedFixtureMoves;
     private int _preparedFixtureMoveIndex = -1;
     private int _appliedFixtureMoves;
+    private int _usedPreparedFixtureMoves;
+    private bool _preparedFixtureMoveUsed;
 
     // Runs while the solver owns a read-only view of fixtures and transforms. Only the
     // common grid-local leaf case uses this path, matching AddOrUpdateEntityTreeDown.
@@ -74,23 +76,29 @@ public sealed partial class EntityLookupSystem
     {
         _preparedFixtureMoves = moves;
         _appliedFixtureMoves = 0;
+        _usedPreparedFixtureMoves = 0;
     }
 
-    internal int EndPreparedFixtureMoves()
+    internal int EndPreparedFixtureMoves(out int used)
     {
         _preparedFixtureMoves = null;
+        used = _usedPreparedFixtureMoves;
         return _appliedFixtureMoves;
     }
 
     internal void ApplyPreparedFixtureMove(int index, EntityUid uid, Vector2 pos, Angle rot, TransformComponent xform)
     {
         _preparedFixtureMoveIndex = index;
+        _preparedFixtureMoveUsed = false;
         try
         {
             _transform.SetLocalPositionRotation(uid, pos, rot, xform);
         }
         finally
         {
+            // Count consumed results, independently of repeated tree updates from move handlers.
+            if (_preparedFixtureMoveUsed)
+                _usedPreparedFixtureMoves++;
             _preparedFixtureMoveIndex = -1;
         }
     }
@@ -124,6 +132,7 @@ public sealed partial class EntityLookupSystem
 
             MoveFixtureProxy(tree, fixture.Proxies[0], move.Bounds);
             _appliedFixtureMoves++;
+            _preparedFixtureMoveUsed = true;
             return true;
         }
 

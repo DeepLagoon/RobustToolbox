@@ -20,6 +20,7 @@ internal sealed partial class ServerTickTiming
     private readonly Dictionary<string, DetailTiming> _detailTimings = new();
     private readonly List<KeyValuePair<string, SystemTiming>> _systemRanking = new();
     private readonly List<KeyValuePair<string, DetailTiming>> _detailRanking = new();
+    private readonly List<KeyValuePair<string, DetailTiming>> _counterRanking = new();
     private readonly (string Name, long Elapsed)[] _slowDetails = new (string, long)[8];
     private static readonly double[] TickBuckets =
         [1, 2, 4, 6, 8, 10, 12, 16, 20, 25, 30, 33.34, 40, 50, 66.67, 80, 100, 150, 200, 300, 500, 1000, 2000, double.PositiveInfinity];
@@ -163,7 +164,13 @@ internal sealed partial class ServerTickTiming
                 EmitPerformanceLine(FormattableString.Invariant($"Performance system peak: rank={i + 1} name={name} max_call_ms={sample.Maximum * MillisecondsPerTimestamp:F3} max_tick_ms={sample.TickMaximum * MillisecondsPerTimestamp:F3} calls={sample.Samples}"));
             }
             _detailRanking.Clear();
-            foreach (var entry in _detailTimings) if (entry.Value.Calls > 0) _detailRanking.Add(entry);
+            _counterRanking.Clear();
+            foreach (var entry in _detailTimings)
+            {
+                if (entry.Value.Calls == 0) continue;
+                if (entry.Key.StartsWith("counter.", StringComparison.Ordinal)) _counterRanking.Add(entry);
+                else _detailRanking.Add(entry);
+            }
             _detailRanking.Sort(static (a, b) => b.Value.Total.CompareTo(a.Value.Total));
             for (var i = 0; i < Math.Min(_detailTop, _detailRanking.Count); i++)
             {
@@ -177,7 +184,12 @@ internal sealed partial class ServerTickTiming
                 if (sample.ItemsMaximum == 0 || counters++ >= 16) continue;
                 EmitPerformanceLine(FormattableString.Invariant($"Performance work counter: name={name} calls={sample.Calls} items_total={sample.Items} items_max={sample.ItemsMaximum}"));
             }
-            EmitPerformanceLine(FormattableString.Invariant($"Performance phase coverage: categories={_detailRanking.Count} shown={Math.Min(_detailTop, _detailRanking.Count)} nesting_additive=False"));
+            // Explicit counters must survive top-N phase ranking, including zeros (e.g.
+            // a disabled preparation path or no discarded results in a control run).
+            _counterRanking.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.Key, b.Key));
+            foreach (var (name, sample) in _counterRanking)
+                EmitPerformanceLine(FormattableString.Invariant($"Performance work counter: name={name} calls={sample.Calls} items_total={sample.Items} items_max={sample.ItemsMaximum}"));
+            EmitPerformanceLine(FormattableString.Invariant($"Performance phase coverage: categories={_detailRanking.Count} shown={Math.Min(_detailTop, _detailRanking.Count)} explicit_counters={_counterRanking.Count} nesting_additive=False"));
             LogPvsPerformanceDetails();
             EmitPerformanceLine(FormattableString.Invariant($"Performance report end: capture_generation={CaptureGeneration} ticks={_samples}"));
             QueuePerformanceReport();

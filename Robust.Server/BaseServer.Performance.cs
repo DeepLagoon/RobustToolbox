@@ -20,7 +20,8 @@ internal sealed partial class BaseServer
         systems.UpdateTiming = _tickTiming.Enabled ? _tickTiming.RecordSystem : null;
         systems.UpdateAllocationTiming = _tickTiming.DetailLevel >= 2 ? _tickTiming.RecordSystemAllocation : null;
         ((EntityManager)_entityManager).DiagnosticWorkTiming = _tickTiming.DetailLevel > 0 ? _tickTiming.RecordDetail : null;
-        _entityManager.System<SharedPhysicsSystem>().DiagnosticTiming =
-            _tickTiming.DetailLevel > 0 ? _tickTiming.RecordDetail : null;
+        var physics = _entityManager.System<SharedPhysicsSystem>();
+        physics.DiagnosticTiming = _tickTiming.DetailLevel > 0 ? _tickTiming.RecordDetail : null;
+        physics.DetailedDiagnostics = _tickTiming.DetailLevel >= 2;
     }
 }

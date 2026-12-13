@@ -745,7 +745,8 @@ public abstract partial class SharedPhysicsSystem
 
         // Preparation runs in the existing solver jobs, before ECS move handlers can
         // change the world. Small solves keep the existing inline fixture update.
-        var prepareMoves = totalBodies >= 256 && _netMan.IsServer && _cfg.GetCVar(CVars.PrepareFixtureMoves);
+        var preparationConfigured = _netMan.IsServer && _cfg.GetCVar(CVars.PrepareFixtureMoves);
+        var prepareMoves = totalBodies >= 256 && preparationConfigured;
         _solveIslandsJob.EnsureCapacity(totalBodies, prepareMoves);
         var solvedPositions = _solveIslandsJob.SolvedPositions;
         var solvedAngles = _solveIslandsJob.SolvedAngles;
@@ -779,6 +780,23 @@ public abstract partial class SharedPhysicsSystem
         using (_prof.Group("Island jobs"))
             _parallel.ProcessNow(_solveIslandsJob, workCount);
         diagnostic?.Invoke("physics.island_jobs_and_wait", System.Diagnostics.Stopwatch.GetTimestamp() - started, totalBodies);
+
+        var detail = DetailedDiagnostics ? diagnostic : null;
+        var preparedCount = 0;
+        if (detail != null)
+        {
+            var countStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (preparedMoves != null)
+            {
+                for (var i = 0; i < totalBodies; i++)
+                    if (preparedMoves[i].Owner != EntityUid.Invalid)
+                        preparedCount++;
+            }
+            detail("physics.fixture_moves.count_results", System.Diagnostics.Stopwatch.GetTimestamp() - countStarted, totalBodies);
+            detail("counter.physics.fixture_moves.configured", 0, preparationConfigured ? 1 : 0);
+            detail("counter.physics.fixture_moves.active", 0, prepareMoves ? 1 : 0);
+            detail("counter.physics.fixture_moves.prepared", 0, preparedCount);
+        }
 
         started = diagnostic != null ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         // Apply updates and deliver ECS events in island and body order.
@@ -814,8 +832,16 @@ public abstract partial class SharedPhysicsSystem
         }
         finally
         {
+            var used = 0;
+            var proxyUpdates = 0;
             if (preparedMoves != null)
-                _prof.WriteValue("Prepared fixture moves", _lookup.EndPreparedFixtureMoves());
+            {
+                proxyUpdates = _lookup.EndPreparedFixtureMoves(out used);
+                _prof.WriteValue("Prepared fixture moves", proxyUpdates);
+            }
+            detail?.Invoke("counter.physics.fixture_moves.applied", 0, used);
+            detail?.Invoke("counter.physics.fixture_moves.discarded", 0, preparedCount - used);
+            detail?.Invoke("counter.physics.fixture_moves.proxy_updates", 0, proxyUpdates);
         }
         diagnostic?.Invoke("physics.apply_body_updates", System.Diagnostics.Stopwatch.GetTimestamp() - started, totalBodies);
     }
@@ -1325,6 +1351,10 @@ public abstract partial class SharedPhysicsSystem
             var bodyEnt = island.Bodies[i];
             var body = bodyEnt.Comp1;
 
+            // An earlier move handler can remove a later body from this solved island.
+            if (body.Deleted || bodyEnt.Comp2.Deleted)
+                continue;
+
             // So technically we don't /need/ to skip static bodies here but it saves us having to check for deferred updates so we'll do it anyway.
             // Plus calcing worldpos can be costly so we skip that too which is nice.
             if (body.BodyType == BodyType.Static) continue;
@@ -1372,6 +1402,8 @@ public abstract partial class SharedPhysicsSystem
 
             // A full Dirty defeats Physics delta states for every observer. Move-event
             // handlers dirty their own fields; these are only the solver's changes.
+            if (body.Deleted || xform.Deleted)
+                continue;
             var fields = (linearChanged ? 1UL << PhysicsComponentDeltaState.LinearVelocityIndex : 0)
                        | (angularChanged ? 1UL << PhysicsComponentDeltaState.AngularVelocityIndex : 0);
             if (fields != 0)
@@ -1391,6 +1423,8 @@ public abstract partial class SharedPhysicsSystem
                 continue;
 
             var body = island.Bodies[i];
+            if (body.Comp1.Deleted || body.Comp2.Deleted)
+                continue;
 
             SetAwake(body, false);
         }

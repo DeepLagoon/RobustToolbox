@@ -19,9 +19,11 @@ namespace Robust.UnitTesting.Shared.Physics;
 [TestFixture]
 public sealed class CrossBroadphaseContactCacheTests
 {
-    [TestCase(false)]
-    [TestCase(true)]
-    public void GridTransformsStayFreshAcrossPassesAndFilterCallbacks(bool duringCallback)
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    [TestCase(true, true)]
+    public void GridTransformsStayFreshAcrossPassesAndFilterCallbacks(bool duringCallback, bool detailed)
     {
         var sim = RobustServerSimulation.NewSimulation()
             .RegisterEntitySystems(s => s.LoadExtraSystemType<MoveGridOnFilter>()).InitializeInstance();
@@ -30,6 +32,9 @@ public sealed class CrossBroadphaseContactCacheTests
         var maps = e.System<SharedMapSystem>();
         var xforms = e.System<SharedTransformSystem>();
         var physics = e.System<SharedPhysicsSystem>();
+        var samples = new Dictionary<string, (long Elapsed, int Count)>();
+        physics.DiagnosticTiming = (name, elapsed, count) => samples[name] = (elapsed, count);
+        physics.DetailedDiagnostics = detailed;
         var fixtures = e.System<FixtureSystem>();
         var first = maps.CreateGridEntity(map.MapId);
         var second = maps.CreateGridEntity(map.MapId);
@@ -66,6 +71,14 @@ public sealed class CrossBroadphaseContactCacheTests
         xforms.SetLocalPosition(second, Vector2.Zero);
         physics.CollideContacts();
         Assert.That(pairs.All(p => p.A.Contacts[p.B].IsTouching), Is.True);
+        if (detailed)
+        {
+            Assert.That(samples["counter.contacts.filter.active_at_start"].Count, Is.EqualTo(3));
+            Assert.That(samples["counter.contacts.filter.visited"].Count, Is.EqualTo(3));
+            Assert.That(samples["counter.contacts.filter.cross_grid"].Count, Is.EqualTo(3));
+            Assert.That(samples["counter.contacts.filter.geometry_checks"].Count, Is.EqualTo(3));
+            Assert.That(samples["counter.contacts.filter.removed"].Count, Is.Zero);
+        }
         if (duringCallback)
         {
             probe.Grid = second;
@@ -78,6 +91,15 @@ public sealed class CrossBroadphaseContactCacheTests
         Assert.That(pairs[2].A.Contacts.ContainsKey(pairs[2].B), Is.False,
             "A later pair must not use the grid pose cached before a filtering callback.");
         Assert.That(probe.Armed, Is.False);
+        if (detailed)
+        {
+            Assert.That(samples["counter.contacts.filter.removed"].Count, Is.EqualTo(duringCallback ? 2 : 3));
+            Assert.That(samples["counter.contacts.filter.refiltered"].Count, Is.EqualTo(duringCallback ? 1 : 0));
+            Assert.That(samples.ContainsKey("contacts.filter.end_events"), Is.True);
+            Assert.That(samples.Values.All(s => s.Elapsed >= 0), Is.True);
+        }
+        else
+            Assert.That(samples.Keys.Any(x => x.StartsWith("counter.")), Is.False);
     }
 
     [TestCase(false), TestCase(true), Explicit("Isolated aged-world contact benchmark")]

@@ -380,12 +380,16 @@ public abstract partial class SharedPhysicsSystem
 
         if (contact.IsTouching)
         {
+            var eventStarted = _measureContactFilter ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             var ev1 = new EndCollideEvent(aUid, bUid, contact.FixtureAId, contact.FixtureBId, fixtureA, fixtureB, bodyA, bodyB);
             var ev2 = new EndCollideEvent(bUid, aUid, contact.FixtureBId, contact.FixtureAId, fixtureB, fixtureA, bodyB, bodyA);
             RaiseLocalEvent(aUid, ref ev1);
             RaiseLocalEvent(bUid, ref ev2);
+            if (_measureContactFilter)
+                _contactFilterSample.EndEvents += System.Diagnostics.Stopwatch.GetTimestamp() - eventStarted;
         }
 
+        var wakeStarted = _measureContactFilter ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         if (contact.Manifold.PointCount > 0 && contact.FixtureA?.Hard == true && contact.FixtureB?.Hard == true)
         {
             if (bodyA.CanCollide && !TerminatingOrDeleted(aUid))
@@ -394,12 +398,15 @@ public abstract partial class SharedPhysicsSystem
             if (bodyB.CanCollide && !TerminatingOrDeleted(bUid))
                 SetAwake((bUid, bodyB), true);
         }
+        if (_measureContactFilter)
+            _contactFilterSample.Wake += System.Diagnostics.Stopwatch.GetTimestamp() - wakeStarted;
 
         // Fetch next node AFTER all event raising has finished.
         // This ensures that we actually get the next node in case the linked list was modified by the events that were
         // raised
         next = node?.Next;
 
+        var mutationStarted = _measureContactFilter ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         // Remove from the world
         RemoveWorldContact(contact);
 
@@ -417,6 +424,11 @@ public abstract partial class SharedPhysicsSystem
 
         contact.Flags = ContactFlags.Deleted;
         _contactPool.Return(contact);
+        if (_measureContactFilter)
+        {
+            _contactFilterSample.Mutations += System.Diagnostics.Stopwatch.GetTimestamp() - mutationStarted;
+            _contactFilterSample.Removed++;
+        }
     }
 
     internal void CollideContacts() => CollideContacts(default);
@@ -431,6 +443,12 @@ public abstract partial class SharedPhysicsSystem
         var index = 0;
         ContactStatus[]? status = null;
         FixedArray4<Vector2>[]? worldPoints = null;
+        var previousMeasure = _measureContactFilter;
+        var previousSample = _contactFilterSample;
+        _measureContactFilter = DetailedDiagnostics && diagnostic != null;
+        _contactFilterSample = default;
+        var activeAtStart = _activeContacts.Count;
+        var dormantAtStart = _dormantGridContactCount;
         try
         {
             var callbacksRan = false;
@@ -447,8 +465,12 @@ public abstract partial class SharedPhysicsSystem
                 // Capture the successor before callbacks, as with the world list.
                 nextContact = contact.NextActiveContact;
 
+                if (_measureContactFilter) _contactFilterSample.Visited++;
                 if (!contact.Enabled || !scope.Includes(contact))
+                {
+                    if (_measureContactFilter) _contactFilterSample.Excluded++;
                     continue;
+                }
 
                 var flags = contact.Flags;
                 // A newly validated contact can now participate in the solver.
@@ -469,6 +491,15 @@ public abstract partial class SharedPhysicsSystem
 
                 var xformA = contact.XformA!;
                 var xformB = contact.XformB!;
+                if (_measureContactFilter)
+                {
+                    if (xformA.GridUid == null || xformB.GridUid == null)
+                        _contactFilterSample.MapPairs++;
+                    else if (xformA.GridUid == xformB.GridUid)
+                        _contactFilterSample.SameGrid++;
+                    else
+                        _contactFilterSample.CrossGrid++;
+                }
 
                 if (xformA.MapID == MapId.Nullspace || xformB.MapID == MapId.Nullspace)
                 {
@@ -484,7 +515,8 @@ public abstract partial class SharedPhysicsSystem
                 var validateDormant = (flags & ContactFlags.ValidateDormant) != 0;
                 if (!needsFilter && !validateDormant && !HasAwakeContactBody(bodyA, bodyB))
                 {
-                    TrySleepStaticGridContact(contact);
+                    if (_measureContactFilter) _contactFilterSample.Sleeping++;
+                    SleepFilteredContact(contact);
                     continue;
                 }
 
@@ -500,9 +532,16 @@ public abstract partial class SharedPhysicsSystem
                     // Filtering can raise PreventCollideEvent.
                     broadphasePoses.Clear();
                     callbacksRan = true;
-                    if (!ShouldCollide(fixtureA, fixtureB) ||
+                    var refilterStarted = _measureContactFilter ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                    var rejected = !ShouldCollide(fixtureA, fixtureB) ||
                         !ShouldCollideSlow(uidA, uidB, bodyA, bodyB, fixtureA, fixtureB, xformA, xformB) ||
-                        !ShouldCollideJoints(uidA, uidB))
+                        !ShouldCollideJoints(uidA, uidB);
+                    if (_measureContactFilter)
+                    {
+                        _contactFilterSample.Refilter += System.Diagnostics.Stopwatch.GetTimestamp() - refilterStarted;
+                        _contactFilterSample.Refiltered++;
+                    }
+                    if (rejected)
                     {
                         callbacksRan = true;
                         broadphasePoses.Clear();
@@ -514,7 +553,8 @@ public abstract partial class SharedPhysicsSystem
                     contact.Flags &= ~ContactFlags.Filter;
                     if (!validateDormant && !HasAwakeContactBody(bodyA, bodyB))
                     {
-                        TrySleepStaticGridContact(contact);
+                        if (_measureContactFilter) _contactFilterSample.Sleeping++;
+                        SleepFilteredContact(contact);
                         continue;
                     }
                 }
@@ -530,10 +570,17 @@ public abstract partial class SharedPhysicsSystem
                 // Special-case grid contacts.
                 if ((contact.Flags & ContactFlags.Grid) != 0x0)
                 {
+                    var geometryStarted = _measureContactFilter ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                     var gridABounds = fixtureA.Shape.ComputeAABB(GetPhysicsTransform(uidA, xformA), 0);
                     var gridBBounds = fixtureB.Shape.ComputeAABB(GetPhysicsTransform(uidB, xformB), 0);
+                    var intersects = gridABounds.Intersects(gridBBounds);
+                    if (_measureContactFilter)
+                    {
+                        _contactFilterSample.Geometry += System.Diagnostics.Stopwatch.GetTimestamp() - geometryStarted;
+                        _contactFilterSample.GeometryChecks++;
+                    }
 
-                    if (!gridABounds.Intersects(gridBBounds))
+                    if (!intersects)
                     {
                         callbacksRan = true;
                         broadphasePoses.Clear();
@@ -543,7 +590,7 @@ public abstract partial class SharedPhysicsSystem
                     {
                         // Grid contact is still alive.
                         contact.Flags &= ~(ContactFlags.Island | ContactFlags.ValidateDormant);
-                        AppendContact(ref contacts, ref index, contact);
+                        AppendFilteredContact(ref contacts, ref index, contact);
                     }
 
                     continue;
@@ -572,6 +619,7 @@ public abstract partial class SharedPhysicsSystem
                 var proxyA = proxiesA[indexA];
                 var proxyB = proxiesB[indexB];
                 var overlap = false;
+                var overlapStarted = _measureContactFilter ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
 
                 // We can have cross-broadphase proxies hence need to change them to worldspace
                 if (xformA.Broadphase is { } broadphaseA && xformB.Broadphase is { } broadphaseB)
@@ -591,6 +639,11 @@ public abstract partial class SharedPhysicsSystem
                         overlap = proxyAWorldAABB.Intersects(proxyBWorldAABB);
                     }
                 }
+                if (_measureContactFilter)
+                {
+                    _contactFilterSample.Geometry += System.Diagnostics.Stopwatch.GetTimestamp() - overlapStarted;
+                    _contactFilterSample.GeometryChecks++;
+                }
 
                 // Here we destroy contacts that cease to overlap in the broad-phase.
                 if (!overlap)
@@ -604,12 +657,15 @@ public abstract partial class SharedPhysicsSystem
                 // Contact is actually going to live for manifold generation and solving.
                 // This can also short-circuit above for grid contacts.
                 contact.Flags &= ~(ContactFlags.Island | ContactFlags.ValidateDormant);
-                AppendContact(ref contacts, ref index, contact);
+                AppendFilteredContact(ref contacts, ref index, contact);
             }
 
             status = ArrayPool<ContactStatus>.Shared.Rent(index);
             worldPoints = ArrayPool<FixedArray4<Vector2>>.Shared.Rent(index);
             diagnostic?.Invoke("contacts.filter_and_prune", System.Diagnostics.Stopwatch.GetTimestamp() - started, index);
+            if (_measureContactFilter)
+                RecordContactFilterSample(diagnostic!, activeAtStart, dormantAtStart);
+            _measureContactFilter = false;
 
             // Update contacts all at once.
             started = diagnostic != null ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
@@ -643,6 +699,8 @@ public abstract partial class SharedPhysicsSystem
         }
         finally
         {
+            _measureContactFilter = previousMeasure;
+            _contactFilterSample = previousSample;
             // Content callbacks can throw. Always return scratch buffers, and do
             // not let the shared array pool retain contact/body graphs afterwards.
             Array.Clear(contacts, 0, Math.Min(index, contacts.Length));

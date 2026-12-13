@@ -1590,6 +1590,10 @@ namespace Robust.Shared
         public static readonly CVarDef<bool> PrepareFixtureMoves =
             CVarDef.Create("physics.prepare_fixture_moves", false, CVar.SERVERONLY);
 
+        /// <summary>Reuse the eligible grid set within one server substep estimate.</summary>
+        public static readonly CVarDef<bool> ReuseGridSubstepCandidates =
+            CVarDef.Create("physics.reuse_grid_substep_candidates", false, CVar.SERVERONLY);
+
         public static readonly CVarDef<bool> AutoClearForces =
             CVarDef.Create("physics.autoclearforces", true);
 

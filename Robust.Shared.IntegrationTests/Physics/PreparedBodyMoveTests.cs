@@ -17,6 +17,7 @@ using Robust.Shared.Physics.Events;
 using Robust.Shared.Physics.Systems;
 using Robust.Shared.Profiling;
 using Robust.Shared.Reflection;
+using Robust.Shared.Threading;
 using Robust.UnitTesting.Server;
 
 namespace Robust.UnitTesting.Shared.Physics;
@@ -24,25 +25,39 @@ namespace Robust.UnitTesting.Shared.Physics;
 [TestFixture, NonParallelizable]
 public sealed class PreparedBodyMoveTests
 {
-    [TestCase(1)]
-    [TestCase(6)]
-    [TestCase(12)]
-    public void PreparedMovesPreserveCollisionsAndReentrantMoveOrder(int workers)
+    [TestCase(1, false)]
+    [TestCase(1, true)]
+    [TestCase(6, false)]
+    [TestCase(6, true)]
+    [TestCase(12, false)]
+    [TestCase(12, true)]
+    public void PreparedMovesPreserveCollisionsAndReentrantMoveOrder(int workers, bool prepare)
     {
         var sim = RobustServerSimulation.NewSimulation()
+            .RegisterDependencies(c =>
+            {
+                c.Register<IParallelManager, ParallelManager>(overwrite: true);
+                c.Register<IParallelManagerInternal, ParallelManager>(overwrite: true);
+            })
             .RegisterEntitySystems(systems => systems.LoadExtraSystemType<CollisionRecorder>())
             .InitializeInstance();
+        sim.Resolve<IParallelManagerInternal>().Initialize();
         var entities = sim.Resolve<IEntityManager>();
         var config = sim.Resolve<IConfigurationManager>();
+        config.SetCVar(CVars.ThreadParallelCount, workers);
+        Assert.That(sim.Resolve<IParallelManager>().ParallelProcessCount, Is.EqualTo(workers));
         config.SetCVar(CVars.NetTickrate, 30);
         config.SetCVar(CVars.TargetMinimumTickrate, 30);
         config.SetCVar(CVars.ProfEnabled, true);
-        config.SetCVar(CVars.PrepareFixtureMoves, true);
+        config.SetCVar(CVars.PrepareFixtureMoves, prepare);
         var profiler = sim.Resolve<ProfManager>();
         profiler.Initialize();
         var maps = entities.System<SharedMapSystem>();
         var fixtures = entities.System<FixtureSystem>();
         var physics = entities.System<SharedPhysicsSystem>();
+        var counts = new Dictionary<string, int>();
+        physics.DetailedDiagnostics = true;
+        physics.DiagnosticTiming = (name, _, count) => counts[name] = counts.GetValueOrDefault(name) + count;
         var transform = entities.System<SharedTransformSystem>();
         var collision = entities.System<CollisionRecorder>();
         var map = sim.CreateMap();
@@ -82,6 +97,7 @@ public sealed class PreparedBodyMoveTests
         polygon.Set(Quad(0.1f), 4);
         var resized = Spawn(new Vector2(3.5f, 1.5f), Vector2.UnitX, polygon);
         var reparented = Spawn(new Vector2(5.5f, 1.5f), Vector2.UnitX, new PhysShapeCircle(0.1f));
+        var deleted = Spawn(new Vector2(7.5f, 1.5f), Vector2.UnitX, new PhysShapeCircle(0.1f));
         var left = Spawn(new Vector2(10.5f, 1.5f), 4 * Vector2.UnitX, new PhysShapeCircle(0.25f), 1);
         var right = Spawn(new Vector2(11.5f, 1.5f), -4 * Vector2.UnitX, new PhysShapeCircle(0.25f), 1);
         collision.Left = left.Uid;
@@ -113,19 +129,16 @@ public sealed class PreparedBodyMoveTests
             triggered = true;
             physics.SetVertices(resized.Uid, "body", resized.Fixture, polygon, Quad(0.2f));
             transform.SetCoordinates(reparented.Uid, new EntityCoordinates(otherGrid, new Vector2(6.5f, 1.5f)));
+            entities.DeleteEntity(deleted.Uid);
         }
 
         transform.OnGlobalMoveEvent += OnMove;
         var firstLog = profiler.Buffer.LogWriteOffset;
-        ThreadPool.GetMinThreads(out var oldMin, out var minIo);
-        ThreadPool.GetMaxThreads(out var oldMax, out var maxIo);
         try
         {
             Assert.That(Thread.CurrentThread.IsThreadPoolThread, Is.False);
-            Assert.That(ThreadPool.SetMinThreads(workers, minIo), Is.True);
-            Assert.That(ThreadPool.SetMaxThreads(workers, maxIo), Is.True);
-            ThreadPool.GetMaxThreads(out var activeWorkers, out _);
-            Assert.That(activeWorkers, Is.EqualTo(workers));
+            // VSTest itself owns pool threads. Limit job partitioning through the
+            // real manager, rather than starving its communication loop globally.
 
             physics.Update(1f / 30);
             Assert.That(moved, Is.EqualTo(new[]
@@ -140,8 +153,6 @@ public sealed class PreparedBodyMoveTests
         }
         finally
         {
-            ThreadPool.SetMaxThreads(oldMax, maxIo);
-            ThreadPool.SetMinThreads(oldMin, minIo);
             transform.OnGlobalMoveEvent -= OnMove;
         }
 
@@ -164,7 +175,24 @@ public sealed class PreparedBodyMoveTests
 
         Assert.Multiple(() =>
         {
-            Assert.That(applied, Is.GreaterThan(100), "The fixture preparation path must be exercised.");
+            if (prepare)
+            {
+                Assert.That(applied, Is.GreaterThan(100), "The fixture preparation path must be exercised.");
+                Assert.That(counts["counter.physics.fixture_moves.applied"], Is.GreaterThan(100));
+                Assert.That(counts["counter.physics.fixture_moves.discarded"], Is.GreaterThan(0));
+            }
+            else
+            {
+                Assert.That(applied, Is.Zero);
+                Assert.That(counts["counter.physics.fixture_moves.configured"], Is.Zero);
+                Assert.That(counts["counter.physics.fixture_moves.active"], Is.Zero);
+                Assert.That(counts["counter.physics.fixture_moves.prepared"], Is.Zero);
+                Assert.That(counts["counter.physics.fixture_moves.applied"], Is.Zero);
+                Assert.That(counts["counter.physics.fixture_moves.discarded"], Is.Zero);
+            }
+            Assert.That(counts["counter.physics.fixture_moves.prepared"], Is.EqualTo(
+                counts["counter.physics.fixture_moves.applied"] + counts["counter.physics.fixture_moves.discarded"]));
+            Assert.That(entities.EntityExists(deleted.Uid), Is.False);
             Assert.That(movedOffThread, Is.False);
             Assert.That(collision.Calls, Has.Count.EqualTo(2));
             Assert.That(collision.Calls, Is.EquivalentTo(new[] { left.Uid, right.Uid }));

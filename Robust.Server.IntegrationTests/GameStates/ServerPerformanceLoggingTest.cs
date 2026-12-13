@@ -45,7 +45,8 @@ public sealed class ServerPerformanceLoggingTest
             ComponentCalls = 3, ComponentSamples = 1, ComponentCandidates = 8,
             Components = new() { [1] = new PvsComponentTiming { Elapsed = 1, Maximum = 1, Samples = 1 } },
         };
-        Sample();
+        // Warm both the first-tick reset and subsequent aggregation before measuring.
+        for (var i = 0; i < 32; i++) Sample();
         var before = GC.GetAllocatedBytesForCurrentThread();
         for (var i = 0; i < 1000; i++) Sample();
         Assert.That(GC.GetAllocatedBytesForCurrentThread() - before, Is.Zero);
@@ -56,6 +57,7 @@ public sealed class ServerPerformanceLoggingTest
             timing.RecordSystem("PhysicsSystem", 1);
             timing.RecordSystemAllocation("PhysicsSystem", 10, false);
             timing.RecordDetail("physics.collide", 1, 20);
+            timing.RecordDetail("counter.physics.fixture_moves.discarded", 0, 0);
             timing.RecordPvs(in packet);
             timing.CompleteTick(new GameTick(1), TimeSpan.FromMilliseconds(33.33), 1);
             timing.StopTick();
@@ -83,6 +85,8 @@ public sealed class ServerPerformanceLoggingTest
         timing.RecordSystem("Second", Stamp(3));
         timing.RecordSystem("Tail", Stamp(1));
         timing.RecordDetail("physics.collide", Stamp(2), 100);
+        for (var i = 0; i < 24; i++)
+            timing.RecordDetail($"counter.test.{i:D2}", 0, i == 0 ? 0 : i);
         timing.RecordPvs(new PvsSessionTiming
         {
             Measured = true, Detailed = true, Generation = timing.CaptureGeneration - 1, ComponentCalls = 999,
@@ -108,6 +112,11 @@ public sealed class ServerPerformanceLoggingTest
             Assert.That(rows.Any(x => x.Contains("p95_upper_bucket_ms=40.00")), Is.True);
             Assert.That(rows.Any(x => x.StartsWith("Performance PVS coverage: handler_calls=7")), Is.True);
             Assert.That(rows.Any(x => x.Contains("name=OutsideTick")), Is.False);
+            var counters = rows.Where(x => x.StartsWith("Performance work counter: name=counter.test.")).ToArray();
+            Assert.That(counters, Has.Length.EqualTo(24), "Explicit counters must not be truncated by either top-N limit.");
+            Assert.That(counters[0], Does.Contain("counter.test.00 calls=1 items_total=0 items_max=0"));
+            Assert.That(counters[^1], Does.Contain("counter.test.23 calls=1 items_total=23 items_max=23"));
+            Assert.That(rows.Where(x => x.StartsWith("Performance phase:")).Any(x => x.Contains("counter.test.")), Is.False);
         });
     }
 

@@ -24,6 +24,9 @@ namespace Robust.Shared.Physics.Systems
         /// <summary>Optional server tick-thread measurements. Null on clients and when detailed logging is disabled.</summary>
         public Action<string, long, int>? DiagnosticTiming;
 
+        /// <summary>Enable per-operation physics measurements at server performance log level 2.</summary>
+        public bool DetailedDiagnostics;
+
         /// <summary>
         /// Optional server-only policy for isolated bodies outside active simulation zones.
         /// Invoked on the tick thread, never during prediction. Contacts, joints, relays and

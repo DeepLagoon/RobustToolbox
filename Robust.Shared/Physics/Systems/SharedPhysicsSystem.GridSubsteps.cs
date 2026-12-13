@@ -15,6 +15,7 @@ public abstract partial class SharedPhysicsSystem
     private const float MaxGridSurfaceTravel = 0.5f;
     private const int MaxGridMotionSubsteps = 64;
     private readonly HashSet<EntityUid> _gridMotionCandidates = new();
+    private readonly List<Entity<MapGridComponent, PhysicsComponent, TransformComponent>> _gridSubstepGrids = new();
 
     private static float GridSurfaceSpeed(MapGridComponent grid, PhysicsComponent body)
     {
@@ -48,28 +49,68 @@ public abstract partial class SharedPhysicsSystem
     private int EstimateGridMotionSubsteps(float deltaTime, bool prediction, int baseSteps,
         HashSet<EntityUid>? seeds = null)
     {
+        var reuse = _netMan.IsServer && _cfg.GetCVar(CVars.ReuseGridSubstepCandidates);
+        if (!reuse)
+            return EstimateGridMotionSubstepsCore(deltaTime, prediction, baseSteps, seeds, false);
+
+        // No move/contact/content events run between the two read-only scans.
+        // Rebuild every estimate: wake, map, collision, shape and lifecycle changes
+        // between substeps cannot leave an obsolete long-lived index behind.
+        _gridSubstepGrids.Clear();
+        try
+        {
+            return EstimateGridMotionSubstepsCore(deltaTime, prediction, baseSteps, seeds, true);
+        }
+        finally
+        {
+            _gridSubstepGrids.Clear();
+        }
+    }
+
+    private int EstimateGridMotionSubstepsCore(float deltaTime, bool prediction, int baseSteps,
+        HashSet<EntityUid>? seeds, bool reuse)
+    {
+        var detail = DetailedDiagnostics ? DiagnosticTiming : null;
+        var started = detail != null ? Stopwatch.GetTimestamp() : 0;
+        var scanned = 0;
+        var eligible = 0;
         var maxGridSpeed = 0f;
         var grids = EntityQueryEnumerator<MapGridComponent, PhysicsComponent>();
-        while (grids.MoveNext(out var grid, out var body))
+        while (grids.MoveNext(out var uid, out var grid, out var body))
         {
+            if (detail != null) scanned++;
             if (!body.Awake || !body.CanCollide || prediction && !body.Predict)
                 continue;
+            if (detail != null) eligible++;
             // Distant parts of a rotating hull can move quickly even with zero linear speed.
             maxGridSpeed = MathF.Max(maxGridSpeed, GridSurfaceSpeed(grid, body));
+            if (reuse && XformQuery.TryComp(uid, out var xform) && xform.MapUid != null)
+                _gridSubstepGrids.Add((uid, grid, body, xform));
         }
+        detail?.Invoke("physics.substeps.grid_scan", Stopwatch.GetTimestamp() - started, scanned);
+        detail?.Invoke("counter.physics.substeps.grids_scanned", 0, scanned);
+        detail?.Invoke("counter.physics.substeps.grids_eligible", 0, eligible);
 
         if (maxGridSpeed <= 0f || deltaTime <= 0f)
             return baseSteps;
 
         var maxOtherSpeedSquared = 0f;
+        started = detail != null ? Stopwatch.GetTimestamp() : 0;
+        scanned = 0;
+        eligible = 0;
         foreach (var ent in AwakeBodies)
         {
+            if (detail != null) scanned++;
             if (!ent.Comp1.CanCollide || prediction && !ent.Comp1.Predict)
                 continue;
+            if (detail != null) eligible++;
             var speedSquared = ent.Comp1.LinearVelocity.LengthSquared();
             if (float.IsFinite(speedSquared))
                 maxOtherSpeedSquared = MathF.Max(maxOtherSpeedSquared, speedSquared);
         }
+        detail?.Invoke("physics.substeps.awake_speed_scan", Stopwatch.GetTimestamp() - started, scanned);
+        detail?.Invoke("counter.physics.substeps.awake_scanned", 0, scanned);
+        detail?.Invoke("counter.physics.substeps.awake_eligible", 0, eligible);
 
         var maxOtherSpeed = MathF.Max(maxGridSpeed, MathF.Sqrt(maxOtherSpeedSquared));
         var travel = (maxGridSpeed + maxOtherSpeed) * deltaTime;
@@ -80,8 +121,10 @@ public abstract partial class SharedPhysicsSystem
         // The world maximum is only a conservative broadphase search radius. A
         // distant projectile must not select the step count for an unrelated hull.
         var minRelativeSpeed = baseSteps * MaxGridSurfaceTravel / deltaTime;
+        started = detail != null ? Stopwatch.GetTimestamp() : 0;
         var relativeSpeed = GetNearbyGridCollisionSpeed(travel + MaxGridSurfaceTravel, deltaTime, prediction,
-            minRelativeSpeed, seeds);
+            minRelativeSpeed, seeds, reuse);
+        detail?.Invoke("physics.substeps.neighbor_search", Stopwatch.GetTimestamp() - started, seeds?.Count ?? 0);
         required = MathF.Ceiling(relativeSpeed * deltaTime / MaxGridSurfaceTravel);
 
         // Preserve configured stepping and bound additional work at extreme admin velocities.
@@ -89,15 +132,40 @@ public abstract partial class SharedPhysicsSystem
     }
 
     private float GetNearbyGridCollisionSpeed(float padding, float deltaTime, bool prediction,
-        float minRelativeSpeed, HashSet<EntityUid>? seeds)
+        float minRelativeSpeed, HashSet<EntityUid>? seeds, bool reuse)
     {
+        var detail = DetailedDiagnostics ? DiagnosticTiming : null;
+        var scanned = 0;
+        var searched = 0;
+        var gridCandidates = 0;
+        var bodyCandidates = 0;
         var maxRelativeSpeed = 0f;
         var maps = EntityManager.System<SharedMapSystem>();
         var grids = EntityQueryEnumerator<MapGridComponent, PhysicsComponent, TransformComponent>();
-        while (grids.MoveNext(out var uid, out var grid, out var body, out var xform))
+        var gridIndex = 0;
+        while (true)
         {
+            EntityUid uid;
+            MapGridComponent grid;
+            PhysicsComponent body;
+            TransformComponent xform;
+            if (reuse)
+            {
+                if (gridIndex == _gridSubstepGrids.Count) break;
+                (uid, grid, body, xform) = _gridSubstepGrids[gridIndex++];
+            }
+            else
+            {
+                if (!grids.MoveNext(out uid, out var nextGrid, out var nextBody, out var nextXform))
+                    break;
+                grid = nextGrid;
+                body = nextBody;
+                xform = nextXform;
+            }
+            if (detail != null) scanned++;
             if (!body.Awake || !body.CanCollide || prediction && !body.Predict || xform.MapUid == null)
                 continue;
+            if (detail != null) searched++;
             var angularSpeed = GridAngularSurfaceSpeed(grid, body);
             var bounds = GridWorldBounds(grid, xform);
             // Work in this grid's translating frame. Sweeping the other bounds
@@ -107,13 +175,14 @@ public abstract partial class SharedPhysicsSystem
             var state = (Physics: this, Owner: uid, Bounds: sweptBounds,
                 Velocity: body.LinearVelocity, AngularSpeed: angularSpeed,
                 DeltaTime: deltaTime, Prediction: prediction, MinRelative: minRelativeSpeed,
-                Seeds: seeds, MaxRelative: 0f);
+                Seeds: seeds, MaxRelative: 0f, CountCandidates: detail != null, Candidates: 0);
             maps.FindGridsIntersecting(xform.MapID, bounds.Enlarged(padding), ref state,
                 static (EntityUid other, MapGridComponent otherGrid,
                     ref (SharedPhysicsSystem Physics, EntityUid Owner, Box2 Bounds, Vector2 Velocity, float AngularSpeed,
                         float DeltaTime, bool Prediction, float MinRelative, HashSet<EntityUid>? Seeds,
-                        float MaxRelative) state) =>
+                        float MaxRelative, bool CountCandidates, int Candidates) state) =>
                 {
+                    if (state.CountCandidates) state.Candidates++;
                     if (other == state.Owner)
                         return true;
                     var otherVelocity = Vector2.Zero;
@@ -143,12 +212,14 @@ public abstract partial class SharedPhysicsSystem
                     }
                     return true;
                 }, approx: true, includeMap: false);
+            gridCandidates += state.Candidates;
             // The map broadphase also contains debris that is not itself a grid. Children
             // of this grid live in its own broadphase, so they do not trigger this query.
             maxRelativeSpeed = MathF.Max(maxRelativeSpeed, state.MaxRelative);
             _gridMotionCandidates.Clear();
             _lookup.GetLocalEntitiesIntersecting(xform.MapUid.Value, bounds.Enlarged(padding), _gridMotionCandidates,
                 LookupFlags.Dynamic | LookupFlags.Static | LookupFlags.Approximate);
+            if (detail != null) bodyCandidates += _gridMotionCandidates.Count;
             foreach (var other in _gridMotionCandidates)
             {
                 if (other == uid || HasComp<MapGridComponent>(other) ||
@@ -170,6 +241,10 @@ public abstract partial class SharedPhysicsSystem
             }
         }
         _gridMotionCandidates.Clear();
+        detail?.Invoke("counter.physics.substeps.neighbor_grids_scanned", 0, scanned);
+        detail?.Invoke("counter.physics.substeps.neighbor_grids_searched", 0, searched);
+        detail?.Invoke("counter.physics.substeps.grid_candidates", 0, gridCandidates);
+        detail?.Invoke("counter.physics.substeps.body_candidates", 0, bodyCandidates);
         return maxRelativeSpeed;
     }
 

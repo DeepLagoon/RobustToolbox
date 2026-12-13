@@ -15,17 +15,86 @@ using Robust.Shared.Physics.Components;
 using Robust.Shared.Physics.Dynamics;
 using Robust.Shared.Physics.Events;
 using Robust.Shared.Physics.Systems;
+using Robust.Shared.Threading;
 using Robust.UnitTesting.Server;
 
 namespace Robust.UnitTesting.Shared.Physics;
 
-[TestFixture]
-public sealed class GridMotionSubstepTests
+[TestFixture(false)]
+[TestFixture(true)]
+public sealed class GridMotionSubstepTests(bool reuseCandidates)
 {
+    private ISimulationFactory NewSimulation()
+    {
+        IDependencyCollection? dependencies = null;
+        return RobustServerSimulation.NewSimulation().RegisterDependencies(c =>
+        {
+            dependencies = c;
+            c.Register<IParallelManager, ParallelManager>(overwrite: true);
+            c.Register<IParallelManagerInternal, ParallelManager>(overwrite: true);
+        }).ChangeCVar(cfg =>
+        {
+            dependencies!.Resolve<IParallelManagerInternal>().Initialize();
+            cfg.SetCVar(CVars.ThreadParallelCount, 6);
+            cfg.SetCVar(CVars.ReuseGridSubstepCandidates, reuseCandidates);
+        });
+    }
+
+    [Test]
+    public void ReusedCandidatesMatchReferenceAcrossLifecycleChanges()
+    {
+        var sim = NewSimulation().InitializeInstance();
+        var entities = sim.Resolve<IEntityManager>();
+        var cfg = sim.Resolve<IConfigurationManager>();
+        var physics = entities.System<SharedPhysicsSystem>();
+        var maps = entities.System<SharedMapSystem>();
+        var transforms = entities.System<SharedTransformSystem>();
+        var map = sim.CreateMap();
+        var otherMap = sim.CreateMap();
+        var grid = maps.CreateGridEntity(map.MapId);
+        var wall = maps.CreateGridEntity(map.MapId);
+        maps.SetTile(grid, Vector2i.Zero, new Tile(1));
+        maps.SetTile(wall, Vector2i.Zero, new Tile(1));
+        transforms.SetLocalPosition(wall, new Vector2(3, 0));
+        physics.SetBodyType(grid, BodyType.Dynamic);
+        physics.SetLinearVelocity(grid, new Vector2(100, 0));
+        var estimate = typeof(SharedPhysicsSystem).GetMethod("EstimateGridMotionSubsteps", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .CreateDelegate<Func<float, bool, int, HashSet<EntityUid>?, int>>(physics);
+        void Compare(bool expectContact = false)
+        {
+            var reference = new HashSet<EntityUid>();
+            var actual = new HashSet<EntityUid>();
+            cfg.SetCVar(CVars.ReuseGridSubstepCandidates, false);
+            var original = estimate(1f / 30, false, 1, reference);
+            cfg.SetCVar(CVars.ReuseGridSubstepCandidates, true);
+            var reused = estimate(1f / 30, false, 1, actual);
+            Assert.That(reused, Is.EqualTo(original));
+            Assert.That(actual.SetEquals(reference), Is.True);
+            if (expectContact) Assert.That(actual, Does.Contain(grid.Owner).And.Contain(wall.Owner));
+        }
+        Compare(true);
+        physics.SetAwake((grid.Owner, entities.GetComponent<PhysicsComponent>(grid)), false);
+        Compare();
+        physics.SetLinearVelocity(grid, new Vector2(100, 0));
+        Compare(true);
+        transforms.SetCoordinates(grid, new EntityCoordinates(otherMap.Uid, Vector2.Zero));
+        Compare();
+        transforms.SetCoordinates(grid, new EntityCoordinates(map.Uid, Vector2.Zero));
+        physics.SetLinearVelocity(grid, new Vector2(100, 0));
+        Compare(true);
+        physics.SetCanCollide(grid, false);
+        Compare();
+        physics.SetCanCollide(grid, true);
+        physics.SetLinearVelocity(grid, new Vector2(100, 0));
+        Compare(true);
+        entities.DeleteEntity(grid);
+        Compare();
+    }
+
     [Test]
     public void AdaptiveSubstepsShortenAfterFastMotionStops()
     {
-        var sim = RobustServerSimulation.NewSimulation()
+        var sim = NewSimulation()
             .RegisterEntitySystems(systems => systems.LoadExtraSystemType<StopGridsAfterFirstStep>())
             .InitializeInstance();
         var entities = sim.Resolve<IEntityManager>();
@@ -89,7 +158,7 @@ public sealed class GridMotionSubstepTests
     [TestCase(true)]
     public void FastGridCollisionOnlySubstepsNearbyAndJointedBodies(bool attachDuringCollision)
     {
-        var sim = RobustServerSimulation.NewSimulation()
+        var sim = NewSimulation()
             .RegisterEntitySystems(systems => systems.LoadExtraSystemType<AttachOnImpact>())
             .InitializeInstance();
         var entities = sim.Resolve<IEntityManager>();
@@ -199,7 +268,7 @@ public sealed class GridMotionSubstepTests
     [Test]
     public void FastGridContactCanJoinAfterTheFirstSubstep()
     {
-        var sim = RobustServerSimulation.NewSimulation().InitializeInstance();
+        var sim = NewSimulation().InitializeInstance();
         var entities = sim.Resolve<IEntityManager>();
         var cfg = sim.Resolve<IConfigurationManager>();
         cfg.SetCVar(CVars.NetTickrate, 30);
@@ -268,7 +337,7 @@ public sealed class GridMotionSubstepTests
     [TestCase(true)]
     public void DistantFastBodyDoesNotAmplifyNearbySlowCollision(bool differentMap)
     {
-        var sim = RobustServerSimulation.NewSimulation().InitializeInstance();
+        var sim = NewSimulation().InitializeInstance();
         var entities = sim.Resolve<IEntityManager>();
         var cfg = sim.Resolve<IConfigurationManager>();
         cfg.SetCVar(CVars.NetTickrate, 30);
@@ -295,8 +364,27 @@ public sealed class GridMotionSubstepTests
         physics.SetLinearVelocity(fast, new Vector2(300, 0), body: fastBody);
 
         var method = typeof(SharedPhysicsSystem).GetMethod("GetGridMotionSubsteps", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        Assert.That((int) method.Invoke(physics, new object[] {1f / 30, false})!, Is.EqualTo(2),
+        var baseline = (int) method.Invoke(physics, new object[] {1f / 30, false})!;
+        Assert.That(baseline, Is.EqualTo(2),
             "An unrelated fast body must not increase the work for a slow nearby grid collision.");
+        var samples = new Dictionary<string, (long Elapsed, int Count)>();
+        physics.DiagnosticTiming = (name, elapsed, count) => samples[name] = (elapsed, count);
+        method.Invoke(physics, new object[] {1f / 30, false});
+        Assert.That(samples.Keys.Any(x => x.StartsWith("counter.")), Is.False,
+            "Coarse diagnostics must not enable per-operation measurements.");
+        samples.Clear();
+        physics.DetailedDiagnostics = true;
+        var measured = (int) method.Invoke(physics, new object[] {1f / 30, false})!;
+        Assert.Multiple(() =>
+        {
+            Assert.That(measured, Is.EqualTo(baseline));
+            Assert.That(samples["counter.physics.substeps.grids_scanned"].Count, Is.EqualTo(2));
+            Assert.That(samples["counter.physics.substeps.grids_eligible"].Count, Is.EqualTo(1));
+            Assert.That(samples["counter.physics.substeps.neighbor_grids_searched"].Count, Is.EqualTo(1));
+            Assert.That(samples["physics.substeps.grid_scan"].Elapsed, Is.GreaterThanOrEqualTo(0));
+            Assert.That(samples.ContainsKey("physics.substeps.awake_speed_scan"), Is.True);
+            Assert.That(samples.ContainsKey("physics.substeps.neighbor_search"), Is.True);
+        });
     }
 
     [TestCase(100f, false)]
@@ -305,7 +393,7 @@ public sealed class GridMotionSubstepTests
     [TestCase(300f, true)]
     public void NearbyNonGridBodySubstepsFollowRelativeSweep(float speed, bool movingAway)
     {
-        var sim = RobustServerSimulation.NewSimulation().InitializeInstance();
+        var sim = NewSimulation().InitializeInstance();
         var entities = sim.Resolve<IEntityManager>();
         var cfg = sim.Resolve<IConfigurationManager>();
         cfg.SetCVar(CVars.NetTickrate, 30);
@@ -337,7 +425,7 @@ public sealed class GridMotionSubstepTests
     [TestCase(-4f, true)]
     public void DiagonalSweepOnlySubstepsForSimultaneousOverlap(float startY, bool crossesGrid)
     {
-        var sim = RobustServerSimulation.NewSimulation().InitializeInstance();
+        var sim = NewSimulation().InitializeInstance();
         var entities = sim.Resolve<IEntityManager>();
         var cfg = sim.Resolve<IConfigurationManager>();
         cfg.SetCVar(CVars.NetTickrate, 30);
@@ -366,7 +454,7 @@ public sealed class GridMotionSubstepTests
     [TestCase(true)]
     public void NearbyFastGridsUseRelativeMotion(bool approaching)
     {
-        var sim = RobustServerSimulation.NewSimulation().InitializeInstance();
+        var sim = NewSimulation().InitializeInstance();
         var entities = sim.Resolve<IEntityManager>();
         var cfg = sim.Resolve<IConfigurationManager>();
         cfg.SetCVar(CVars.NetTickrate, 30);
@@ -394,7 +482,7 @@ public sealed class GridMotionSubstepTests
     [TestCase(400f)]
     public void FastDebrisContactsOutsideOfHull(float speed)
     {
-        var sim = RobustServerSimulation.NewSimulation().InitializeInstance();
+        var sim = NewSimulation().InitializeInstance();
         var entities = sim.Resolve<IEntityManager>();
         var cfg = sim.Resolve<IConfigurationManager>();
         cfg.SetCVar(CVars.NetTickrate, 30);
@@ -422,7 +510,7 @@ public sealed class GridMotionSubstepTests
     [Test]
     public void EmptySpaceKeepsConfiguredSubsteps()
     {
-        var sim = RobustServerSimulation.NewSimulation().InitializeInstance();
+        var sim = NewSimulation().InitializeInstance();
         var entities = sim.Resolve<IEntityManager>();
         var cfg = sim.Resolve<IConfigurationManager>();
         cfg.SetCVar(CVars.NetTickrate, 30);
@@ -441,7 +529,7 @@ public sealed class GridMotionSubstepTests
     [Test]
     public void RotationOfLongGridAlsoIncreasesSubsteps()
     {
-        var sim = RobustServerSimulation.NewSimulation().InitializeInstance();
+        var sim = NewSimulation().InitializeInstance();
         var entities = sim.Resolve<IEntityManager>();
         var maps = entities.System<SharedMapSystem>();
         var physics = entities.System<SharedPhysicsSystem>();
