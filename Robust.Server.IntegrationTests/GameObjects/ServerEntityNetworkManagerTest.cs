@@ -1,6 +1,7 @@
 using Moq;
 using NUnit.Framework;
 using Robust.Server.GameObjects;
+using Robust.Shared.Configuration;
 using Robust.Shared.Enums;
 using Robust.Shared.GameObjects;
 using Robust.Shared.Network;
@@ -13,10 +14,16 @@ namespace Robust.Server.IntegrationTests.GameObjects
 {
     internal sealed class ServerEntityNetworkManagerTest : RobustIntegrationTest
     {
-        [Test]
-        public async Task EntityMessagesRequireReadySessionOnCurrentChannel()
+        [TestCase(0)]
+        [TestCase(1)]
+        [TestCase(2)]
+        public async Task EntityMessagesRequireReadySessionOnCurrentChannel(int diagnosticsLevel)
         {
-            var server = StartServer();
+            var server = StartServer(new ServerIntegrationOptions
+            {
+                Pool = false,
+                CVarOverrides = { [EntityNetDiagnostics.LevelCVar.Name] = diagnosticsLevel.ToString() },
+            });
             await server.WaitIdleAsync();
 
             var players = server.PlayerMan;
@@ -53,8 +60,23 @@ namespace Robust.Server.IntegrationTests.GameObjects
             await server.WaitPost(() =>
             {
                 Assert.That(received.OfType<TestEntityEvent>().Count(), Is.EqualTo(3));
+                Assert.That(received.OfType<EntitySessionMessage<TestEntityEvent>>().Count(), Is.EqualTo(3));
                 Assert.That(entityNet.GetLastMessageSequence(players.GetSessionById(userId)), Is.EqualTo(5));
+                var timing = ((ServerEntityManager) entityNet).EntityNetTiming;
+                if (diagnosticsLevel == 0)
+                    Assert.That(timing, Is.Null);
+                else
+                {
+                    Assert.That(timing!.Level, Is.EqualTo(diagnosticsLevel));
+                    Assert.That(timing.LastSample.Ready, Is.EqualTo(4));
+                    Assert.That(timing.LastSample.Processed, Is.EqualTo(3));
+                    Assert.That(timing.LastSample.Dropped, Is.EqualTo(1));
+                    Assert.That(timing.LastSample.Future, Is.Zero);
+                    server.ResolveDependency<IConfigurationManager>().SetCVar(EntityNetDiagnostics.LevelCVar, 0);
+                }
             });
+            await server.WaitRunTicks(1);
+            await server.WaitPost(() => Assert.That(((ServerEntityManager) entityNet).EntityNetTiming, Is.Null));
 
             INetChannel CreateChannel()
             {

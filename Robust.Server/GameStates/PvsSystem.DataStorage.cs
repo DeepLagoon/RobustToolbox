@@ -11,9 +11,7 @@ using Robust.Shared.Utility;
 
 namespace Robust.Server.GameStates;
 
-// This partial class handles the PvsData memory. This array stores information about when each entity was last sent to
-// each player. This is somewhat faster than using a per-player Dictionary<EntityUid, PvsData>, though it can be less
-// memory efficient.
+// The global metadata array owns index allocation. Each player's table stores its send state at those indices.
 internal sealed partial class PvsSystem
 {
     // This is used for asserts.
@@ -77,7 +75,7 @@ internal sealed partial class PvsSystem
         _metadataMemory.Expand(newSize);
         foreach (var playerSession in PlayerData.Values)
         {
-            playerSession.DataMemory.Expand(newSize);
+            playerSession.DataMemory.Resize(newSize);
         }
 
         var newSlots = _metadataMemory.GetSpan<PvsMetadataFreeLink>()[initial..];
@@ -170,7 +168,7 @@ internal sealed partial class PvsSystem
             _metadataMemory.Shrink(initialCount);
             foreach (var player in PlayerData.Values)
             {
-                player.DataMemory.Shrink(initialCount);
+                player.DataMemory.Resize(initialCount);
             }
         }
     }
@@ -214,10 +212,7 @@ internal sealed partial class PvsSystem
     private void ClearEntityPvsData(PvsIndex index)
     {
         foreach (var playerData in PlayerData.Values)
-        {
-            ref var entry = ref playerData.DataMemory.GetRef(index.Index);
-            entry = default;
-        }
+            playerData.DataMemory.ClearEntry(index.Index);
     }
 
     /// <summary>
@@ -231,17 +226,17 @@ internal sealed partial class PvsSystem
     }
 
     /// <summary>
-    /// Create a new <see cref="ResizableMemoryRegion{T}"/> suitable for assigning to a new <see cref="PvsSession"/>.
+    /// Create the page directory for a new <see cref="PvsSession"/>.
     /// </summary>
-    private ResizableMemoryRegion<PvsData> CreateSessionDataMemory()
+    private PvsSessionMemory CreateSessionDataMemory()
     {
-        return new ResizableMemoryRegion<PvsData>(_metadataMemory.MaxSize, _metadataMemory.CurrentSize);
+        return new PvsSessionMemory(_metadataMemory.CurrentSize);
     }
 
     private static void FreeSessionDataMemory(PvsSession session)
     {
         session.PendingUpdates.Clear();
-        session.DataMemory.Dispose();
+        session.DataMemory.Release();
     }
 
     private void OnEntityAdded(Entity<MetaDataComponent> entity)
@@ -349,7 +344,7 @@ internal sealed partial class PvsSystem
         #endif
 
         // PendingUpdates is an ordinary Dictionary also used by current ACK/state
-        // processing. Remove tombstones on the game thread before native-only workers
+        // processing. Remove tombstones on the game thread before deletion workers
         // start; neither workers nor parallel entity jobs may mutate that dictionary.
         foreach (var session in PlayerData.Values)
         {
@@ -384,14 +379,13 @@ internal sealed partial class PvsSystem
         public List<PvsIndex> ToClear = new();
         public List<PvsSession> Sessions = new();
 
-        // Partition by recipient: each worker writes one contiguous session region,
-        // avoiding cross-worker cache-line contention between adjacent entity entries.
+        // Partition by recipient to avoid cross-worker contention between adjacent entries.
         public int Count => Sessions.Count;
 
         public void Execute(int index)
         {
             var memory = Sessions[index].DataMemory;
-            foreach (var entity in ToClear) memory.GetRef(entity.Index) = default;
+            foreach (var entity in ToClear) memory.ClearEntry(entity.Index);
         }
     }
 }

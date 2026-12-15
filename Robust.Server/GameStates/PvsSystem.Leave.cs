@@ -50,11 +50,11 @@ internal sealed partial class PvsSystem
 
         var (toTick, lastSent) = session.LastSent.Value;
 
-        var sessionData = session.DataMemory.GetSpan();
+        var sessionData = session.DataMemory;
         var metadata = _metadataMemory.GetSpan();
         foreach (var intPtr in CollectionsMarshal.AsSpan(lastSent))
         {
-            ref var data = ref sessionData[intPtr.Index];
+            ref var data = ref sessionData.GetRef(intPtr.Index);
             if (data.LastSeen == toTick)
                 continue;
 

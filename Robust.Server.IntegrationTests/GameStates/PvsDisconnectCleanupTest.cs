@@ -11,7 +11,6 @@ using Robust.Shared.GameObjects;
 using Robust.Shared.Map;
 using Robust.Shared.Network;
 using Robust.Shared.Player;
-using Robust.Shared.Utility;
 using Robust.Shared.Timing;
 
 namespace Robust.UnitTesting.Server.GameStates;
@@ -21,7 +20,7 @@ public sealed class PvsDisconnectCleanupTest : RobustIntegrationTest
 {
     [TestCase(2)]
     [TestCase(200)]
-    public async Task BulkRetirementPartitionsNativeWritesByRecipientAndKeepsDictionariesOnTheGameThread(int players)
+    public async Task BulkRetirementPartitionsWritesByRecipientAndKeepsDictionariesOnTheGameThread(int players)
     {
         using var server = StartServer(new ServerIntegrationOptions { Pool = false });
         await server.WaitIdleAsync();
@@ -71,7 +70,7 @@ public sealed class PvsDisconnectCleanupTest : RobustIntegrationTest
                 "A mutable recipient region must belong to exactly one deletion work item.");
             foreach (var session in sessions)
                 Assert.That(pvs.PlayerData[session].PendingUpdates.Keys, Is.EquivalentTo(new[] { keep }),
-                    "Mutable dictionaries must be cleaned before asynchronous native-only writes start.");
+                    "Mutable dictionaries must be cleaned before asynchronous page writes start.");
             typeof(PvsSystem).GetMethod("WaitDeletionTask", flags)!.Invoke(pvs, null);
             var retained = (List<PvsSession>)job.GetType().GetField("Sessions")!.GetValue(job)!;
             Assert.That(retained, Is.Empty, "A completed deletion job must release recipient references.");
@@ -105,7 +104,7 @@ public sealed class PvsDisconnectCleanupTest : RobustIntegrationTest
         var (client, server) = pair;
         await RunTicksSync(server, client, 5);
         ICommonSession session = null!;
-        ResizableMemoryRegion<PvsData> memory = null!;
+        PvsSessionMemory memory = null!;
         await server.WaitPost(() =>
         {
             server.CfgMan.SetCVar(CVars.NetPVS, true);
@@ -126,6 +125,7 @@ public sealed class PvsDisconnectCleanupTest : RobustIntegrationTest
             var pvs = server.System<PvsSystem>();
             Assert.That(pvs.PlayerData.ContainsKey(session), Is.False);
             Assert.That(memory.CurrentSize, Is.Zero);
+            Assert.That(memory.AllocatedPageCount, Is.Zero);
             Assert.Throws<IndexOutOfRangeException>(() => { memory.GetRef(0).LastSeen = default; });
             var pending = (List<ICommonSession>)typeof(PvsSystem)
                 .GetField("_disconnected", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(pvs)!;
@@ -133,5 +133,20 @@ public sealed class PvsDisconnectCleanupTest : RobustIntegrationTest
             pvs.ProcessDisconnections();
             Assert.That(pending, Is.Empty);
         });
+    }
+
+    [Test]
+    public void ClearingAnUnallocatedPageDoesNotCreateIt()
+    {
+        var otherPage = PvsSessionMemory.EntriesPerPage;
+        var memory = new PvsSessionMemory(otherPage + 1);
+        memory.GetRef(0).LastSeen = new GameTick(10);
+        memory.ClearEntry(otherPage);
+        Assert.That(memory.Read(otherPage).LastSeen, Is.EqualTo(GameTick.Zero));
+        Assert.That(memory.AllocatedPageCount, Is.EqualTo(1));
+        memory.ClearEntry(0);
+        Assert.That(memory.Read(0).LastSeen, Is.EqualTo(GameTick.Zero));
+        memory.Clear();
+        Assert.That(memory.AllocatedPageCount, Is.Zero);
     }
 }

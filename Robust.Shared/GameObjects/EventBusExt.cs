@@ -32,7 +32,17 @@ namespace Robust.Shared.GameObjects
                 before, after);
         }
 
-        private sealed class HandlerWrapper<T>
+        internal static Delegate GetSubscribedHandler(Delegate handler)
+        {
+            return handler.Target is ISessionHandlerWrapper wrapper ? wrapper.UnwrappedHandler : handler;
+        }
+
+        private interface ISessionHandlerWrapper
+        {
+            Delegate UnwrappedHandler { get; }
+        }
+
+        private sealed class HandlerWrapper<T> : ISessionHandlerWrapper
         {
             public HandlerWrapper(EntitySessionEventHandler<T> handler)
             {
@@ -40,6 +50,7 @@ namespace Robust.Shared.GameObjects
             }
 
             public EntitySessionEventHandler<T> Handler { get; }
+            Delegate ISessionHandlerWrapper.UnwrappedHandler => Handler;
 
             public void Invoke(EntitySessionMessage<T> msg)
             {

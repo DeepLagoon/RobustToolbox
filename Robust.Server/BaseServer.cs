@@ -738,7 +738,16 @@ namespace Robust.Server
             using var _ = TickUsage.WithLabels("Inputs").NewTimer();
             _systemConsole.UpdateInput();
 
-            _network.ProcessPackets();
+            if (((ServerEntityManager) _entityManager).EntityNetTiming is { } diagnostics)
+            {
+                var pause = GC.GetTotalPauseDuration();
+                var start = System.Diagnostics.Stopwatch.GetTimestamp();
+                _network.ProcessPackets();
+                diagnostics.RecordTransport(System.Diagnostics.Stopwatch.GetTimestamp() - start,
+                    (GC.GetTotalPauseDuration() - pause).Ticks);
+            }
+            else
+                _network.ProcessPackets();
             _taskManager.ProcessPendingTasks();
 
             _modLoader.BroadcastUpdate(ModUpdateLevel.InputPostEngine, args);

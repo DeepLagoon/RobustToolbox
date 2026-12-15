@@ -19,7 +19,7 @@ namespace Robust.Server.GameStates;
 /// <summary>
 /// Class for storing session specific PVS data.
 /// </summary>
-internal sealed class PvsSession(ICommonSession session, ResizableMemoryRegion<PvsData> memoryRegion)
+internal sealed class PvsSession(ICommonSession session, PvsSessionMemory memoryRegion)
 {
     public PvsSessionTiming Timing;
     public bool QueuedAck;
@@ -30,7 +30,7 @@ internal sealed class PvsSession(ICommonSession session, ResizableMemoryRegion<P
 
     public readonly ICommonSession Session = session;
 
-    public readonly ResizableMemoryRegion<PvsData> DataMemory = memoryRegion;
+    public readonly PvsSessionMemory DataMemory = memoryRegion;
 
     public INetChannel Channel => Session.Channel;
 

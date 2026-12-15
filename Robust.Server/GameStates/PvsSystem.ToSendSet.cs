@@ -56,7 +56,7 @@ internal sealed partial class PvsSystem
         // Send entities on the chunk.
         var span = CollectionsMarshal.AsSpan(chunk.Contents)[..count];
         var metadata = _metadataMemory.GetSpan();
-        var sessionData = session.DataMemory.GetSpan();
+        var sessionData = session.DataMemory;
         var currentTick = _gameTiming.CurTick;
         var previousTick = session.LastSerializedTick;
         var requestedFull = session.RequestedFull;
@@ -68,7 +68,7 @@ internal sealed partial class PvsSystem
             if ((mask & meta.VisMask) != meta.VisMask)
                 continue;
 
-            ref var data = ref sessionData[ent.Ptr.Index];
+            ref var data = ref sessionData.GetRef(ent.Ptr.Index);
             if (data.LastSeen == currentTick)
                 continue;
 
@@ -197,7 +197,7 @@ internal sealed partial class PvsSystem
         {
             var parent = FrameTransform(uid).ParentUid;
             if (parent.IsValid() && _metaQuery.TryGetComponent(parent, out var parentMeta)
-                && session.DataMemory.GetRef(parentMeta.PvsData.Index).ByteDeferredTick == _gameTiming.CurTick)
+                && session.DataMemory.Read(parentMeta.PvsData.Index).ByteDeferredTick == _gameTiming.CurTick)
             {
                 data.ByteDeferredTick = _gameTiming.CurTick;
                 return false;

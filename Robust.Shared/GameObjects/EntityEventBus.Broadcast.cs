@@ -3,6 +3,7 @@ using System.Linq;
 using System.Runtime.CompilerServices;
 using JetBrains.Annotations;
 using Robust.Shared.Utility;
+using Stopwatch = System.Diagnostics.Stopwatch;
 
 namespace Robust.Shared.GameObjects
 {
@@ -311,8 +312,14 @@ namespace Robust.Shared.GameObjects
 
         private void ProcessSingleEvent(EventSource source, ref Unit unitRef, Type eventType)
         {
-            if (!_eventData!.TryGetValue(eventType, out var subs))
-                return;
+            if (GetBroadcastRegistrations(eventType) is { } subs)
+                ProcessSingleEventCore(source, ref unitRef, subs);
+        }
+
+        private EventData? GetBroadcastRegistrations(Type eventType)
+        {
+            if (!_eventData.TryGetValue(eventType, out var subs))
+                return null;
 
             if (subs.IsOrdered && !subs.OrderingUpToDate)
             {
@@ -322,7 +329,32 @@ namespace Robust.Shared.GameObjects
                 // This means ordered broadcast events have no overhead over non-ordered ones.
             }
 
-            ProcessSingleEventCore(source, ref unitRef, subs);
+            return subs;
+        }
+
+        internal void RaiseMeasuredNetworkEvent(object message, Action<Delegate, long> observe)
+        {
+            var type = message.GetType();
+            if (GetBroadcastRegistrations(type) is not { } subs)
+                return;
+
+            ref var unitRef = ref ExtractUnitRef(ref message, type);
+            foreach (var registration in subs.BroadcastRegistrations.Span)
+            {
+                if ((registration.Mask & EventSource.Network) == 0)
+                    continue;
+
+                var start = Stopwatch.GetTimestamp();
+                try
+                {
+                    registration.Handler(ref unitRef);
+                }
+                finally
+                {
+                    var elapsed = Stopwatch.GetTimestamp() - start;
+                    observe(EventBusExt.GetSubscribedHandler((Delegate) registration.EqualityToken), elapsed);
+                }
+            }
         }
 
         private static void ProcessSingleEventCore(

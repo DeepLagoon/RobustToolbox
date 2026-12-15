@@ -54,7 +54,7 @@ namespace Robust.Server.GameObjects
             _netEntSawmill = LogManager.GetSawmill("net.ent");
 
             SetupNetworking();
-            ReceivedSystemMessage += (_, systemMsg) => EventBus.RaiseEvent(EventSource.Network, systemMsg);
+            ReceivedSystemMessage += RaiseNetworkBroadcast;
 
             base.Initialize();
         }
@@ -153,6 +153,9 @@ namespace Robust.Server.GameObjects
         private TimeSpan _nextLateMessageLog;
         private int _lateMessageCount;
         private uint _maxLateMessageTicks;
+        internal EntityNetDiagnostics? EntityNetTiming { get; private set; }
+        private int _entityNetTimingLevel;
+        private Action<Delegate, long>? _entityNetHandlerObserver;
 
         /// <inheritdoc />
         public void SetupNetworking()
@@ -167,6 +170,8 @@ namespace Robust.Server.GameObjects
                 _lateMessageCount = 0;
                 _maxLateMessageTicks = 0;
             }, true);
+            _configurationManager.OnValueChanged(EntityNetDiagnostics.LevelCVar,
+                level => _entityNetTimingLevel = Math.Clamp(level, 0, 2), true);
         }
 
         /// <inheritdoc />
@@ -174,16 +179,25 @@ namespace Robust.Server.GameObjects
         {
             UpdateTickHistogram(histogram);
 
+            if ((EntityNetTiming?.Level ?? 0) != _entityNetTimingLevel)
+                EntityNetTiming = _entityNetTimingLevel == 0 ? null : new EntityNetDiagnostics(_entityNetTimingLevel);
+
+            var diagnostics = EntityNetTiming;
             var timing = ((EntitySystemManager) EntitySysManager).UpdateTiming;
             var started = timing != null ? Stopwatch.GetTimestamp() : 0;
             using (_entityNetHistogram?.NewTimer())
             {
-                while (_queue.Count != 0 && _queue.Peek().SourceTick <= _gameTiming.CurTick)
+                if (diagnostics == null)
                 {
-                    DispatchEntityNetworkMessage(_queue.Take());
+                    while (_queue.Count != 0 && _queue.Peek().SourceTick <= _gameTiming.CurTick)
+                        DispatchEntityNetworkMessage(_queue.Take());
                 }
+                else
+                    DrainMeasuredEntityMessages(diagnostics);
             }
             timing?.Invoke("engine.EntityNet", Stopwatch.GetTimestamp() - started);
+            if (diagnostics != null)
+                diagnostics.Flush(_netEntSawmill, Stopwatch.GetTimestamp());
 
             if (_lateMessageCount > 0 && _gameTiming.RealTime >= _nextLateMessageLog)
             {
@@ -255,13 +269,33 @@ namespace Robust.Server.GameObjects
             }
 
             _queue.Add(message);
+            if (EntityNetTiming is { } diagnostics)
+                diagnostics.Enqueued(message, _gameTiming.CurTick, Stopwatch.GetTimestamp());
         }
 
-        private void DispatchEntityNetworkMessage(MsgEntity message)
+        private void DrainMeasuredEntityMessages(EntityNetDiagnostics diagnostics)
+        {
+            diagnostics.BeginDrain(_queue.Count, Stopwatch.GetTimestamp(), GC.GetTotalPauseDuration().Ticks);
+            while (_queue.Count != 0 && _queue.Peek().SourceTick <= _gameTiming.CurTick)
+            {
+                var takeStart = Stopwatch.GetTimestamp();
+                var message = _queue.Take();
+                var taken = Stopwatch.GetTimestamp();
+                diagnostics.Dequeued(message, takeStart, taken);
+                var outcome = DispatchEntityNetworkMessage(message, diagnostics);
+                diagnostics.RecordDispatch(message.SystemMessage?.GetType(), Stopwatch.GetTimestamp() - taken, outcome);
+            }
+
+            diagnostics.EndDrain(_gameTiming.CurTick, _queue.Count, Stopwatch.GetTimestamp(),
+                GC.GetTotalPauseDuration().Ticks);
+        }
+
+        private EntityNetDiagnostics.Outcome DispatchEntityNetworkMessage(
+            MsgEntity message, EntityNetDiagnostics? diagnostics = null)
         {
             // A queued message can outlive the session or channel that sent it.
             if (!TryGetEntityMessageSession(message.MsgChannel, out var player, out var lastSequence))
-                return;
+                return EntityNetDiagnostics.Outcome.Dropped;
 
             if (message.Sequence > lastSequence)
                 _lastProcessedSequencesCmd[player] = message.Sequence;
@@ -273,21 +307,59 @@ namespace Robust.Server.GameObjects
                 switch (message.Type)
                 {
                     case EntityMessageType.SystemMessage:
+                        var prepare = diagnostics != null ? Stopwatch.GetTimestamp() : 0;
                         var msg = message.SystemMessage;
-                        var sessionType = typeof(EntitySessionMessage<>).MakeGenericType(msg.GetType());
+                        var messageType = msg.GetType();
+                        var sessionType = typeof(EntitySessionMessage<>).MakeGenericType(messageType);
                         var sessionMsg =
                             Activator.CreateInstance(sessionType, new EntitySessionEventArgs(player), msg)!;
-                        ReceivedSystemMessage?.Invoke(this, msg);
-                        ReceivedSystemMessage?.Invoke(this, sessionMsg);
-                        return;
+                        if (diagnostics == null)
+                        {
+                            ReceivedSystemMessage?.Invoke(this, msg);
+                            ReceivedSystemMessage?.Invoke(this, sessionMsg);
+                        }
+                        else
+                        {
+                            diagnostics.RecordPreparation(Stopwatch.GetTimestamp() - prepare);
+                            RaiseMeasuredSystemMessage(msg, messageType, diagnostics, EntityNetDiagnostics.Stage.Ordinary);
+                            RaiseMeasuredSystemMessage(sessionMsg, messageType, diagnostics, EntityNetDiagnostics.Stage.Session);
+                        }
+
+                        return EntityNetDiagnostics.Outcome.Processed;
                 }
             }
 #if EXCEPTION_TOLERANCE
             catch (Exception e)
             {
                 _runtimeLog.LogException(e, $"{nameof(DispatchEntityNetworkMessage)}({message.Type})");
+                return EntityNetDiagnostics.Outcome.Failed;
             }
 #endif
+            return EntityNetDiagnostics.Outcome.Dropped;
+        }
+
+        private void RaiseNetworkBroadcast(object? sender, object message)
+        {
+            if (_entityNetHandlerObserver is { } observer)
+                EventBusInternal.RaiseMeasuredNetworkEvent(message, observer);
+            else
+                EventBus.RaiseEvent(EventSource.Network, message);
+        }
+
+        private void RaiseMeasuredSystemMessage(object message, Type type, EntityNetDiagnostics diagnostics,
+            EntityNetDiagnostics.Stage stage)
+        {
+            _entityNetHandlerObserver = diagnostics.ObserveHandlers(type, stage);
+            var started = Stopwatch.GetTimestamp();
+            try
+            {
+                ReceivedSystemMessage?.Invoke(this, message);
+            }
+            finally
+            {
+                _entityNetHandlerObserver = null;
+                diagnostics.RecordStage(stage, Stopwatch.GetTimestamp() - started);
+            }
         }
 
         private bool TryGetEntityMessageSession(
