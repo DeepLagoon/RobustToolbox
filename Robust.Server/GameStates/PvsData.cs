@@ -118,6 +118,7 @@ internal sealed class PvsSession(ICommonSession session, PvsSessionMemory memory
     // Bounded, per-recipient state baselines for visible updates deferred by the
     // optional update budget. Never shared with other recipients or the replay.
     public readonly Dictionary<PvsIndex, PendingPvsUpdate> PendingUpdates = new();
+    public readonly PvsGridTransfer Grids = new();
     public int DeferredUpdates;
     public bool SuppressUpdateBudget;
 
@@ -254,15 +255,9 @@ internal struct PvsMetadata
         set => _flags = (byte) (((byte) value & 0x7F) | (_flags & 0x80));
     }
 
-#if DEBUG
-    // This struct is padded to a size of 16 so it's aligned to cache boundaries nicely.
-    // We have this extra space that isn't being used,
-    // so I'm opting to use them to make debugging the free list easier.
-    // "Marker" overlaps with the field used by the free list (which occupies the unused memory of PvsMetadata).
-    // So we set it to a bogus value and BAM! Errors are obvious!
-    private byte Pad0;
-    public uint Marker;
-#endif
+    // Shares the final four bytes with NextFree while the slot is unused.
+    // A delayed ACK must never establish a baseline for a new occupant.
+    public GameTick AssignedAt;
 
     [Conditional("DEBUG")]
     public void Validate(MetaDataComponent comp)
@@ -288,7 +283,7 @@ internal struct PvsMetadataFreeLink
     public int Pad1;
     public int Pad2;
     // We offset the NextFree to be at the end of the struct.
-    // This is so that it overlaps with the debug Marker field of PvsMetadata instead of real data.
+    // AssignedAt is only meaningful for an occupied slot.
     public PvsIndex NextFree;
 }
 

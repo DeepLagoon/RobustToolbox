@@ -193,8 +193,10 @@ internal sealed partial class PvsSystem
 
         // Preserve normal handling of parents outside PVS. Only defer a dependent when its
         // parent was explicitly postponed by this tick's byte budget.
-        if (session.Budget.EntryBytesExhausted)
+        if (session.Budget.EntryBytesExhausted || session.Grids.Deferred > 0)
         {
+            if (data.ByteDeferredTick == _gameTiming.CurTick)
+                return false;
             var parent = FrameTransform(uid).ParentUid;
             if (parent.IsValid() && _metaQuery.TryGetComponent(parent, out var parentMeta)
                 && session.DataMemory.Read(parentMeta.PvsData.Index).ByteDeferredTick == _gameTiming.CurTick)
@@ -202,6 +204,14 @@ internal sealed partial class PvsSystem
                 data.ByteDeferredTick = _gameTiming.CurTick;
                 return false;
             }
+        }
+
+        // Do not materialize thousands of tile arrays only to discard them.
+        if (session.Grids.Deferred > 0 && data.EntityLastAcked == GameTick.Zero && HasComp<MapGridComponent>(uid))
+        {
+            data.ByteDeferredTick = _gameTiming.CurTick;
+            session.Grids.Deferred++;
+            return false;
         }
 
         if (DeferKnownUpdate(session, uid, index, ref data, modified, out var stateBaseline))
@@ -251,6 +261,14 @@ internal sealed partial class PvsSystem
                 return false;
             }
             session.Budget.EntryBytes += bytes;
+        }
+
+        if (state != null && HasComp<MapGridComponent>(uid) &&
+            !BudgetGrid(session, uid, ref state, data.EntityLastAcked == GameTick.Zero))
+        {
+            data.ByteDeferredTick = _gameTiming.CurTick;
+            ReturnEntityState(state);
+            return false;
         }
 
         // Deferred entities must not enter send/ACK history. Their old per-entity baseline retains all changes.

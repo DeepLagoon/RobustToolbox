@@ -30,7 +30,7 @@ internal sealed partial class PvsSystem
 
         lock (PendingAcks)
         {
-            if (ackedTick <= sessionData.LastReceivedAck)
+            if (ackedTick <= sessionData.LastReceivedAck || ackedTick < sessionData.FullResyncTick)
                 return;
 
             sessionData.LastReceivedAck = ackedTick;
@@ -111,6 +111,14 @@ internal sealed partial class PvsSystem
     private void ProcessQueuedAck(PvsSession session)
     {
         var ackedTick = session.LastReceivedAck;
+        if (ackedTick < session.FullResyncTick)
+            return;
+        // An unculled receiver has no per-entity visibility history to look up.
+        if (!CullingEnabled || session.DisableCulling)
+        {
+            session.RequestedFull = false;
+            return;
+        }
         List<PvsIndex>? ackedEnts;
 
         if (session.Overflow != null && session.Overflow.Value.Tick <= ackedTick)
@@ -132,8 +140,12 @@ internal sealed partial class PvsSystem
             return;
 
         var sessionData = session.DataMemory;
+        var metadata = _metadataMemory.GetSpan();
         foreach (ref var intPtr in CollectionsMarshal.AsSpan(ackedEnts))
         {
+            ref var slot = ref metadata[intPtr.Index];
+            if (slot.NetEntity == NetEntity.Invalid || slot.AssignedAt > ackedTick)
+                continue;
             ref var data = ref sessionData.GetRef(intPtr.Index);
             DebugTools.AssertNotEqual(data.LastSeen, GameTick.Zero);
             DebugTools.Assert(data.LastSeen >= ackedTick); // LastSent may equal ackedTick if the packet was sent reliably.

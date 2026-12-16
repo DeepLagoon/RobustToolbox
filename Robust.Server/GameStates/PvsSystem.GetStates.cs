@@ -270,7 +270,7 @@ internal sealed partial class PvsSystem
         {
             enumerateAll = fromTick == GameTick.Zero;
         }
-        else if (!_seenAllEnts.Contains(session))
+        else if (fromTick == GameTick.Zero || !_seenAllEnts.Contains(session))
         {
             enumerateAll = true;
             fromTick = GameTick.Zero;

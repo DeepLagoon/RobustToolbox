@@ -44,11 +44,17 @@ internal sealed partial class PvsSystem
     internal GameState ComputeSessionState(PvsSession session)
     {
         UpdateSession(session);
+        BeginGridTransfer(session);
 
         if (CullingEnabled && !session.DisableCulling)
             GetEntityStates(session);
         else
+        {
             GetAllEntityStates(session);
+            BudgetUnculledGrids(session);
+        }
+
+        FinishGridTransfer(session);
 
         _playerManager.GetPlayerStates(session.FromTick, session.PlayerStates);
         // FromTick is the real ACK for deltas, or zero for a full resynchronization.
@@ -85,7 +91,7 @@ internal sealed partial class PvsSystem
             session.PlayerStates,
             session.Deletions);
 
-        session.ForceSendReliably = session.RequestedFull
+        session.ForceSendReliably = session.RequestedFull || session.Grids.Paced
                                           || _gameTiming.CurTick > session.LastReceivedAck + (uint) ForceAckThreshold;
 
         session.LastSerializedTick = _gameTiming.CurTick;

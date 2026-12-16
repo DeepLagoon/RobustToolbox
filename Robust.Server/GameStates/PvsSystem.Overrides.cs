@@ -64,6 +64,42 @@ internal sealed partial class PvsSystem
         session.Budget = new() {NewLimit = int.MaxValue, EnterLimit = int.MaxValue};
 
         var fromTick = session.FromTick;
+        // Global overrides contain every map and grid in the world. Reserve the first
+        // page for the viewer hierarchy and spatial roots in nearest-first order.
+        foreach (var uid in session.Viewers)
+            AddOverride(session, uid, fromTick, addChildren: false, mask, OverrideSource.Viewers);
+
+        // A static, partially sent grid has no native dirty state. Give it a
+        // turn before distant creations can consume the whole page again.
+        if (fromTick != GameTick.Zero && session.Grids.Streams.Count != 0)
+        {
+            foreach (var (uid, stream) in session.Grids.Streams)
+            {
+                if (stream.SentAt == _gameTiming.CurTick || !_forceOverrideSet.Contains(uid))
+                    continue;
+                if (RecursivelyAddOverride(session, uid, fromTick, false, mask)
+                    && stream.SentAt != _gameTiming.CurTick
+                    && session.Grids.Streams.TryGetValue(uid, out var current) && current == stream)
+                    ContinueGrid(session, uid, stream);
+                break;
+            }
+        }
+
+        if (fromTick == GameTick.Zero || session.Grids.PrioritizeLocal)
+        {
+            foreach (var (chunk, _) in CollectionsMarshal.AsSpan(session.Chunks))
+            {
+                if (AddEntity(session, chunk.Map, fromTick) && chunk.Map.Owner != chunk.Root.Owner)
+                    AddEntity(session, chunk.Root, fromTick);
+            }
+        }
+
+        if (_pvsOverride.SessionForceSend.TryGetValue(session.Session, out var sessionForce))
+        {
+            foreach (var uid in sessionForce)
+                AddOverride(session, uid, fromTick, addChildren: false, mask, OverrideSource.SessionForceSend);
+        }
+
         foreach (ref var ent in CollectionsMarshal.AsSpan(_cachedForceOverride))
         {
             ref var meta = ref _metadataMemory.GetRef(ent.Ptr.Index);
@@ -71,18 +107,8 @@ internal sealed partial class PvsSystem
             AddEntity(session, ref ent, ref meta, fromTick);
         }
 
-        foreach (var uid in session.Viewers)
-        {
-            AddOverride(session, uid, fromTick, addChildren: false, mask, OverrideSource.Viewers);
-        }
-
-        if (!_pvsOverride.SessionForceSend.TryGetValue(session.Session, out var sessionForce))
-            return;
-
-        foreach (var uid in sessionForce)
-        {
-            AddOverride(session, uid, fromTick, addChildren: false, mask, OverrideSource.SessionForceSend);
-        }
+        // Forced roots must not consume the normal creation allowance for local entities.
+        session.Budget.NewCount = session.Budget.EnterCount = 0;
     }
 
     private int RaiseExpandEvent(PvsSession session, GameTick fromTick)

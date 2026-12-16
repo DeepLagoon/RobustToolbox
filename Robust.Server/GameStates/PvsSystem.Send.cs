@@ -83,14 +83,16 @@ internal sealed partial class PvsSystem
             // The channel can disconnect between our check and the network manager's check.
             if (msg.HasWritten && msg.ShouldSendReliably())
             {
-                if (data.FromTick == GameTick.Zero || msg.MsgSize >= BulkStateThreshold)
+                if (data.FromTick == GameTick.Zero || data.Grids.Paced || msg.MsgSize >= BulkStateThreshold)
                 {
                     data.PendingSnapshotTick = sendTick;
                     data.SnapshotRetryTick = sendTick + SnapshotRetrySeconds * _gameTiming.TickRate;
                     Log.Debug($"Sending bulk PVS state to {data.Session}: {data.FromTick}->{sendTick}, {msg.MsgSize} bytes, ACK {data.LastReceivedAck}.");
                 }
 
-                data.RequestedFull = false;
+                // Retry a lost explicit reset from zero. Only its real ACK establishes a baseline.
+                if (!data.Grids.Paced)
+                    data.RequestedFull = false;
                 // Reliable transport enqueueing is not a client state acknowledgement. In particular, a
                 // delayed creation state must remain part of subsequent deltas until the client accepts it.
                 // Otherwise PVS marks unseen entities as known and stops sending their metadata.

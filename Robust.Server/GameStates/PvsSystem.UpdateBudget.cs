@@ -12,6 +12,7 @@ namespace Robust.Server.GameStates;
 [CVarDefs]
 public static class PvsUpdateCVars
 {
+    public static readonly CVarDef<int> GridBytes = CVarDef.Create("net.pvs_grid_bytes", 12 * 1024 * 1024, CVar.SERVERONLY);
     public static readonly CVarDef<int> Limit = CVarDef.Create("net.pvs_update_budget", 0, CVar.SERVERONLY);
     public static readonly CVarDef<int> MaximumDelay = CVarDef.Create("net.pvs_update_max_delay", 4, CVar.SERVERONLY);
 }
@@ -23,6 +24,7 @@ internal sealed partial class PvsSystem
 
     private void InitializeUpdateBudget()
     {
+        Subs.CVar(_configManager, PvsUpdateCVars.GridBytes, value => _gridBytes = Math.Clamp(value, 4096, 24 * 1024 * 1024), true);
         Subs.CVar(_configManager, PvsUpdateCVars.Limit, value => _updateLimit = Math.Clamp(value, 0, 65536), true);
         Subs.CVar(_configManager, PvsUpdateCVars.MaximumDelay, value => _maximumUpdateDelay = Math.Clamp(value, 1, 8), true);
     }

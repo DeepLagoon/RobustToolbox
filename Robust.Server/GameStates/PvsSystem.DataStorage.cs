@@ -200,6 +200,7 @@ internal sealed partial class PvsSystem
     /// </summary>
     private void ClearPlayerPvsData(PvsSession session)
     {
+        session.Grids.Reset();
         session.PendingUpdates.Clear();
         session.DataMemory.Clear();
     }
@@ -235,6 +236,7 @@ internal sealed partial class PvsSystem
 
     private static void FreeSessionDataMemory(PvsSession session)
     {
+        session.Grids.Reset();
         session.PendingUpdates.Clear();
         session.DataMemory.Release();
     }
@@ -270,9 +272,7 @@ internal sealed partial class PvsSystem
         metadata.VisMask = meta.VisibilityMask;
         metadata.LifeStage = meta.EntityLifeStage;
         metadata.IsChunkEntity = false;
-#if DEBUG
-        metadata.Marker = uint.MaxValue;
-#endif
+        metadata.AssignedAt = _gameTiming.CurTick;
     }
 
     /// <summary>
@@ -336,12 +336,13 @@ internal sealed partial class PvsSystem
         if (_deletionJob.ToClear.Count == 0)
             return;
 
-        #if DEBUG
         foreach (var index in CollectionsMarshal.AsSpan(_deletionJob.ToClear))
         {
             DebugTools.Assert(_assignedEnts.Remove(index));
+            // Pacing can keep an ACK in transit past the index quarantine.
+            // Invalidate it before deletion workers clear recipient-local data.
+            _metadataMemory.GetRef(index.Index).NetEntity = NetEntity.Invalid;
         }
-        #endif
 
         // PendingUpdates is an ordinary Dictionary also used by current ACK/state
         // processing. Remove tombstones on the game thread before deletion workers

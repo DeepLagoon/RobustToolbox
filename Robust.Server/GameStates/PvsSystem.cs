@@ -301,7 +301,9 @@ internal sealed partial class PvsSystem : EntitySystem
     {
         WaitSendTask();
         WaitLeaveTask();
-        session.LastReceivedAck = _gameTiming.CurTick;
+        // The reset can be sent on this very tick. Advancing LastReceivedAck
+        // here would accept its first grid page without a client ACK.
+        session.PendingSnapshotTick = GameTick.Zero;
         session.RequestedFull = true;
         _seenAllEnts.Remove(session.Session);
         session.FullResyncTick = _gameTiming.CurTick;
