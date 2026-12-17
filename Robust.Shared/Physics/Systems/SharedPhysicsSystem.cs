@@ -124,6 +124,7 @@ namespace Robust.Shared.Physics.Systems
             SubscribeLocalEvent<PhysicsComponent, EntGotRemovedFromContainerMessage>(HandleContainerRemoved);
             SubscribeLocalEvent<PhysicsComponent, ComponentInit>(OnPhysicsInit);
             SubscribeLocalEvent<PhysicsComponent, ComponentShutdown>(OnPhysicsShutdown);
+            SubscribeLocalEvent<PhysicsComponent, ComponentRemove>(OnPhysicsRemove);
             SubscribeLocalEvent<PhysicsComponent, ComponentGetState>(OnPhysicsGetState);
             SubscribeLocalEvent<PhysicsComponent, ComponentHandleState>(OnPhysicsHandleState);
             InitializeIsland();
@@ -141,6 +142,15 @@ namespace Robust.Shared.Physics.Systems
 
             if (LifeStage(uid) <= EntityLifeStage.MapInitialized)
                 RemComp<FixturesComponent>(uid);
+        }
+
+        private void OnPhysicsRemove(EntityUid uid, PhysicsComponent body, ComponentRemove args)
+        {
+            // Init can wake a body before startup. Aborted loads skip Shutdown for
+            // these components. Unlink only this instance, without raising sleep
+            // events or dirtying a component that is already being removed.
+            if (body.Awake && XformQuery.TryComp(uid, out var xform))
+                AwakeBodies.Remove((uid, body, xform));
         }
 
         private void OnCollisionChange(ref CollisionChangeEvent ev)

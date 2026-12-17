@@ -433,7 +433,124 @@ public abstract partial class SharedPhysicsSystem
 
     internal void CollideContacts() => CollideContacts(default);
 
+    // Specialize the hot loop so ordinary ticks have no per-contact local-scope branch.
+    private interface IContactCursor
+    {
+        void Prepare(SharedPhysicsSystem physics, Contact[] buffer, ref int count);
+        Contact? Next(Contact? successor, ulong revision);
+    }
+
+    private readonly struct WorldContactCursor : IContactCursor
+    {
+        public void Prepare(SharedPhysicsSystem physics, Contact[] buffer, ref int count) { }
+        public Contact? Next(Contact? successor, ulong revision) => successor;
+    }
+
+    private struct LocalContactCursor(HashSet<EntityUid> bodies, int budget) : IContactCursor
+    {
+        private Contact[]? _buffer;
+        private int _count;
+        private int _index;
+        private ulong _revision;
+
+        public void Prepare(SharedPhysicsSystem physics, Contact[] buffer, ref int count)
+        {
+            // Count dormant links too. A single body's adjacency can be larger than the active list.
+            foreach (var uid in bodies)
+            {
+                if (!physics.PhysicsQuery.TryComp(uid, out var body))
+                    return;
+
+                budget -= body.ContactCount;
+                if (budget < 0)
+                    return;
+
+                foreach (var contact in body.Contacts)
+                {
+                    if (contact.MapNode.List != physics._activeContacts)
+                        continue;
+
+                    // If both endpoints are in the set, collect the pair only from A.
+                    if (contact.EntityA == uid || !bodies.Contains(contact.EntityA))
+                        buffer[count++] = contact;
+                }
+            }
+
+            // Match the global append order even after dormant contacts have been reactivated.
+            buffer.AsSpan(0, count).Sort(static (a, b) => a.ActiveOrder.CompareTo(b.ActiveOrder));
+            _buffer = buffer;
+            _count = count;
+            _revision = physics._activeContactRevision;
+        }
+
+        public Contact? Next(Contact? successor, ulong revision)
+        {
+            // Callbacks and dormancy changes invalidate the snapshot. Continue at the
+            // successor captured before the mutation, just like global traversal.
+            if (_buffer == null || revision != _revision)
+                return successor;
+
+            return _index == _count ? null : _buffer[_index++];
+        }
+    }
+
+    private enum OverlapResult : byte { Recheck, Keep, Exclude }
+
+    // Only classify contacts. Do not write to bodies, flags or adjacency lists in a worker.
+    private readonly record struct OverlapJob(SharedPhysicsSystem System, Contact[] Contacts, OverlapResult[] Results, SubstepScope Scope)
+        : IParallelBulkRobustJob
+    {
+        public int BatchSize => 192;
+
+        public void ExecuteRange(int start, int end)
+        {
+            Span<CachedPhysicsPose<Matrix3x2>> poses = stackalloc CachedPhysicsPose<Matrix3x2>[PhysicsPoseCacheSize];
+            poses.Clear();
+            for (var i = start; i < end; i++)
+            {
+                var contact = Contacts[i];
+                if (!contact.Enabled || !Scope.Includes(contact))
+                {
+                    Results[i] = OverlapResult.Exclude;
+                    continue;
+                }
+                if ((contact.Flags & (ContactFlags.Grid | ContactFlags.Filter)) != 0 ||
+                    contact.BodyA is not { CanCollide: true } a || contact.BodyB is not { CanCollide: true } b ||
+                    (!HasAwakeContactBody(a, b) && (contact.Flags & ContactFlags.ValidateDormant) == 0) ||
+                    contact.XformA is not { Broadphase: { } ba, MapUid: { } map } xa ||
+                    contact.XformB is not { Broadphase: { } bb } xb || xb.MapUid != map ||
+                    xa.MapID == MapId.Nullspace || xb.MapID == MapId.Nullspace ||
+                    contact.FixtureA is not { } fa || contact.FixtureB is not { } fb ||
+                    (uint)contact.ChildIndexA >= fa.Proxies.Length || (uint)contact.ChildIndexB >= fb.Proxies.Length)
+                    continue;
+
+                var boxA = fa.Proxies[contact.ChildIndexA].AABB;
+                var boxB = fb.Proxies[contact.ChildIndexB].AABB;
+                if (ba.Uid != bb.Uid)
+                {
+                    if (!System.XformQuery.HasComp(ba.Uid) || !System.XformQuery.HasComp(bb.Uid))
+                        continue;
+                    boxA = System.GetContactBroadphaseMatrix(ba.Uid, poses).TransformBox(boxA);
+                    boxB = System.GetContactBroadphaseMatrix(bb.Uid, poses).TransformBox(boxB);
+                }
+                if (boxA.Intersects(boxB))
+                    Results[i] = OverlapResult.Keep;
+            }
+        }
+    }
+
+    private OverlapResult[] _overlapResults = Array.Empty<OverlapResult>();
+
     private bool CollideContacts(SubstepScope scope)
+    {
+        var budget = _activeContacts.Count / 4;
+        if (scope.Bodies is { } bodies && !scope.Complement && bodies.Count <= budget)
+            return CollideContacts(scope, new LocalContactCursor(bodies, budget));
+
+        return CollideContacts(scope, new WorldContactCursor());
+    }
+
+    private bool CollideContacts<TCursor>(SubstepScope scope, TCursor cursor) where TCursor : struct, IContactCursor
     {
         var diagnostic = DiagnosticTiming;
         var started = diagnostic != null ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
@@ -447,6 +564,7 @@ public abstract partial class SharedPhysicsSystem
         var previousSample = _contactFilterSample;
         _measureContactFilter = DetailedDiagnostics && diagnostic != null;
         _contactFilterSample = default;
+        var localCount = 0;
         var activeAtStart = _activeContacts.Count;
         var dormantAtStart = _dormantGridContactCount;
         try
@@ -458,12 +576,49 @@ public abstract partial class SharedPhysicsSystem
             Span<CachedPhysicsPose<Matrix3x2>> broadphasePoses =
                 stackalloc CachedPhysicsPose<Matrix3x2>[PhysicsPoseCacheSize];
             broadphasePoses.Clear();
+
+            // Compact accepted contacts in place, always behind the read cursor.
+            cursor.Prepare(this, contacts, ref localCount);
             var nextContact = _activeContacts.First?.Value;
-            while (nextContact != null)
+
+            // The coarse complement visits the entire list in order. Discard its
+            // speculative overlap results after any callback or change of order.
+            var classified = 0;
+            if (scope.Complement && activeAtStart >= 1536 && _netMan.IsServer &&
+                !_measureContactFilter && _parallel.ParallelProcessCount >= 8)
             {
-                var contact = nextContact;
+                for (var node = nextContact; node != null; node = node.NextActiveContact)
+                    contacts[localCount++] = node;
+                if (_overlapResults.Length < localCount)
+                    _overlapResults = new OverlapResult[localCount];
+                else
+                    Array.Clear(_overlapResults, 0, localCount);
+                _parallel.ProcessNow(new OverlapJob(this, contacts, _overlapResults, scope), localCount);
+                classified = localCount;
+            }
+            var ordinal = 0;
+            while (cursor.Next(nextContact, _activeContactRevision) is { } contact)
+            {
                 // Capture the successor before callbacks, as with the world list.
                 nextContact = contact.NextActiveContact;
+
+                if (ordinal < classified && !callbacksRan)
+                {
+                    if (!ReferenceEquals(contact, contacts[ordinal]))
+                        classified = 0;
+                    else
+                    {
+                        switch (_overlapResults[ordinal++])
+                        {
+                            case OverlapResult.Exclude:
+                                continue;
+                            case OverlapResult.Keep:
+                                contact.Flags &= ~(ContactFlags.PreInit | ContactFlags.Island | ContactFlags.ValidateDormant);
+                                contacts[index++] = contact;
+                                continue;
+                        }
+                    }
+                }
 
                 if (_measureContactFilter) _contactFilterSample.Visited++;
                 if (!contact.Enabled || !scope.Includes(contact))
@@ -663,6 +818,8 @@ public abstract partial class SharedPhysicsSystem
             status = ArrayPool<ContactStatus>.Shared.Rent(index);
             worldPoints = ArrayPool<FixedArray4<Vector2>>.Shared.Rent(index);
             diagnostic?.Invoke("contacts.filter_and_prune", System.Diagnostics.Stopwatch.GetTimestamp() - started, index);
+            if (classified > 0)
+                diagnostic?.Invoke("counter.physics.contacts.parallel_candidates", 0, classified);
             if (_measureContactFilter)
                 RecordContactFilterSample(diagnostic!, activeAtStart, dormantAtStart);
             _measureContactFilter = false;
@@ -703,7 +860,7 @@ public abstract partial class SharedPhysicsSystem
             _contactFilterSample = previousSample;
             // Content callbacks can throw. Always return scratch buffers, and do
             // not let the shared array pool retain contact/body graphs afterwards.
-            Array.Clear(contacts, 0, Math.Min(index, contacts.Length));
+            Array.Clear(contacts, 0, Math.Min(Math.Max(index, localCount), contacts.Length));
             ArrayPool<Contact>.Shared.Return(contacts);
             if (status != null) ArrayPool<ContactStatus>.Shared.Return(status);
             if (worldPoints != null) ArrayPool<FixedArray4<Vector2>>.Shared.Return(worldPoints);

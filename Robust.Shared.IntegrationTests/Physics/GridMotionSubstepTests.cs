@@ -41,6 +41,86 @@ public sealed class GridMotionSubstepTests(bool reuseCandidates)
     }
 
     [Test]
+    public void ParallelSweepsPreserveSeedOrderAcrossMapsAndBodyChanges()
+    {
+        var sim = NewSimulation().InitializeInstance();
+        var entities = sim.Resolve<IEntityManager>();
+        var cfg = sim.Resolve<IConfigurationManager>();
+        var physics = entities.System<SharedPhysicsSystem>();
+        var maps = entities.System<SharedMapSystem>();
+        var transforms = entities.System<SharedTransformSystem>();
+        var map = sim.CreateMap();
+        var otherMap = sim.CreateMap();
+        var ships = new List<EntityUid>();
+        for (var i = 0; i < 400; i++)
+        {
+            var grid = maps.CreateGridEntity(i % 2 == 0 ? map.MapId : otherMap.MapId);
+            maps.SetTile(grid, Vector2i.Zero, new Tile(1));
+            transforms.SetLocalPosition(grid, new Vector2(i / 4 * 20 + i % 4 / 2 * 3, 0));
+            if (i % 4 >= 2)
+            {
+                physics.SetBodyType(grid, BodyType.Static);
+                continue;
+            }
+
+            ships.Add(grid);
+            physics.SetBodyType(grid, BodyType.Dynamic);
+            physics.SetLinearVelocity(grid, new Vector2(100, 0));
+        }
+
+        // Include a map-level projectile that needs bounds from its own fixture.
+        var shot = entities.SpawnEntity(null, new MapCoordinates(new Vector2(-2, .5f), map.MapId));
+        var body = entities.AddComponent<PhysicsComponent>(shot);
+        entities.System<FixtureSystem>().CreateFixture(shot, "body",
+            new Fixture(new PhysShapeCircle(.1f), 1, 1, true), body: body);
+        physics.SetBodyType(shot, BodyType.Dynamic, body: body);
+        physics.SetLinearVelocity(shot, new Vector2(240, 0), body: body);
+
+        var estimate = typeof(SharedPhysicsSystem).GetMethod("EstimateGridMotionSubsteps", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .CreateDelegate<Func<float, bool, int, HashSet<EntityUid>?, int>>(physics);
+        var batches = 0;
+        var thread = Environment.CurrentManagedThreadId;
+        physics.DetailedDiagnostics = true;
+        physics.DiagnosticTiming = (name, _, count) =>
+        {
+            Assert.That(Environment.CurrentManagedThreadId, Is.EqualTo(thread));
+            if (name == "counter.physics.substeps.parallel_batches")
+                batches = count;
+        };
+
+        void Compare(bool expectShot)
+        {
+            cfg.SetCVar(CVars.ThreadParallelCount, 1);
+            var expected = new HashSet<EntityUid>();
+            batches = 0;
+            var steps = estimate(1f / 30, false, 1, expected);
+            Assert.That(batches, Is.Zero);
+            Assert.That(steps, Is.GreaterThan(1));
+            Assert.That(expected.Contains(shot), Is.EqualTo(expectShot));
+            var initial = estimate(1f / 30, false, 1, null);
+
+            foreach (var threads in new[] { 2, 6, 12 })
+            {
+                cfg.SetCVar(CVars.ThreadParallelCount, threads);
+                batches = 0;
+                Assert.That(estimate(1f / 30, false, 1, null), Is.EqualTo(initial));
+                Assert.That(batches, Is.GreaterThan(1));
+                batches = 0;
+                var actual = new HashSet<EntityUid>();
+                Assert.That(estimate(1f / 30, false, 1, actual), Is.EqualTo(steps));
+                Assert.That(batches, Is.GreaterThan(1));
+                Assert.That(new List<EntityUid>(actual), Is.EqualTo(new List<EntityUid>(expected)));
+            }
+        }
+
+        Compare(true);
+        entities.DeleteEntity(shot);
+        for (var i = 0; i < ships.Count; i += 3)
+            physics.SetCanCollide(ships[i], false);
+        Compare(false);
+    }
+
+    [Test]
     public void ReusedCandidatesMatchReferenceAcrossLifecycleChanges()
     {
         var sim = NewSimulation().InitializeInstance();
@@ -152,6 +232,64 @@ public sealed class GridMotionSubstepTests(bool reuseCandidates)
             foreach (var grid in Grids)
                 _physics.SetLinearVelocity(grid, Vector2.Zero);
         }
+    }
+
+    [Test]
+    public void CarriedLeafFollowsReparentingAndCollisionChangesAcrossLocalSteps()
+    {
+        var sim = NewSimulation().InitializeInstance();
+        var entities = sim.Resolve<IEntityManager>();
+        var cfg = sim.Resolve<IConfigurationManager>();
+        cfg.SetCVar(CVars.NetTickrate, 30);
+        cfg.SetCVar(CVars.TargetMinimumTickrate, 30);
+        cfg.SetCVar(CVars.LocalGridSubsteps, true);
+        var maps = entities.System<SharedMapSystem>();
+        var physics = entities.System<SharedPhysicsSystem>();
+        var transforms = entities.System<SharedTransformSystem>();
+        var map = sim.CreateMap();
+        var ship = maps.CreateGridEntity(map.MapId);
+        var obstacle = maps.CreateGridEntity(map.MapId);
+        maps.SetTile(ship, Vector2i.Zero, new Tile(1));
+        maps.SetTile(obstacle, Vector2i.Zero, new Tile(1));
+        transforms.SetLocalPosition(obstacle, new Vector2(-1.35f, 0));
+        physics.SetBodyType(ship, BodyType.Dynamic);
+
+        // The intermediate transform has no physics. Its static descendant moves with the ship.
+        var parent = entities.SpawnEntity(null, new EntityCoordinates(ship.Owner, new Vector2(.5f)));
+        var leaf = entities.SpawnEntity(null, new EntityCoordinates(parent, Vector2.Zero));
+        var body = entities.AddComponent<PhysicsComponent>(leaf);
+        entities.System<FixtureSystem>().CreateFixture(leaf, "leaf",
+            new Fixture(new PhysShapeCircle(.1f), 1, 1, false), body: body);
+        physics.SetCanCollide(leaf, true, body: body);
+        var sizes = new List<int>();
+        physics.DiagnosticTiming = (name, _, count) =>
+        {
+            if (name == "physics.local_build_scope")
+                sizes.Add(count);
+        };
+        void Step()
+        {
+            transforms.SetLocalPosition(ship, Vector2.Zero);
+            physics.SetLinearVelocity(ship, new Vector2(0, 24));
+            physics.Update(1f / 30);
+        }
+
+        try
+        {
+            Step();
+            transforms.SetCoordinates(parent, new EntityCoordinates(map.Uid, new Vector2(500)));
+            Step();
+            transforms.SetCoordinates(parent, new EntityCoordinates(ship.Owner, new Vector2(.5f)));
+            Step();
+            physics.SetCanCollide(leaf, false, body: body);
+            Step();
+        }
+        finally
+        {
+            physics.DiagnosticTiming = null;
+        }
+
+        Assert.That(sizes, Is.EqualTo(new[] { 2, 1, 2, 1 }));
     }
 
     [TestCase(false)]

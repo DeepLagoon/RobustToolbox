@@ -19,6 +19,62 @@ namespace Robust.UnitTesting.Shared.Physics;
 [TestFixture]
 public sealed class PhysicsReplicationHotfixTests
 {
+    [Test]
+    public void StationarySolverOutputStillAppliesAfterAnEarlierMoveChangesVelocity()
+    {
+        var sim = RobustServerSimulation.NewSimulation().InitializeInstance();
+        var entities = sim.Resolve<IEntityManager>();
+        var physics = entities.System<SharedPhysicsSystem>();
+        var transforms = entities.System<SharedTransformSystem>();
+        var map = sim.CreateMap();
+        var config = sim.Resolve<IConfigurationManager>();
+        config.SetCVar(CVars.NetTickrate, 30);
+        config.SetCVar(CVars.TargetMinimumTickrate, 30);
+
+        Entity<PhysicsComponent> Spawn(Vector2 position)
+        {
+            var uid = entities.SpawnEntity(null, new MapCoordinates(position, map.MapId));
+            var body = entities.AddComponent<PhysicsComponent>(uid);
+            entities.System<FixtureSystem>().CreateFixture(uid, "body",
+                new Fixture(new PhysShapeCircle(.1f), 1, 1, true), body: body);
+            physics.SetBodyType(uid, BodyType.Dynamic, body: body);
+            physics.SetSleepingAllowed(uid, body, false);
+            physics.SetLinearVelocity(uid, Vector2.UnitX, body: body);
+            return (uid, body);
+        }
+
+        var first = Spawn(Vector2.Zero);
+        var second = Spawn(new Vector2(5, 0));
+        EntityUid firstMove = default;
+        void RecordFirst(ref MoveEvent ev)
+        {
+            if (!firstMove.IsValid() && (ev.Sender == first.Owner || ev.Sender == second.Owner))
+                firstMove = ev.Sender;
+        }
+
+        transforms.OnGlobalMoveEvent += RecordFirst;
+        try { physics.Update(1f / 30); }
+        finally { transforms.OnGlobalMoveEvent -= RecordFirst; }
+        Assert.That(firstMove.IsValid(), Is.True);
+        var later = firstMove == first.Owner ? second : first;
+        physics.SetLinearVelocity(later.Owner, Vector2.Zero, body: later.Comp);
+        var position = entities.GetComponent<TransformComponent>(later.Owner).LocalPosition;
+        var changed = false;
+        void ChangeLaterBody(ref MoveEvent ev)
+        {
+            if (ev.Sender == firstMove)
+                changed = physics.SetLinearVelocity(later.Owner, Vector2.UnitY, body: later.Comp);
+        }
+
+        transforms.OnGlobalMoveEvent += ChangeLaterBody;
+        try { physics.Update(1f / 30); }
+        finally { transforms.OnGlobalMoveEvent -= ChangeLaterBody; }
+        Assert.That(changed, Is.True);
+        Assert.That(later.Comp.LinearVelocity, Is.EqualTo(Vector2.Zero));
+        Assert.That(entities.GetComponent<TransformComponent>(later.Owner).LocalPosition, Is.EqualTo(position));
+        Assert.That(later.Comp.Awake, Is.True);
+    }
+
     [TestCase(true)]
     [TestCase(false)]
     public void ReenteringJointEndUsesTheExistingJointInstance(bool missingA)

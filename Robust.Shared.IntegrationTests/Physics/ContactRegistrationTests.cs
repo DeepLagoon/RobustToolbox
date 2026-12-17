@@ -3,8 +3,12 @@ using System.Linq;
 using System.Numerics;
 using System.Threading.Tasks;
 using NUnit.Framework;
+using Robust.Shared;
+using Robust.Shared.Configuration;
 using Robust.Shared.GameObjects;
+using Robust.Shared.IoC;
 using Robust.Shared.Map;
+using Robust.Shared.Maths;
 using Robust.Shared.Network;
 using Robust.Shared.Physics;
 using Robust.Shared.Physics.Collision.Shapes;
@@ -14,6 +18,7 @@ using Robust.Shared.Physics.Dynamics.Contacts;
 using Robust.Shared.Physics.Events;
 using Robust.Shared.Physics.Systems;
 using Robust.Shared.Reflection;
+using Robust.Shared.Threading;
 using Robust.UnitTesting.Server;
 
 namespace Robust.UnitTesting.Shared.Physics;
@@ -21,6 +26,171 @@ namespace Robust.UnitTesting.Shared.Physics;
 [TestFixture]
 public sealed class ContactRegistrationTests : RobustIntegrationTest
 {
+    [TestCase(80, false)]
+    [TestCase(80, true)]
+    [TestCase(4, false)]
+    public void LocalSubstepsKeepContactOrderAndIncludeAppendsDuringFiltering(int outside, bool append)
+    {
+        var sim = RobustServerSimulation.NewSimulation()
+            .RegisterEntitySystems(factory => factory.LoadExtraSystemType<ContactFilterCallback>())
+            .InitializeInstance();
+        var entities = sim.Resolve<IEntityManager>();
+        var cfg = sim.Resolve<IConfigurationManager>();
+        cfg.SetCVar(CVars.NetTickrate, 30);
+        cfg.SetCVar(CVars.TargetMinimumTickrate, 30);
+        cfg.SetCVar(CVars.LocalGridSubsteps, true);
+        var map = sim.CreateMap();
+        var maps = entities.System<SharedMapSystem>();
+        var physics = entities.System<SharedPhysicsSystem>();
+        var callback = entities.System<ContactFilterCallback>();
+        var ship = maps.CreateGridEntity(map.MapId);
+        var other = maps.CreateGridEntity(map.MapId);
+        for (var x = 0; x < 8; x++)
+            maps.SetTile(ship, new Vector2i(x, 0), new Tile(1));
+        maps.SetTile(other, Vector2i.Zero, new Tile(1));
+        entities.System<SharedTransformSystem>().SetLocalPosition(other, new Vector2(-1.35f, 0));
+        physics.SetBodyType(ship, BodyType.Dynamic);
+        physics.SetLinearVelocity(ship, new Vector2(0, 24));
+
+        // Vary the size of the outside pass to exercise both sparse and full traversal.
+        for (var i = 0; i < outside; i++)
+        {
+            var pos = new Vector2(100 + 3 * i, 0);
+            Spawn(entities, map.Uid, new PhysShapeCircle(.2f), BodyType.Dynamic, pos);
+            Spawn(entities, map.Uid, new PhysShapeCircle(.2f), BodyType.Static, pos);
+        }
+
+        var cargo = new[] { 1, 3, 5 }.Select(x =>
+            Spawn(entities, ship.Owner, new PhysShapeCircle(.2f), BodyType.Dynamic, new Vector2(x, .5f))).ToArray();
+        var expected = new List<EntityUid>();
+        // Register in an order different from both forward and reverse hierarchy traversal.
+        foreach (var i in new[] { 1, 2, 0 })
+        {
+            var anchor = Spawn(entities, ship.Owner, new PhysShapeCircle(.2f), BodyType.Static, new Vector2(1 + i * 2, .5f));
+            physics.AddPair("body", "body", cargo[i].Fixture.Proxies[0], anchor.Fixture.Proxies[0]);
+            expected.Add(cargo[i].Uid);
+        }
+
+        var scopeSize = 0;
+        var firstPass = false;
+        var visited = 0;
+        physics.DetailedDiagnostics = true;
+        physics.DiagnosticTiming = (name, _, count) =>
+        {
+            if (name == "counter.contacts.filter.visited" && !firstPass)
+                visited = count;
+            else if (name == "physics.local_build_scope")
+            {
+                scopeSize = count;
+                if (!append)
+                    return;
+
+                cargo[1].Body.Contacts.Single().Flags |= ContactFlags.Filter;
+                callback.OnFilter = () =>
+                {
+                    var late = Spawn(entities, ship.Owner, new PhysShapeCircle(.2f), BodyType.Static, new Vector2(1, .5f));
+                    physics.AddPair("body", "body", cargo[0].Fixture.Proxies[0], late.Fixture.Proxies[0]);
+                };
+            }
+            else if (name == "physics.collide" && !firstPass)
+            {
+                firstPass = true;
+                if (append)
+                    expected.Add(cargo[0].Uid);
+                Assert.That(callback.Started, Is.EqualTo(expected));
+            }
+        };
+        try
+        {
+            physics.Update(1f / 30);
+        }
+        finally
+        {
+            physics.DiagnosticTiming = null;
+            physics.DetailedDiagnostics = false;
+        }
+
+        // The stationary obstacle stays outside. The moving ship carries all six children.
+        Assert.That(scopeSize, Is.EqualTo(7));
+        Assert.That(firstPass, Is.True);
+        Assert.That(callback.Started.Count, Is.EqualTo(outside + expected.Count));
+        if (!append)
+            Assert.That(visited, Is.EqualTo(outside == 80 ? 3 : 7));
+    }
+
+    [Test]
+    public void OutsidePassDiscardsPreparedOverlapsAfterFilterCallback()
+    {
+        IDependencyCollection? dependencies = null;
+        var sim = RobustServerSimulation.NewSimulation().RegisterDependencies(c =>
+        {
+            dependencies = c;
+            c.Register<IParallelManager, ParallelManager>(overwrite: true);
+            c.Register<IParallelManagerInternal, ParallelManager>(overwrite: true);
+        }).RegisterEntitySystems(factory => factory.LoadExtraSystemType<ContactFilterCallback>())
+          .ChangeCVar(cfg =>
+          {
+              dependencies!.Resolve<IParallelManagerInternal>().Initialize();
+              cfg.SetCVar(CVars.ThreadParallelCount, 8);
+              cfg.SetCVar(CVars.NetTickrate, 30);
+              cfg.SetCVar(CVars.TargetMinimumTickrate, 30);
+              cfg.SetCVar(CVars.LocalGridSubsteps, true);
+          }).InitializeInstance();
+
+        var entities = sim.Resolve<IEntityManager>();
+        var physics = entities.System<SharedPhysicsSystem>();
+        var transforms = entities.System<SharedTransformSystem>();
+        var maps = entities.System<SharedMapSystem>();
+        var map = sim.CreateMap();
+        var ship = maps.CreateGridEntity(map.MapId);
+        var wall = maps.CreateGridEntity(map.MapId);
+        maps.SetTile(ship, Vector2i.Zero, new Tile(1));
+        maps.SetTile(wall, Vector2i.Zero, new Tile(1));
+        transforms.SetLocalPosition(wall, new Vector2(-1.35f, 0));
+        physics.SetBodyType(ship, BodyType.Dynamic);
+        physics.SetLinearVelocity(ship, new Vector2(0, 24));
+
+        var order = new List<EntityUid>();
+        var pairs = new List<Contact>();
+        for (var i = 0; i < 1600; i++)
+        {
+            var pos = new Vector2(100 + i * 3, 0);
+            var moving = Spawn(entities, map.Uid, new PhysShapeCircle(.2f), BodyType.Dynamic, pos);
+            var target = Spawn(entities, map.Uid, new PhysShapeCircle(.2f), BodyType.Static, pos);
+            physics.AddPair("body", "body", moving.Fixture.Proxies[0], target.Fixture.Proxies[0]);
+            pairs.Add(moving.Body.Contacts.Single());
+            order.Add(moving.Uid);
+        }
+
+        var callback = entities.System<ContactFilterCallback>();
+        var thread = Environment.CurrentManagedThreadId;
+        var ran = false;
+        var classified = 0;
+        physics.DiagnosticTiming = (name, _, items) =>
+        {
+            if (name == "counter.physics.contacts.parallel_candidates")
+                classified += (int)items;
+
+            if (name != "physics.local_build_scope")
+                return;
+
+            pairs[10].Flags |= ContactFlags.Filter;
+            callback.OnFilter = () =>
+            {
+                ran = true;
+                Assert.That(Environment.CurrentManagedThreadId, Is.EqualTo(thread));
+                // This was an overlapping pair at the time of the parallel pass.
+                transforms.SetLocalPosition(order[^1], new Vector2(100, 100));
+            };
+        };
+
+        physics.Update(1f / 30);
+        Assert.That(classified, Is.GreaterThanOrEqualTo(1600));
+        Assert.That(ran, Is.True);
+        Assert.That(entities.GetComponent<PhysicsComponent>(order[^1]).ContactCount, Is.Zero);
+        Assert.That(callback.Started, Is.EqualTo(order.Take(order.Count - 1)));
+    }
+
     [Test]
     public void FilterCallbackCanGrowTheContactPassBeyondItsInitialBuffer()
     {
@@ -242,7 +412,20 @@ public sealed class ContactRegistrationTests : RobustIntegrationTest
     public sealed class ContactFilterCallback : EntitySystem
     {
         public Action? OnFilter;
-        public override void Initialize() => SubscribeLocalEvent<PhysicsComponent, PreventCollideEvent>(Filter);
+        public readonly List<EntityUid> Started = new();
+
+        public override void Initialize()
+        {
+            SubscribeLocalEvent<PhysicsComponent, PreventCollideEvent>(Filter);
+            SubscribeLocalEvent<PhysicsComponent, StartCollideEvent>(OnStart);
+        }
+
+        private void OnStart(EntityUid uid, PhysicsComponent body, ref StartCollideEvent args)
+        {
+            if (body.BodyType == BodyType.Dynamic)
+                Started.Add(uid);
+        }
+
         private void Filter(EntityUid uid, PhysicsComponent body, ref PreventCollideEvent args)
         {
             var callback = OnFilter;

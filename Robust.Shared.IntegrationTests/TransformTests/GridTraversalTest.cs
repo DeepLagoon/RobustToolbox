@@ -11,6 +11,41 @@ namespace Robust.UnitTesting.Shared.TransformTests;
 internal sealed class GridTraversalTest : RobustIntegrationTest
 {
     [Test]
+    public async Task RotatedGridTraversalUsesTheCurrentPoseAndTile()
+    {
+        using var server = StartServer();
+        await server.WaitIdleAsync();
+        var entities = server.ResolveDependency<IEntityManager>();
+        var maps = entities.System<SharedMapSystem>();
+        var transforms = entities.System<SharedTransformSystem>();
+        await server.WaitAssertion(() =>
+        {
+            var map = maps.CreateMap(out var mapId);
+            var grid = maps.CreateGridEntity(mapId);
+            maps.SetTile(grid, Vector2i.Zero, new Tile(1));
+            maps.SetTile(grid, new Vector2i(1, 0), new Tile(1));
+            var parent = entities.GetComponent<TransformComponent>(grid);
+            var uid = entities.SpawnEntity(null, new EntityCoordinates(grid, .5f, .5f));
+            var body = entities.GetComponent<TransformComponent>(uid);
+
+            foreach (var angle in new[] { 37, -71, 179 })
+            {
+                transforms.SetLocalPositionRotation(grid, new Vector2(50, angle), Angle.FromDegrees(angle), parent);
+                var target = new Vector2(1.5f, .5f);
+                var point = Vector2.Transform(target, parent.LocalMatrix);
+                Assert.That(maps.CanStayOnGrid(map, grid, point, parent), Is.True);
+                transforms.SetLocalPosition(uid, target);
+                Assert.That(body.ParentUid, Is.EqualTo(grid.Owner));
+                transforms.SetLocalPosition(uid, new Vector2(.5f, .5f));
+            }
+
+            maps.SetTile(grid, new Vector2i(1, 0), new Tile(0));
+            transforms.SetLocalPosition(uid, new Vector2(1.5f, .5f));
+            Assert.That(body.ParentUid, Is.EqualTo(map));
+        });
+    }
+
+    [Test]
     public async Task GridIsolationChangesWhenAnotherGridMovesOrATileDisappears()
     {
         using var server = StartServer();

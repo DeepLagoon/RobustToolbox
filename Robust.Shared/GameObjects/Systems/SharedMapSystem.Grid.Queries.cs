@@ -34,7 +34,7 @@ public abstract partial class SharedMapSystem
 
     // A grid-local move only needs a tile lookup if no other grid can be found by
     // the full point query. Grid tree changes invalidate the isolation result.
-    internal bool CanStayOnGrid(EntityUid map, EntityUid uid, Vector2 mapPosition)
+    internal bool CanStayOnGrid(EntityUid map, EntityUid uid, Vector2 mapPosition, TransformComponent? gridTransform = null)
     {
         if (!_gridTreeQuery.TryGetComponent(map, out var tree) ||
             !_gridQuery.TryGetComponent(uid, out var grid) || grid.MapProxy == DynamicTree.Proxy.Free ||
@@ -62,7 +62,12 @@ public abstract partial class SharedMapSystem
         if (!grid.TraversalIsolated || !bounds.Contains(mapPosition))
             return false;
 
-        return HasGridTileAt(grid, Vector2.Transform(mapPosition, _transform.GetInvWorldMatrix(uid)));
+        // A direct child of the map has identical local and world poses. Reading
+        // LocalMatrix for the forward transform has already built its inverse.
+        var inverse = gridTransform != null && gridTransform.ParentUid == gridTransform.MapUid
+            ? gridTransform.InvLocalMatrix
+            : _transform.GetInvWorldMatrix(uid);
+        return HasGridTileAt(grid, Vector2.Transform(mapPosition, inverse));
     }
 
     private static bool HasGridTileAt(MapGridComponent grid, Vector2 localPosition)

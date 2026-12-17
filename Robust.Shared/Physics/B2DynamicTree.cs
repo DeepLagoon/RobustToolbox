@@ -385,6 +385,15 @@ namespace Robust.Shared.Physics
             --NodeCount;
         }
 
+        // Tree bounds are finite. Native min/max can differ on signed zero, which
+        // does not affect cost comparisons. Keep the scalar perimeter's addition order.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static float InsertionPerimeter(in Box2 a, in Box2 b)
+        {
+            var size = Vector2.MaxNative(a.TopRight, b.TopRight) - Vector2.MinNative(a.BottomLeft, b.BottomLeft);
+            return 2f * (size.X + size.Y);
+        }
+
         // Greedy algorithm for sibling selection using the SAH
         // We have three nodes A-(B,C) and want to add a leaf D, there are three choices.
         // 1: make a new parent for A and D : E-(A-(B,C), D)
@@ -416,7 +425,7 @@ namespace Robust.Shared.Physics
             float areaBase = Box2.Perimeter(rootBox);
 
             // Area of inflated node
-            float directCost = Box2.UnionPerimeter(rootBox, boxD);
+            float directCost = InsertionPerimeter(rootBox, boxD);
             float inheritedCost = 0.0f;
 
             Proxy bestSibling = rootIndex;
@@ -449,7 +458,7 @@ namespace Robust.Shared.Physics
                 // Cost of descending into child 1
                 float lowerCost1 = float.MaxValue;
                 var box1 = nodes[child1].Aabb;
-                float directCost1 = Box2.UnionPerimeter(box1, boxD);
+                float directCost1 = InsertionPerimeter(box1, boxD);
                 float area1 = 0.0f;
                 if (leaf1)
                 {
@@ -476,7 +485,7 @@ namespace Robust.Shared.Physics
                 // Cost of descending into child 2
                 float lowerCost2 = float.MaxValue;
                 var box2 = nodes[child2].Aabb;
-                float directCost2 = Box2.UnionPerimeter(box2, boxD);
+                float directCost2 = InsertionPerimeter(box2, boxD);
                 float area2 = 0.0f;
                 if (leaf2)
                 {

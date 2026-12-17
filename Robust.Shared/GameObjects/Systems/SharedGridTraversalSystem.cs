@@ -92,12 +92,13 @@ public sealed partial class SharedGridTraversalSystem : EntitySystem
         DebugTools.Assert(!HasComp<MapGridComponent>(entity));
         DebugTools.Assert(!HasComp<MapComponent>(entity));
 
-        var mapPos = xform.ParentUid == xform.MapUid
+        var parent = xform.ParentUid == xform.MapUid ? null : Transform(xform.ParentUid);
+        var mapPos = parent == null
             ? xform.LocalPosition
-            : Vector2.Transform(xform.LocalPosition, Transform(xform.ParentUid).LocalMatrix);
+            : Vector2.Transform(xform.LocalPosition, parent.LocalMatrix);
 
         if (xform.GridUid is { } currentGrid && currentGrid == xform.ParentUid &&
-            _mapSystem.CanStayOnGrid(map, currentGrid, mapPos))
+            _mapSystem.CanStayOnGrid(map, currentGrid, mapPos, parent))
             return;
 
         // Change parent if necessary

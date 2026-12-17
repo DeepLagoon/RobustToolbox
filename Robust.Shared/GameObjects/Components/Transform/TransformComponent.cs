@@ -62,6 +62,9 @@ namespace Robust.Shared.GameObjects
         [ViewVariables]
         internal BroadphaseData? Broadphase;
 
+        // Maintained by EntityEventBus when the set of local MoveEvent listeners changes.
+        internal bool SoleMoveListener;
+
         internal bool MatricesDirty = true;
         private Matrix3x2 _localMatrix = Matrix3x2.Identity;
         private Matrix3x2 _invLocalMatrix = Matrix3x2.Identity;

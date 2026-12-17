@@ -73,13 +73,11 @@ public abstract partial class SharedPhysicsSystem
             return;
 
         var a = contact.XformA!;
-        var b = contact.XformB!;
-        if (a.GridUid is not { } grid || b.GridUid != grid || a.ParentUid != grid || b.ParentUid != grid ||
-            a.Broadphase?.Uid != grid || b.Broadphase?.Uid != grid ||
-            !_gridQuery.TryComp(grid, out var gridComp) || gridComp.LifeStage >= ComponentLifeStage.Stopping ||
-            a.MapUid == null || a.MapUid != b.MapUid)
+        if (a.GridUid is not { } grid)
             return;
 
+        // Resting cargo on dynamic shuttles reaches this check every substep.
+        // Reject the carrier before looking up its grid and checking both hierarchies.
         // Map-grids without a rigid body are intrinsically stationary (planet terrain).
         // A non-map grid must explicitly be a static body; zero speed alone is insufficient.
         if (PhysicsQuery.TryComp(grid, out var gridBody))
@@ -88,6 +86,13 @@ public abstract partial class SharedPhysicsSystem
                 return;
         }
         else if (!MapQuery.HasComp(grid))
+            return;
+
+        var b = contact.XformB!;
+        if (b.GridUid != grid || a.ParentUid != grid || b.ParentUid != grid ||
+            a.Broadphase?.Uid != grid || b.Broadphase?.Uid != grid ||
+            !_gridQuery.TryComp(grid, out var gridComp) || gridComp.LifeStage >= ComponentLifeStage.Stopping ||
+            a.MapUid == null || a.MapUid != b.MapUid)
             return;
 
         if (!CanSuspendContactBody(contact.EntityA, contact.BodyA!) ||
@@ -178,12 +183,16 @@ public abstract partial class SharedPhysicsSystem
         ReactivateDormantContact(contact);
     }
 
+    // Appends (including reactivation) assign the same order as the global contact list.
+    private ulong _activeContactRevision;
+
     private void AddActiveContact(Contact contact)
     {
         DebugTools.Assert(contact.MapNode.List == null && contact.DormantGrid == null);
         if (_activeContacts.Last?.Value is { } previous)
             previous.NextActiveContact = contact;
         contact.NextActiveContact = null;
+        contact.ActiveOrder = ++_activeContactRevision;
         _activeContacts.AddLast(contact.MapNode);
     }
 
@@ -193,6 +202,7 @@ public abstract partial class SharedPhysicsSystem
         if (contact.MapNode.Previous?.Value is { } previous)
             previous.NextActiveContact = contact.NextActiveContact;
         contact.NextActiveContact = null;
+        _activeContactRevision++;
         _activeContacts.Remove(contact.MapNode);
     }
 

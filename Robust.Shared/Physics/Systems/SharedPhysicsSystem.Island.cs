@@ -1367,6 +1367,12 @@ public abstract partial class SharedPhysicsSystem
 
             var linVelocity = linearVelocities[offset + i];
             var angVelocity = angularVelocities[offset + i];
+            // Earlier move events may have changed a later body's velocity or put it to sleep.
+            // Only skip unchanged, awake bodies with no solver displacement.
+            if (position == Vector2.Zero && angle == 0f && linVelocity == Vector2.Zero && angVelocity == 0f &&
+                body.LinearVelocity == Vector2.Zero && body.AngularVelocity == 0f && body.Awake && body.CanCollide)
+                continue;
+
             var validLinear = !float.IsNaN(linVelocity.X) && !float.IsNaN(linVelocity.Y);
             var validAngular = !float.IsNaN(angVelocity);
             bool linearChanged;

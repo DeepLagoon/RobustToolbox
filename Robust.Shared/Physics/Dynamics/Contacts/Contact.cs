@@ -60,6 +60,7 @@ namespace Robust.Shared.Physics.Dynamics.Contacts
 
         // Mirrors MapNode.Next for the hot validation loop, which already has the contact in hand.
         internal Contact? NextActiveContact;
+        internal ulong ActiveOrder;
 
         // MapNode belongs to this grid's dormant list instead of the active world list.
         // Body/fixture links and the last manifold remain intact while both bodies sleep.

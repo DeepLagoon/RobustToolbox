@@ -133,6 +133,23 @@ public sealed class StaticGridContactSleepTests
     }
 
     [Test]
+    public void RestingCargoRechecksTheCarrierWhenItBecomesStaticAgain()
+    {
+        var scene = new Scene();
+        scene.Physics.SetBodyType(scene.Grid, BodyType.Dynamic);
+        scene.Sleep(expectDormant: false);
+        var contact = scene.Contact;
+        Assert.That(scene.Physics.ActiveContactCount, Is.EqualTo(1));
+        Assert.That(scene.Physics.DormantGridContactCount, Is.Zero);
+
+        scene.Physics.SetBodyType(scene.Grid, BodyType.Static);
+        scene.Physics.CollideContacts();
+        Assert.That(scene.Contact, Is.SameAs(contact));
+        Assert.That(scene.Physics.DormantGridContactCount, Is.EqualTo(1));
+        Assert.That(scene.A.Body.Awake, Is.False);
+    }
+
+    [Test]
     public void MovingAStaticGridCanSleepAgainWithoutWakingCargo()
     {
         var scene = new Scene();

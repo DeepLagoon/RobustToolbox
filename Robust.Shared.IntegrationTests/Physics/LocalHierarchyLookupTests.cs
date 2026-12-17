@@ -15,6 +15,42 @@ namespace Robust.UnitTesting.Shared.Physics;
 [TestFixture]
 public sealed class LocalHierarchyLookupTests
 {
+    [Test]
+    public void MovingFixtureUsesCurrentParentCoordinates()
+    {
+        var sim = RobustServerSimulation.NewSimulation().InitializeInstance();
+        var em = sim.Resolve<IEntityManager>();
+        var transforms = em.System<SharedTransformSystem>();
+        var lookup = em.System<EntityLookupSystem>();
+        var (map, _) = sim.CreateMap();
+        var broadphase = em.GetComponent<BroadphaseComponent>(map);
+        var ent = em.SpawnEntity(null, new EntityCoordinates(map, Vector2.Zero));
+        var body = em.AddComponent<PhysicsComponent>(ent);
+        var fixture = new Fixture(new PhysShapeCircle(.2f), 1, 1, true);
+        em.System<FixtureSystem>().CreateFixture(ent, "test", fixture, body: body);
+        em.System<SharedPhysicsSystem>().SetCanCollide(ent, true, body: body);
+        var parent = em.SpawnEntity(null, new EntityCoordinates(map, new Vector2(4, 5)));
+        transforms.SetLocalRotation(parent, Math.PI / 2);
+
+        transforms.SetLocalPosition(ent, new Vector2(1, 2));
+        Check(new Vector2(1, 2));
+        transforms.SetCoordinates(ent, new EntityCoordinates(parent, Vector2.UnitX));
+        Check(new Vector2(4, 6));
+        transforms.SetLocalPosition(ent, Vector2.UnitY);
+        Check(new Vector2(3, 5));
+        transforms.SetCoordinates(ent, new EntityCoordinates(map, new Vector2(2, 3)));
+        Check(new Vector2(2, 3));
+
+        void Check(Vector2 expected)
+        {
+            Assert.That(Vector2.Distance(fixture.Proxies.Single().AABB.Center, expected), Is.LessThan(.0001f));
+            lookup.UpdateEntityTree(ent);
+            var proxy = fixture.Proxies.Single();
+            Assert.That(Vector2.Distance(proxy.AABB.Center, expected), Is.LessThan(.0001f));
+            Assert.That(broadphase.StaticTree.GetProxy(proxy.ProxyId), Is.SameAs(proxy));
+        }
+    }
+
     [TestCase(0f)]
     [TestCase(1000000f)]
     public void NestedFixturesStayInGridCoordinatesAcrossMovesAndReparenting(float distance)

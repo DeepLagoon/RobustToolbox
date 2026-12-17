@@ -2,6 +2,7 @@ using System.Numerics;
 using NUnit.Framework;
 using Robust.Shared.GameObjects;
 using Robust.Shared.Map;
+using Robust.Shared.Maths;
 using Robust.Shared.Physics;
 using Robust.Shared.Physics.Collision.Shapes;
 using Robust.Shared.Physics.Components;
@@ -38,6 +39,40 @@ internal sealed class Fixtures_Test
         Assert.That(body.Mass, Is.EqualTo(10f));
 
         mapSystem.DeleteMap(map);
+    }
+
+    [Test]
+    public void MoveEventSeesReplacementFixturesImmediately()
+    {
+        var (sim, uid, old, oldProxy, _, mapId, fixtures, lookup, broadphase) = SetupQueuedProxy();
+        var em = sim.Resolve<IEntityManager>();
+        var transforms = em.System<SharedTransformSystem>();
+        transforms.SetLocalPosition(uid, Vector2.UnitX);
+
+        em.RemoveComponent<FixturesComponent>(uid);
+        AssertProxyReleased(sim, old, oldProxy);
+
+        em.AddComponent<FixturesComponent>(uid);
+        var fixture = new Fixture(new PhysShapeCircle(.2f, new Vector2(.5f, 0)), 1, 1, true);
+        fixtures.CreateFixture(uid, FixtureId, fixture);
+        var physics = em.System<SharedPhysicsSystem>();
+        physics.SetCanCollide(uid, true);
+        var center = new Vector2(6, 4.5f);
+        var observed = 0;
+        transforms.OnGlobalMoveEvent += (ref MoveEvent ev) =>
+        {
+            if (ev.Sender != uid)
+                return;
+
+            observed++;
+            var proxy = fixture.Proxies.Single();
+            Assert.That(Vector2.Distance(proxy.AABB.Center, center), Is.LessThan(.0001f));
+            Assert.That(broadphase.StaticTree.GetProxy(proxy.ProxyId), Is.SameAs(proxy));
+            Assert.That(physics.MoveBuffer, Does.Contain(proxy));
+            Assert.That(lookup.GetEntitiesIntersecting(mapId, Box2.CenteredAround(center, Vector2.One)), Does.Contain(uid));
+        };
+        transforms.SetLocalPositionRotation(uid, new Vector2(6, 4), new Angle(Math.PI / 2));
+        Assert.That(observed, Is.EqualTo(1));
     }
 
     [Test]

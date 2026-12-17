@@ -273,7 +273,7 @@ public sealed partial class EntityLookupSystem : EntitySystem
         }
 
         DebugTools.Assert(xform.Broadphase is not {} x || x.Uid == broadphase.Owner && !x.CanCollide);
-        AddOrUpdateEntityTree(
+        AddOrUpdateEntityTreeDown(
             broadphase.Owner,
             broadphase.Comp2,
             broadphase.Comp1,
@@ -757,12 +757,10 @@ public sealed partial class EntityLookupSystem : EntitySystem
         if (newBroadphase == null)
             return;
 
-        var newBroadphaseXform = _xformQuery.GetComponent(newBroadphase.Owner);
-
-        AddOrUpdateEntityTree(
+        AddOrUpdateEntityTreeDown(
             newBroadphase.Owner,
             newBroadphase,
-            newBroadphaseXform,
+            null,
             uid,
             xform);
     }
@@ -776,7 +774,7 @@ public sealed partial class EntityLookupSystem : EntitySystem
             AddOrUpdateEntityTreeDown(
                 broadphase.Owner,
                 broadphase,
-                _xformQuery.GetComponent(broadphase.Owner),
+                null,
                 uid,
                 xform,
                 recursive);
@@ -793,41 +791,13 @@ public sealed partial class EntityLookupSystem : EntitySystem
         if (!TryGetCurrentBroadphase(xform, out var broadphase))
             return;
 
-        AddOrUpdateEntityTree(broadphase.Owner, broadphase, uid, xform);
-    }
-
-    private void AddOrUpdateEntityTree(EntityUid broadUid,
-        BroadphaseComponent broadphase,
-        EntityUid uid,
-        TransformComponent xform,
-        bool recursive = true)
-    {
-        var broadphaseXform = _xformQuery.GetComponent(broadphase.Owner);
-
-        AddOrUpdateEntityTree(
-            broadUid,
-            broadphase,
-            broadphaseXform,
-            uid,
-            xform,
-            recursive);
-    }
-
-    private void AddOrUpdateEntityTree(
-        EntityUid broadUid,
-        BroadphaseComponent broadphase,
-        TransformComponent broadphaseXform,
-        EntityUid uid,
-        TransformComponent xform,
-        bool recursive = true)
-    {
-        AddOrUpdateEntityTreeDown(broadUid, broadphase, broadphaseXform, uid, xform, recursive);
+        AddOrUpdateEntityTreeDown(broadphase.Owner, broadphase, null, uid, xform);
     }
 
     private void AddOrUpdateEntityTreeDown(
         EntityUid broadUid,
         BroadphaseComponent broadphase,
-        TransformComponent broadphaseXform,
+        TransformComponent? broadphaseXform,
         EntityUid uid,
         TransformComponent xform,
         bool recursive = true)
@@ -857,7 +827,7 @@ public sealed partial class EntityLookupSystem : EntitySystem
         AddOrUpdateEntityTreeDown(
             broadUid,
             broadphase,
-            broadphaseXform,
+            broadphaseXform ?? _xformQuery.GetComponent(broadUid),
             uid,
             xform,
             worldPos,

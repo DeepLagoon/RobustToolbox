@@ -62,6 +62,34 @@ namespace Robust.Shared.Tests.Physics
         }
 
         [Test]
+        public void ReinsertionKeepsScalarCostTieBreakingAndQueryOrder()
+        {
+            var tree = new B2DynamicTree<int>();
+            var left = Box2.UnitCentered.Translated(new Vector2(-2, 0));
+            var right = Box2.UnitCentered.Translated(new Vector2(2, 0));
+            tree.CreateProxy(left, uint.MaxValue, 0);
+            tree.CreateProxy(right, uint.MaxValue, 1);
+            // Start on the left to avoid rotating the root on a tie during initial insertion.
+            var moving = tree.CreateProxy(left, uint.MaxValue, 2);
+
+            // The new box stays within the root. Equal costs must prefer the first child.
+            foreach (var x in new[] { -1f, 0f, 1f, MathF.BitIncrement(.5f) - .5f, -.000001f })
+            {
+                var bounds = Box2.UnitCentered.Translated(new Vector2(x, 0));
+                var preferLeft = Box2.UnionPerimeter(left, bounds) <= Box2.UnionPerimeter(right, bounds);
+                tree.MoveProxy(moving, bounds);
+
+                var order = new List<int>();
+                tree.Query(proxy =>
+                {
+                    order.Add(tree.GetUserData(proxy));
+                    return true;
+                }, left.Union(right));
+                Assert.That(order, Is.EqualTo(preferLeft ? new[] { 1, 2, 0 } : new[] { 2, 1, 0 }));
+            }
+        }
+
+        [Test]
         public void MoveProxyPreservesBoundsAndCategoryMasks()
         {
             var tree = new B2DynamicTree<int>();

@@ -375,6 +375,16 @@ namespace Robust.Shared.GameObjects
                 .ToArray();
 
             CalcOrdering();
+
+            // The common case is a single unordered transform listener on an otherwise ordinary entity.
+            var transform = CompIdx.Index<TransformComponent>().Value;
+            if (_eventData.TryGetValue(typeof(MoveEvent), out var move) && !move.IsOrdered &&
+                transform < _eventSubs.Length && _eventSubs[transform] is { } subs &&
+                subs.TryGetValue(typeof(MoveEvent), out var listener))
+            {
+                _moveEventId = move.Id;
+                _transformMoveHandler = listener.Handler;
+            }
         }
 
         public void OnComponentRemoved(in RemovedComponentEventArgs e)
@@ -422,6 +432,23 @@ namespace Robust.Shared.GameObjects
             RegisterCommon(eventType, reg.Ordering, out var data);
             reg.EventId = data.Id;
             _eventSubsInv.GetOrNew(eventType).Add(compType);
+        }
+
+        private int _moveEventId = -1;
+        private DirectedEventHandler? _transformMoveHandler;
+
+        internal void RaiseMoveEvent(EntityUid uid, TransformComponent transform, ref MoveEvent ev)
+        {
+            // The caller supplies the transform itself. Only bypass the directed table for
+            // an unordered, single listener. Nested moves see any subscription changes.
+            if (transform.SoleMoveListener && !transform.Deleted && _transformMoveHandler != null &&
+                ev.Sender == uid && ReferenceEquals(ev.Component, transform))
+            {
+                _transformMoveHandler(ev.Sender, transform, ref Unsafe.As<MoveEvent, Unit>(ref ev));
+                return;
+            }
+
+            RaiseLocalEvent(ev.Sender, ref ev);
         }
 
         private void EntAddEntity(EntityUid euid)
@@ -502,6 +529,14 @@ namespace Robust.Shared.GameObjects
                 // Assign new list entry to EventIndices dictionary.
                 indices.Start = entryIdx;
                 indices.Count++;
+                if (subscription.EventId == _moveEventId)
+                {
+                    if (component is TransformComponent transform)
+                        transform.SoleMoveListener = indices.Count == 1;
+                    else if (indices.Count == 2 &&
+                             eventTable.ComponentLists[entry.Next].ComponentInstance is TransformComponent previous)
+                        previous.SoleMoveListener = false;
+                }
                 if (indices.Count > MaxEventLinkedListSize)
                     throw new NotSupportedException($"Exceeded maximum event linked list size. Need to implement stackalloc fallback.");
             }
@@ -576,7 +611,13 @@ namespace Robust.Shared.GameObjects
                     // Rewrite previous index to point to next in chain.
                     updateNext = entry.Next;
                     indices.Count--;
+                    if (subscription.EventId == _moveEventId && indices.Count == 1 &&
+                        eventTable.ComponentLists[indices.Start].ComponentInstance is TransformComponent transform)
+                        transform.SoleMoveListener = true;
                 }
+
+                if (subscription.EventId == _moveEventId && entry.ComponentInstance is TransformComponent removed)
+                    removed.SoleMoveListener = false;
 
                 // Push entry back onto free list.
                 entry.ComponentInstance = null!;
@@ -740,6 +781,8 @@ namespace Robust.Shared.GameObjects
 
         public void ClearSubscriptions()
         {
+            _moveEventId = -1;
+            _transformMoveHandler = null;
             _prototypeEventCapacities.Clear();
             _subscriptionLock = false;
             _eventDataUnfrozen.Clear();
@@ -761,6 +804,8 @@ namespace Robust.Shared.GameObjects
         public void Dispose()
         {
             _comFac.ComponentsAdded -= ComFacOnComponentsAdded;
+
+            _transformMoveHandler = null;
 
             // punishment for use-after-free
             _entMan = null!;

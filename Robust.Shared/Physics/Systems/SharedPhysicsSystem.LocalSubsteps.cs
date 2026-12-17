@@ -18,7 +18,8 @@ public abstract partial class SharedPhysicsSystem
     private readonly HashSet<EntityUid> _joiningStepBodies = new();
     private readonly HashSet<EntityUid> _localStepParentChanges = new();
     private readonly HashSet<EntityUid> _localStepNeighbors = new();
-    private readonly List<EntityUid> _localStepQueue = new();
+    // This queue is consumed synchronously, before any contact or solver callbacks.
+    private readonly List<(EntityUid Uid, PhysicsComponent Body, TransformComponent? Xform)> _localStepQueue = new();
     private readonly HashSet<EntityUid> _localStepHierarchy = new();
     private readonly HashSet<EntityUid> _localStepAncestors = new();
     private readonly Stack<EntityUid> _localStepChildren = new();
@@ -252,7 +253,7 @@ public abstract partial class SharedPhysicsSystem
             if (!PhysicsQuery.TryComp(uid, out var body) || !XformQuery.TryComp(uid, out var xform))
                 continue;
 
-            AddStepBody(_localStepBodies, uid);
+            AddStepBody(_localStepBodies, uid, body: body, xform: xform);
             var bounds = _gridQuery.TryComp(uid, out var grid)
                 ? GridWorldBounds(grid, xform)
                 : GetWorldAABB(uid, body: body, xform: xform);
@@ -303,13 +304,18 @@ public abstract partial class SharedPhysicsSystem
         _localStepHierarchy.Clear();
         _localStepAncestors.Clear();
         for (var i = 0; i < _localStepQueue.Count; i++)
-            AddStepConnections(scope, _localStepQueue[i], expandHierarchy: true);
+        {
+            var (uid, body, xform) = _localStepQueue[i];
+            AddStepConnections(scope, uid, expandHierarchy: true, body, xform);
+        }
         _localStepQueue.Clear();
     }
 
-    private void AddStepConnections(HashSet<EntityUid> scope, EntityUid uid, bool expandHierarchy)
+    private void AddStepConnections(HashSet<EntityUid> scope, EntityUid uid, bool expandHierarchy,
+        PhysicsComponent? body = null, TransformComponent? xform = null)
     {
-        if (!PhysicsQuery.TryComp(uid, out var body) || !body.CanCollide || !XformQuery.TryComp(uid, out var xform))
+        if ((body == null && !PhysicsQuery.TryComp(uid, out body)) || !body.CanCollide ||
+            (xform == null && !XformQuery.TryComp(uid, out xform)))
             return;
 
         AddStepBody(scope, xform.ParentUid);
@@ -350,15 +356,16 @@ public abstract partial class SharedPhysicsSystem
         }
     }
 
-    private void AddStepBody(HashSet<EntityUid> scope, EntityUid uid, bool carried = false)
+    private void AddStepBody(HashSet<EntityUid> scope, EntityUid uid, bool carried = false,
+        PhysicsComponent? body = null, TransformComponent? xform = null)
     {
         if (_localStepBodies.Contains(uid) || scope != _localStepBodies && scope.Contains(uid))
             return;
 
-        if (PhysicsQuery.TryComp(uid, out var body) && body.CanCollide &&
+        if ((body != null || PhysicsQuery.TryComp(uid, out body)) && body.CanCollide &&
             (carried || body.BodyType != BodyType.Static) && scope.Add(uid))
         {
-            _localStepQueue.Add(uid);
+            _localStepQueue.Add((uid, body, xform));
         }
     }
 
@@ -374,10 +381,15 @@ public abstract partial class SharedPhysicsSystem
 
         while (_localStepChildren.TryPop(out var child))
         {
-            if (!_localStepHierarchy.Add(child) || !XformQuery.TryComp(child, out var xform))
+            if (!XformQuery.TryComp(child, out var xform))
                 continue;
 
-            AddStepBody(scope, child, carried: true);
+            AddStepBody(scope, child, carried: true, xform: xform);
+            // Only branching nodes can repeat a subtree traversal. Leaves are already
+            // deduplicated by AddStepBody and have no descendant work to remember.
+            if (xform.ChildCount == 0 || !_localStepHierarchy.Add(child))
+                continue;
+
             using var descendants = xform.ChildEnumerator;
             while (descendants.MoveNext(out var descendant))
                 _localStepChildren.Push(descendant);
