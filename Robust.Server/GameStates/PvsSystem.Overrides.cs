@@ -61,7 +61,13 @@ internal sealed partial class PvsSystem
         var mask = -1;
 
         // Ignore PVS budgets
-        session.Budget = new() {NewLimit = int.MaxValue, EnterLimit = int.MaxValue};
+        session.Budget = new()
+        {
+            NewLimit = int.MaxValue,
+            EnterLimit = int.MaxValue,
+            UnackedEnterLimit = int.MaxValue,
+            UnackedEnterCarried = session.LastEnteringSent,
+        };
 
         var fromTick = session.FromTick;
         // Global overrides contain every map and grid in the world. Reserve the first

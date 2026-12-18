@@ -99,7 +99,7 @@ namespace Robust.Shared.Network
             catch (OperationCanceledException)
             {
                 winningPeer.Peer.Shutdown("Cancelled");
-                _toCleanNetPeers.Add(winningPeer.Peer);
+                _toCleanNetPeers.Enqueue(winningPeer.Peer);
                 ClientConnectState = ClientConnectionState.NotConnecting;
                 return;
             }
@@ -108,7 +108,7 @@ namespace Robust.Shared.Network
                 OnConnectFailed(e.Message);
                 _logger.Error("Exception during handshake: {0}", e);
                 winningPeer.Peer.Shutdown("Something happened.");
-                _toCleanNetPeers.Add(winningPeer.Peer);
+                _toCleanNetPeers.Enqueue(winningPeer.Peer);
                 ClientConnectState = ClientConnectionState.NotConnecting;
                 return;
             }
@@ -149,14 +149,27 @@ namespace Robust.Shared.Network
 
             NetEncryption? encryption = null;
             var response = await AwaitData(connection, cancel);
-            var loginSuccess = response.ReadBoolean();
-            response.ReadPadBits();
-            if (!loginSuccess)
+            var msgSuc = new MsgLoginSuccess();
+            MsgEncryptionRequest? encRequest = null;
+            try
             {
-                // Need to authenticate, packet is MsgEncryptionRequest
-                var encRequest = new MsgEncryptionRequest();
-                encRequest.ReadFromBuffer(response, _serializer);
+                var loginSuccess = response.ReadBoolean();
+                response.ReadPadBits();
+                if (loginSuccess)
+                    msgSuc.ReadFromBuffer(response, _serializer);
+                else
+                {
+                    encRequest = new MsgEncryptionRequest();
+                    encRequest.ReadFromBuffer(response, _serializer);
+                }
+            }
+            finally
+            {
+                peer.Peer.Recycle(response);
+            }
 
+            if (encRequest != null)
+            {
                 var sharedSecret = new byte[SharedKeyLength];
                 RandomNumberGenerator.Fill(sharedSecret);
 
@@ -221,17 +234,21 @@ namespace Robust.Shared.Network
                 // Expect login success here.
                 response = await AwaitData(connection, cancel);
 
-                // Attempt to decrypt the message, only logging if we fail to decrypt and we actually have encryption.
-                if ((!encryption?.TryDecrypt(response)) ?? false)
+                try
                 {
-                    const string msg = "Failed to decrypt login success.";
-                    connection.Disconnect(msg);
-                    throw new Exception(msg);
+                    if (encryption != null && !encryption.TryDecrypt(response))
+                    {
+                        const string msg = "Failed to decrypt login success.";
+                        connection.Disconnect(msg);
+                        throw new Exception(msg);
+                    }
+                    msgSuc.ReadFromBuffer(response, _serializer);
+                }
+                finally
+                {
+                    peer.Peer.Recycle(response);
                 }
             }
-
-            var msgSuc = new MsgLoginSuccess();
-            msgSuc.ReadFromBuffer(response, _serializer);
 
             var channel = new NetChannel(this, connection, msgSuc.UserData with { HWId = [..legacyHwid] }, msgSuc.Type);
             _channels.Add(connection, channel);
@@ -322,7 +339,7 @@ namespace Robust.Shared.Network
                     {
                         // Connection failed, clean up and yeet an exception
                         peer.Shutdown(reason);
-                        _toCleanNetPeers.Add(peer);
+                        _toCleanNetPeers.Enqueue(peer);
                         throw new ConnectionFailedException(reason);
                     }
 
@@ -332,7 +349,7 @@ namespace Robust.Shared.Network
                 {
                     // Something went wrong!
                     peer.Shutdown("Connection attempt failed");
-                    _toCleanNetPeers.Add(peer);
+                    _toCleanNetPeers.Enqueue(peer);
                     throw;
                 }
             }
@@ -493,7 +510,7 @@ namespace Robust.Shared.Network
             public void Dispose()
             {
                 Peer.Peer.Shutdown("Disposing unused connection attempt");
-                netManager._toCleanNetPeers.Add(Peer.Peer);
+                netManager._toCleanNetPeers.Enqueue(Peer.Peer);
             }
         }
     }

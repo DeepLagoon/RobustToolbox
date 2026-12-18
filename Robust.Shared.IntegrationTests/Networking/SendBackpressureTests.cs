@@ -40,7 +40,7 @@ public sealed class SendBackpressureTests
         });
         typeof(NetPeer).GetField("m_networkThread", BindingFlags.Instance | BindingFlags.NonPublic)!
             .SetValue(peer, Thread.CurrentThread);
-        var connection = new NetConnection(peer, Target);
+        var connection = new NetConnection(peer, Target) { m_status = NetConnectionStatus.Connected };
         var rtt = milliseconds / 1000.0;
         typeof(NetConnection).GetField("m_averageRoundtripTime", BindingFlags.Instance | BindingFlags.NonPublic)!
             .SetValue(connection, rtt);
@@ -73,9 +73,9 @@ public sealed class SendBackpressureTests
                     {
                         var message = peer.CreateMessage();
                         message.Write(payload);
-                        message.m_messageType = NetMessageType.UserReliableUnordered;
-                        message.m_recyclingCount = 1;
-                        channel.Enqueue(message);
+                        var result = connection.SendMessage(message, NetDeliveryMethod.ReliableUnordered, 0);
+                        if (result is not (NetSendResult.Sent or NetSendResult.Queued))
+                            Assert.Fail($"Unexpected admission result: {result}");
                     }
                 }
             }
@@ -83,6 +83,7 @@ public sealed class SendBackpressureTests
             maximumQueued = Math.Max(maximumQueued, channel.QueuedSendsCount);
         }
         channel.Reset();
+        Assert.That(peer.OutgoingReservedBytes, Is.Zero);
         return maximumQueued;
     }
 
@@ -96,20 +97,20 @@ public sealed class SendBackpressureTests
         // Drive sender channels synchronously, without binding a socket or starting a thread.
         typeof(NetPeer).GetField("m_networkThread", BindingFlags.Instance | BindingFlags.NonPublic)!
             .SetValue(peer, Thread.CurrentThread);
-        var connection = new NetConnection(peer, Target);
+        var connection = new NetConnection(peer, Target) { m_status = NetConnectionStatus.Connected };
         var first = new NetReliableSenderChannel(connection, 64);
         var second = new NetReliableSenderChannel(connection, 64);
         NetOutgoingMessage Message()
         {
             var message = peer.CreateMessage();
             message.Write(new byte[20]);
-            message.m_messageType = NetMessageType.UserReliableOrdered1;
-            message.m_recyclingCount = 1;
             return message;
         }
 
-        first.Enqueue(Message());
-        second.Enqueue(Message());
+        connection.m_sendChannels[(int) NetDeliveryMethod.ReliableOrdered - 1] = first;
+        connection.m_sendChannels[(int) NetDeliveryMethod.ReliableOrdered] = second;
+        connection.SendMessage(Message(), NetDeliveryMethod.ReliableOrdered, 0);
+        connection.SendMessage(Message(), NetDeliveryMethod.ReliableOrdered, 1);
         first.SendQueuedMessages(1);
         second.SendQueuedMessages(1);
         Assert.That(connection.ReliableByteWindow.Bytes, Is.EqualTo(25));
@@ -133,10 +134,12 @@ public sealed class SendBackpressureTests
         {
             EnableSendBackpressure = true, SuppressUnreliableUnorderedAcks = true,
         });
-        var channel = new NetUnreliableSenderChannel(new NetConnection(peer, Target), 128, NetDeliveryMethod.Unreliable);
+        var connection = new NetConnection(peer, Target) { m_status = NetConnectionStatus.Connected };
+        var channel = new NetUnreliableSenderChannel(connection, 128, NetDeliveryMethod.Unreliable);
+        connection.m_sendChannels[(int) NetDeliveryMethod.Unreliable - 1] = channel;
         for (var i = 0; i < 128; i++)
-            Assert.That(channel.Enqueue(peer.CreateMessage()), Is.EqualTo(NetSendResult.Sent));
-        Assert.That(channel.Enqueue(peer.CreateMessage()), Is.EqualTo(NetSendResult.Dropped));
+            Assert.That(connection.SendMessage(peer.CreateMessage(), NetDeliveryMethod.Unreliable, 0), Is.EqualTo(NetSendResult.Sent));
+        Assert.That(connection.SendMessage(peer.CreateMessage(), NetDeliveryMethod.Unreliable, 0), Is.EqualTo(NetSendResult.Dropped));
         Assert.That(channel.QueuedSendsCount, Is.EqualTo(128));
     }
 

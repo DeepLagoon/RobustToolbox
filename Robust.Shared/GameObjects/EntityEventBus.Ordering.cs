@@ -1,62 +1,13 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Runtime.InteropServices;
-using Microsoft.Extensions.ObjectPool;
+using Robust.Shared.Collections;
 using Robust.Shared.Utility;
 
 namespace Robust.Shared.GameObjects
 {
     internal partial class EntityEventBus
     {
-        private static readonly Comparison<OrderedEventDispatch> CompareOrderedDispatch =
-            static (x, y) => x.Registration.Order.CompareTo(y.Registration.Order);
-
-        private readonly DefaultObjectPool<List<OrderedEventDispatch>> _orderedDispatchPool =
-            new(new ListPolicy<OrderedEventDispatch>());
-
-        private void RaiseLocalOrdered(
-            EntityUid uid,
-            Type eventType,
-            EventData subs,
-            ref Unit unitRef,
-            bool broadcast)
-        {
-            if (!subs.OrderingUpToDate)
-                UpdateOrderSeq(eventType, subs);
-
-            // Keep a separate list for each dispatch because handlers can raise other ordered events.
-            var found = _orderedDispatchPool.Get();
-            try
-            {
-                if (broadcast)
-                {
-                    foreach (var handler in subs.BroadcastRegistrations.Span)
-                    {
-                        if ((handler.Mask & EventSource.Local) != 0)
-                            found.Add(new OrderedEventDispatch(handler));
-                    }
-                }
-
-                var eventTable = EntCollectOrdered(uid, eventType, subs.Id, found);
-                var version = eventTable?.Version ?? 0;
-                var handlers = CollectionsMarshal.AsSpan(found);
-                handlers.Sort(CompareOrderedDispatch);
-
-                foreach (ref readonly var dispatch in handlers)
-                {
-                    if (dispatch.Registration is BroadcastRegistration registration)
-                        registration.Handler(ref unitRef);
-                    else
-                        DispatchOrderedComponent(uid, eventTable!, version, dispatch, ref unitRef);
-                }
-            }
-            finally
-            {
-                _orderedDispatchPool.Return(found);
-            }
-        }
-
         /// <summary>
         /// Calculate sequence order for all event subscriptions, broadcast and directed.
         /// </summary>
@@ -160,8 +111,6 @@ namespace Robust.Shared.GameObjects
                 return x!.Order.CompareTo(y!.Order);
             }
         }
-
-        private readonly record struct OrderedEventDispatch(OrderedRegistration Registration, EventTableDispatchEntry Entry = default);
 
         /// <summary>
         /// Base type for directed and broadcast subscriptions. Contains ordering data.

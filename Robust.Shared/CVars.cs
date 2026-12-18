@@ -229,36 +229,6 @@ namespace Robust.Shared
             CVarDef.Create("net.interp", true, CVar.ARCHIVE | CVar.CLIENT | CVar.REPLICATED);
 
         /// <summary>
-        /// Maximum transform distance that will be interpolated instead of snapped.
-        /// </summary>
-        public static readonly CVarDef<float> NetInterpMaxDistance =
-            CVarDef.Create("net.interp_max_distance", 2f, CVar.ARCHIVE | CVar.CLIENTONLY);
-
-        /// <summary>
-        /// Minimum transform distance that will be interpolated.
-        /// </summary>
-        public static readonly CVarDef<float> NetInterpMinDistance =
-            CVarDef.Create("net.interp_min_distance", 0.001f, CVar.ARCHIVE | CVar.CLIENTONLY);
-
-        /// <summary>
-        /// Half-life in seconds for predicted transform correction errors.
-        /// </summary>
-        public static readonly CVarDef<float> NetInterpCorrectionHalfLife =
-            CVarDef.Create("net.interp_correction_half_life", 0.1f, CVar.ARCHIVE | CVar.CLIENTONLY);
-
-        /// <summary>
-        /// Minimum translation error retained by predicted transform correction.
-        /// </summary>
-        public static readonly CVarDef<float> NetInterpCorrectionMinTranslation =
-            CVarDef.Create("net.interp_correction_min_translation", 0.0001f, CVar.ARCHIVE | CVar.CLIENTONLY);
-
-        /// <summary>
-        /// Minimum rotation error retained by predicted transform correction, in radians.
-        /// </summary>
-        public static readonly CVarDef<float> NetInterpCorrectionMinRotation =
-            CVarDef.Create("net.interp_correction_min_rotation", 0.0001f, CVar.ARCHIVE | CVar.CLIENTONLY);
-
-        /// <summary>
         /// The target number of game states to keep buffered up to smooth out network inconsistency.
         /// </summary>
         public static readonly CVarDef<int> NetBufferSize =
@@ -392,6 +362,18 @@ namespace Robust.Shared
             CVarDef.Create("net.pvs_enter_budget", 200, CVar.ARCHIVE | CVar.REPLICATED | CVar.CLIENT);
 
         /// <summary>
+        /// Most entering entities a client can have unacknowledged at once. Game states are unreliable, so an entering
+        /// entity is resent in every state until the client acks one containing it. Without a limit, a burst of entities
+        /// (e.g. a shuttle docking) makes every state carry roughly ping / tick length times the normal amount of entering
+        /// entities. This means high-ping clients load a burst in more slowly instead.
+        /// </summary>
+        /// <remarks>
+        /// Values below <see cref="NetPVSEntityEnterBudget"/> also lower that budget.
+        /// </remarks>
+        public static readonly CVarDef<int> NetPvsUnackedEnterBudget =
+            CVarDef.Create("net.pvs_unacked_enter_budget", 250, CVar.ARCHIVE | CVar.SERVERONLY);
+
+        /// <summary>
         /// The amount of pvs-exiting entities that a client will process in a single tick.
         /// </summary>
         public static readonly CVarDef<int> NetPVSEntityExitBudget =
@@ -408,6 +390,13 @@ namespace Robust.Shared
         /// </summary>
         public static readonly CVarDef<bool> NetLogLateMsg =
             CVarDef.Create("net.log_late_msg", true);
+
+        /// <summary>
+        /// Send input commands unreliably, repeating every unacknowledged one each tick, instead of once over a
+        /// reliable channel. Can consume more bandwidth but more resilient to packet loss.
+        /// </summary>
+        public static readonly CVarDef<bool> NetInputRedundant =
+            CVarDef.Create("net.input_redundant", true, CVar.ARCHIVE | CVar.CLIENTONLY);
 
         /// <summary>
         /// Ticks per second on the server.
@@ -536,7 +525,23 @@ namespace Robust.Shared
         /// Outstanding buffer size used by <see cref="NetEncryptionThread"/>.
         /// </summary>
         public static readonly CVarDef<int> NetEncryptionThreadChannelSize =
-            CVarDef.Create("net.encryption_thread_channel_size", 16);
+            CVarDef.Create("net.encryption_thread_channel_size", 1024);
+
+        // All sockets share the per-frame drain budget. One message may finish past it.
+        public static readonly CVarDef<int> NetDrainMessages =
+            CVarDef.Create("net.drain_messages", 4096, CVar.SERVERONLY);
+        public static readonly CVarDef<int> NetDrainBytes =
+            CVarDef.Create("net.drain_bytes", 8 * 1024 * 1024, CVar.SERVERONLY);
+        public static readonly CVarDef<int> NetDrainMicros =
+            CVarDef.Create("net.drain_microseconds", 4000, CVar.SERVERONLY);
+
+        // Per-peer memory ceilings, applied on socket creation.
+        public static readonly CVarDef<int> NetMaxReassemblyBytes =
+            CVarDef.Create("net.max_reassembly_bytes", 256 * 1024 * 1024, CVar.SERVERONLY);
+        public static readonly CVarDef<int> NetMaxPendingBytes =
+            CVarDef.Create("net.max_pending_send_bytes", 256 * 1024 * 1024, CVar.SERVERONLY);
+        public static readonly CVarDef<int> NetMaxIncomingBytes =
+            CVarDef.Create("net.max_incoming_bytes", 256 * 1024 * 1024, CVar.SERVERONLY);
 
         /// <summary>
         /// Whether the server should request HWID system for client identification.
@@ -885,6 +890,36 @@ namespace Robust.Shared
         /// </summary>
         public static readonly CVarDef<string> BuildManifestUrl =
             CVarDef.Create("build.manifest_url", string.Empty);
+
+        /// <summary>
+        /// URL of the game repository fork (e.g. "https://github.com/space-wizards/space-station-14")
+        /// or original game repository.
+        /// </summary>
+        public static readonly CVarDef<string> SourceUrl =
+            CVarDef.Create("build.source_url", string.Empty);
+
+        /// <summary> Commit ID on which current game was built. </summary>
+        public static readonly CVarDef<string> SourceCommitId =
+            CVarDef.Create("build.source_commit_id", string.Empty);
+
+        /// <summary> Branch on which current game was built. </summary>
+        public static readonly CVarDef<string> SourceBranchName =
+            CVarDef.Create("build.source_branch_name", string.Empty);
+
+        /// <summary>
+        /// URL for engine repository (or its fork), used for this version of the game,
+        /// or original game repository URL.
+        /// </summary>
+        public static readonly CVarDef<string> EngineSourceBranchName =
+            CVarDef.Create("build.engine_source_url", string.Empty);
+
+        /// <summary> Commit ID of engine, that was used to build this version of the game. </summary>
+        public static readonly CVarDef<string> EngineSourceUrl =
+            CVarDef.Create("build.engine_source_commit_id", string.Empty);
+
+        /// <summary> Name of branch for engine, on which this version of game was built. </summary>
+        public static readonly CVarDef<string> EngineSourceCommitId =
+            CVarDef.Create("build.engine_source_branch_name", string.Empty);
 
         /// <summary>
         /// URL at which the launcher can download the manifest game files.
@@ -1726,6 +1761,21 @@ namespace Robust.Shared
             CVarDef.Create("res.texturepreloadingenabled", true, CVar.CLIENTONLY);
 
         /// <summary>
+        /// Preload RSI images at client startup to avoid hitches at runtime.
+        /// </summary>
+        public static readonly CVarDef<bool> ResRsiPreloadingEnabled =
+            CVarDef.Create("res.rsipreloadingenabled", true, CVar.CLIENTONLY);
+
+        /// <summary>
+        /// Resolve sprite prototype images early.
+        /// </summary>
+        /// <remarks>
+        /// When disabled, entity sprite resources are still loaded when the sprite is added.
+        /// </remarks>
+        public static readonly CVarDef<bool> ResSpritePreloadingEnabled =
+            CVarDef.Create("res.spritepreloadingenabled", true, CVar.CLIENTONLY);
+
+        /// <summary>
         /// Upper limit on the size of the RSI atlas texture. A lower limit might waste less vram, but start to defeat
         /// the purpose of using an atlas if it gets too small.
         /// </summary>
@@ -2078,6 +2128,12 @@ namespace Robust.Shared
         /// If false, this will only jump to a point in time when the scrubbing ends.
         /// </summary>
         public static readonly CVarDef<bool> ReplayDynamicalScrubbing = CVarDef.Create("replay.dynamical_scrubbing", true);
+
+        /// <summary>
+        /// Playback speeds that the replay menu can select as a comma-separated list. Gets treated as 1 / scale.
+        /// </summary>
+        public static readonly CVarDef<string> ReplayPlaybackSpeeds =
+            CVarDef.Create("replay.playback_speeds", "0.25,0.5,1,2,4", CVar.CLIENTONLY | CVar.ARCHIVE);
 
         /// <summary>
         /// When recording replays, should we attempt to make a valid content bundle that can be directly executed by

@@ -13,10 +13,6 @@ namespace Robust.Shared.Network.Messages
 {
     public sealed class MsgState : NetMessage
     {
-        // Lidgren does not currently support unreliable messages above MTU.
-        // Ideally we would peg this to the actual configured MTU instead of the default constant, but oh well...
-        public const int ReliableThreshold = NetPeerConfiguration.kDefaultMTU - 20;
-
         // If a state is larger than this, we will compress it
         // TODO PVS make this a cvar
         // TODO PVS figure out optimal value
@@ -135,16 +131,11 @@ namespace Robust.Shared.Network.Messages
             MsgSize = buffer.LengthBytes;
         }
 
-        /// <summary>
-        ///     Whether this state message is large enough to warrant being sent reliably.
-        ///     This is only valid after
-        /// </summary>
-        /// <returns></returns>
-        public bool ShouldSendReliably()
-        {
-            DebugTools.Assert(HasWritten, "Attempted to determine sending method before determining packet size.");
-            return ForceSendReliably || MsgSize > ReliableThreshold;
-        }
+        // A bulk creation delta can span an entire transport window. The server
+        // paces these against real state ACKs. Ordinary deltas keep 299 delivery.
+        internal const int BulkStateThreshold = 64 * 1024;
+
+        public bool ShouldSendReliably() => ForceSendReliably || HasWritten && MsgSize >= BulkStateThreshold;
 
         public override NetDeliveryMethod DeliveryMethod => ShouldSendReliably()
                 ? NetDeliveryMethod.ReliableUnordered

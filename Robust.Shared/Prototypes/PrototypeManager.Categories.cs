@@ -107,7 +107,8 @@ public abstract partial class PrototypeManager
         {
             if (!seen.Add(parent))
                 continue;
-            if (!kind.Results.ContainsKey(parent))
+            // 299 keeps abstract parents only in RawResults. They can still supply inherited categories.
+            if (!kind.RawResults.ContainsKey(parent))
             {
                 Sawmill.Error($"Encountered invalid prototype while enumerating categories. Child: {id}. Invalid: {parent}");
                 continue;

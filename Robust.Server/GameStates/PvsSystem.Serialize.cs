@@ -165,7 +165,8 @@ internal sealed partial class PvsSystem
         // at high RTT. Build a fresh state when capacity returns instead of queueing
         // a growing replay of obsolete movement. Keep the real ACK as the baseline.
         var transportBlocked = data.Channel is not DummyChannel
-                               && !data.Channel.CanSendImmediately(NetDeliveryMethod.ReliableUnordered, 0);
+                               && (!data.Channel.CanSendImmediately(NetDeliveryMethod.ReliableUnordered, 0)
+                                   || !Robust.Shared.Network.NetManager.CanQueueState(data.Channel, data.LastWireBytes));
         // A fragmented snapshot can take longer than the retry interval to drain. Give its
         // real game-state ACK time to arrive after the transport becomes writable; otherwise
         // we enqueue another full snapshot just before acknowledging the previous one.

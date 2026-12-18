@@ -43,16 +43,16 @@ public sealed class RelayConnectionLimitsTest
         for (var i = 0; i < 200; i++)
             Assert.That(peer.CheckIpConnectionLimits(Relay, 1, out _), Is.True, $"relay attempt {i + 1}");
         Assert.That(peer.CheckIpConnectionLimits(Relay, 1, out var reason), Is.False);
-        Assert.That(reason, Does.Contain("Please wait 2 minutes"));
+        Assert.That(reason, Is.Not.Null);
+        for (var i = 0; i < 1000; i++)
+            Assert.That(peer.CheckIpConnectionLimits(Relay, 2, out reason), Is.False);
+        Assert.That(reason, Is.Null, "Only the first refusal per window sends a diagnostic.");
         for (var i = 0; i < 3; i++)
             Assert.That(peer.CheckIpConnectionLimits(Ordinary, 1, out _), Is.True);
         Assert.That(peer.CheckIpConnectionLimits(Ordinary, 1, out _), Is.False);
-        peer.m_ipConnectionTimes[Relay] = 401;
-        Assert.That(peer.CheckIpConnectionLimits(Relay, 1, out reason), Is.False);
-        Assert.That(reason, Is.Null, "Silent-drop threshold remains in effect for relays too.");
-        peer.m_ipConnectionTimes[Relay] = uint.MaxValue;
-        peer.CheckIpConnectionLimits(Relay, 1, out _);
-        Assert.That(peer.m_ipConnectionTimes[Relay], Is.EqualTo(uint.MaxValue));
+        for (var i = 0; i < 100; i++)
+            Assert.That(peer.CheckIpConnectionLimits(Relay, 61, out _), Is.True);
+        Assert.That(peer.CheckIpConnectionLimits(Relay, 61, out _), Is.False);
     }
 
     [Test]
@@ -72,49 +72,61 @@ public sealed class RelayConnectionLimitsTest
     {
         var peer = MakePeer();
         peer.Configuration.RapidConnectionWindow = 10;
-        peer.DecayIpConnectionAttempts(1);
-        peer.m_ipConnectionTimes[Relay] = 200;
-        peer.m_ipConnectionTimes[Ordinary] = 10;
+        for (var i = 0; i < 200; i++)
+            Assert.That(peer.CheckIpConnectionLimits(Relay, 1, out _), Is.True);
+        for (var i = 0; i < 3; i++)
+            Assert.That(peer.CheckIpConnectionLimits(Ordinary, 1, out _), Is.True);
         peer.DecayIpConnectionAttempts(12);
-        Assert.That(peer.m_ipConnectionTimes[Relay], Is.EqualTo(200));
-        Assert.That(peer.m_ipConnectionTimes[Ordinary], Is.EqualTo(9));
+        Assert.That(peer.CheckIpConnectionLimits(Relay, 12, out _), Is.False);
+        Assert.That(peer.CheckIpConnectionLimits(Ordinary, 12, out _), Is.True);
+        Assert.That(peer.CheckIpConnectionLimits(Ordinary, 12, out _), Is.False);
         peer.DecayIpConnectionAttempts(62);
-        Assert.That(peer.m_ipConnectionTimes[Relay], Is.EqualTo(100));
-        Assert.That(peer.m_ipConnectionTimes[Ordinary], Is.EqualTo(8));
-        peer.DecayIpConnectionAttempts(123);
-        Assert.That(peer.m_ipConnectionTimes[Relay], Is.Zero);
+        for (var i = 0; i < 100; i++)
+            Assert.That(peer.CheckIpConnectionLimits(Relay, 62, out _), Is.True);
+        Assert.That(peer.CheckIpConnectionLimits(Relay, 62, out _), Is.False);
+        peer.DecayIpConnectionAttempts(183);
+        Assert.That(peer.TrackedAttemptAddresses, Is.Zero);
     }
 
     [Test]
     public void MembershipUpdatesClearOnlyAffectedDebtAndPreserveActiveCounts()
     {
         var peer = MakePeer(false);
-        peer.m_ipConnectionTimes[Relay] = 10000;
-        peer.m_ipConnectionTimes[Ordinary] = 10000;
+        for (var i = 0; i < 3; i++)
+        {
+            Assert.That(peer.CheckIpConnectionLimits(Relay, 0, out _), Is.True);
+            Assert.That(peer.CheckIpConnectionLimits(Ordinary, 0, out _), Is.True);
+        }
         peer.m_ipConnectionCounts[Relay] = 30;
         peer.Configuration.RelayConnectionLimits = new NetRelayConnectionLimits([Relay]);
-        Assert.That(peer.CheckIpConnectionLimits(Relay, 1, out _), Is.True);
-        Assert.That(peer.m_ipConnectionTimes[Relay], Is.EqualTo(1));
-        Assert.That(peer.m_ipConnectionTimes[Ordinary], Is.EqualTo(10000));
-        Assert.That(peer.m_ipConnectionCounts[Relay], Is.EqualTo(30));
+        for (var i = 0; i < 200; i++)
+            Assert.That(peer.CheckIpConnectionLimits(Relay, 1, out _), Is.True);
+        Assert.That(peer.CheckIpConnectionLimits(Relay, 1, out _), Is.False);
+        Assert.That(peer.CheckIpConnectionLimits(Ordinary, 1, out _), Is.False);
         peer.Configuration.RelayConnectionLimits = NetRelayConnectionLimits.Empty;
         Assert.That(peer.CheckIpConnectionLimits(Relay, 2, out _), Is.False);
-        Assert.That(peer.m_ipConnectionTimes[Relay], Is.Zero);
         Assert.That(peer.m_ipConnectionCounts[Relay], Is.EqualTo(30));
-        Assert.That(peer.m_ipConnectionTimes[Ordinary], Is.EqualTo(10000));
+        peer.m_ipConnectionCounts.Remove(Relay);
+        for (var i = 0; i < 3; i++)
+            Assert.That(peer.CheckIpConnectionLimits(Relay, 2, out _), Is.True);
+        Assert.That(peer.CheckIpConnectionLimits(Relay, 2, out _), Is.False);
+        Assert.That(peer.CheckIpConnectionLimits(Ordinary, 2, out _), Is.False);
     }
 
     [Test]
     public void NumericUpdatesApplyWithoutResettingDebtOrPostponingDecay()
     {
         var peer = MakePeer();
-        peer.DecayIpConnectionAttempts(1);
-        peer.m_ipConnectionTimes[Relay] = 200;
+        for (var i = 0; i < 200; i++)
+            Assert.That(peer.CheckIpConnectionLimits(Relay, 1, out _), Is.True);
         peer.Configuration.RelayConnectionLimits = new NetRelayConnectionLimits([Relay], 100, 300, 150);
-        Assert.That(peer.CheckIpConnectionLimits(Relay, 40, out _), Is.True);
-        Assert.That(peer.m_ipConnectionTimes[Relay], Is.EqualTo(201));
+        for (var i = 0; i < 100; i++)
+            Assert.That(peer.CheckIpConnectionLimits(Relay, 40, out _), Is.True);
+        Assert.That(peer.CheckIpConnectionLimits(Relay, 40, out _), Is.False);
         peer.DecayIpConnectionAttempts(62);
-        Assert.That(peer.m_ipConnectionTimes[Relay], Is.EqualTo(51));
+        for (var i = 0; i < 150; i++)
+            Assert.That(peer.CheckIpConnectionLimits(Relay, 62, out _), Is.True);
+        Assert.That(peer.CheckIpConnectionLimits(Relay, 62, out _), Is.False);
     }
 
     [TestCase("194.247.186.245")]
@@ -160,17 +172,15 @@ public sealed class RelayConnectionLimitsTest
         var neighbor = IPAddress.Parse("194.247.186.246");
         var peer = MakePeer();
         peer.Configuration.RelayConnectionLimits = new NetRelayConnectionLimits([Relay, secondRelay]);
-        peer.CheckIpConnectionLimits(Relay, 1, out _);
-        peer.m_ipConnectionTimes[Relay] = uint.MaxValue;
+        for (var i = 0; i < 200; i++)
+            Assert.That(peer.CheckIpConnectionLimits(Relay, 1, out _), Is.True);
         Assert.That(peer.CheckIpConnectionLimits(Relay, 1, out _), Is.False);
         Assert.That(peer.CheckIpConnectionLimits(secondRelay, 1, out _), Is.True);
         Assert.That(peer.CheckIpConnectionLimits(Ordinary, 1, out _), Is.True);
         peer.m_ipConnectionCounts[neighbor] = 8;
         Assert.That(peer.CheckIpConnectionLimits(neighbor, 1, out _), Is.False,
             "An adjacent address must not inherit relay limits.");
-        Assert.That(peer.m_ipConnectionTimes[Relay], Is.EqualTo(uint.MaxValue));
-        Assert.That(peer.m_ipConnectionTimes[secondRelay], Is.EqualTo(1));
-        Assert.That(peer.m_ipConnectionTimes[Ordinary], Is.EqualTo(1));
+        Assert.That(peer.CheckIpConnectionLimits(Relay, 1, out _), Is.False);
     }
 
     [Test]

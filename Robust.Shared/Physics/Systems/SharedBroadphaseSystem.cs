@@ -104,10 +104,33 @@ namespace Robust.Shared.Physics.Systems
 
             // This is so that if we're on a broadphase that's moving (e.g. a grid) we need to make sure anything
             // we move over is getting checked for collisions, and putting it on the movebuffer is the easiest way to do so.
+            var candidates = CollectGridContacts(movedGrids);
             var moveBuffer = _physicsSystem.MoveBuffer;
+
+            foreach (var proxy in candidates.Proxies)
+            {
+                moveBuffer.Add(proxy);
+                // If something is in our AABB then try grid traversal for it
+                _traversal.CheckTraverse((proxy.Entity, _xformQuery.GetComponent(proxy.Entity)));
+            }
+
+            foreach (var uid in candidates.Sundries)
+            {
+                _traversal.CheckTraverse((uid, _xformQuery.GetComponent(uid)));
+            }
+        }
+
+        internal (HashSet<FixtureProxy> Proxies, HashSet<EntityUid> Sundries) CollectGridContacts(HashSet<EntityUid> movedGrids)
+        {
             _gridMoveBuffer.Clear();
             _gridSundriesMoveBuffer.Clear();
+            if (movedGrids.Count >= 32 && _gridContactNetwork.IsServer)
+            {
+                CollectAdjacentGridContacts(movedGrids);
+                return (_gridMoveBuffer, _gridSundriesMoveBuffer);
+            }
 
+            var moveBuffer = _physicsSystem.MoveBuffer;
             foreach (var gridUid in movedGrids)
             {
                 var grid = _gridQuery.GetComponent(gridUid);
@@ -129,17 +152,7 @@ namespace Robust.Shared.Physics.Systems
                 QueryMapSundries(mapBroadphase.StaticSundriesTree, ref sundriesState, enlargedAABB);
             }
 
-            foreach (var proxy in _gridMoveBuffer)
-            {
-                moveBuffer.Add(proxy);
-                // If something is in our AABB then try grid traversal for it
-                _traversal.CheckTraverse((proxy.Entity, _xformQuery.GetComponent(proxy.Entity)));
-            }
-
-            foreach (var uid in _gridSundriesMoveBuffer)
-            {
-                _traversal.CheckTraverse((uid, _xformQuery.GetComponent(uid)));
-            }
+            return (_gridMoveBuffer, _gridSundriesMoveBuffer);
         }
 
         private float GetBroadphaseExpand(PhysicsComponent body, float frameTime)
@@ -147,7 +160,7 @@ namespace Robust.Shared.Physics.Systems
             return body.LinearVelocity.Length() * 1.2f * frameTime;
         }
 
-        private void QueryMapBroadphase(IBroadPhase broadPhase,
+        private static void QueryMapBroadphase(IBroadPhase broadPhase,
             ref (HashSet<FixtureProxy>, HashSet<FixtureProxy>) state,
             Box2 enlargedAABB)
         {
@@ -170,7 +183,7 @@ namespace Robust.Shared.Physics.Systems
             }, enlargedAABB, true);
         }
 
-        private void QueryMapSundries(DynamicTree<EntityUid> sundriesTree, ref HashSet<EntityUid> state, Box2 enlargedAABB)
+        private static void QueryMapSundries(DynamicTree<EntityUid> sundriesTree, ref HashSet<EntityUid> state, Box2 enlargedAABB)
         {
             sundriesTree.QueryAabb(ref state, static (ref HashSet<EntityUid> moveBuffer, in EntityUid value) =>
             {
@@ -191,7 +204,10 @@ namespace Robust.Shared.Physics.Systems
             var movedGrids = _physicsSystem.MovedGrids;
 
             // Find any entities being driven over that might need to be considered
+            var diagnostic = _physicsSystem.DiagnosticTiming;
+            var gridStarted = diagnostic != null ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             FindGridContacts(movedGrids);
+            diagnostic?.Invoke("physics.find_grid_contacts", System.Diagnostics.Stopwatch.GetTimestamp() - gridStarted, movedGrids.Count);
 
             // There is some mariana trench levels of bullshit going on.
             // We essentially need to re-create Box2D's FindNewContacts but in a way that allows us to check every
@@ -588,8 +604,9 @@ namespace Robust.Shared.Physics.Systems
             if (!_map.TryGetMap(mapId, out var map))
                 return;
 
+            // Use the same copy as the grids, as that is what gets written back to the caller's state.
             if (_broadphaseQuery.TryGetComponent(map.Value, out var mapBroadphase))
-                callback((map.Value, mapBroadphase), ref state);
+                callback((map.Value, mapBroadphase), ref internalState.state);
 
             _map.FindGridsIntersecting(map.Value,
                 aabb,

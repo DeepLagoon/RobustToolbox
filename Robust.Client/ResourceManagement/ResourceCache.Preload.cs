@@ -49,7 +49,10 @@ namespace Robust.Client.ResourceManagement
                 return;
             }
 
-            PreloadRsis(sawmill);
+            if (_configurationManager.GetCVar(CVars.ResRsiPreloadingEnabled))
+                PreloadRsis(sawmill);
+            else
+                sawmill.Debug("Skipping RSI preloading due to CVar value.");
             if (!_configurationManager.GetCVar(CVars.ResTexturePreloadingEnabled))
             {
                 sawmill.Debug($"Skipping texture preloading due to CVar value.");
@@ -92,6 +95,9 @@ namespace Robust.Client.ResourceManagement
         {
             try
 			{
+                if (!_configurationManager.GetCVar(CVars.ResSpritePreloadingEnabled))
+                    return;
+
         		foreach (var sprite in _toDeserialize)
         		{
             		LoadBaseRsi(default, sprite);

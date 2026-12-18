@@ -79,7 +79,7 @@ public sealed class EntityNetDiagnosticsTest
             timing.ObserveHandlers(type, EntityNetDiagnostics.Stage.Ordinary)!(Handler, i);
             timing.ObserveHandlers(type, EntityNetDiagnostics.Stage.Session)!(Handler, i);
         }
-        timing.ObserveHandlers(typeof(string), EntityNetDiagnostics.Stage.Session)!(Handler, 1);
+        timing.ObserveHandlers(typeof(string), EntityNetDiagnostics.Stage.Session)!(Handler, Stopwatch.Frequency / 2);
         var gcPause = TimeSpan.FromMilliseconds(20).Ticks;
         timing.EndDrain(new GameTick(4), 0, first + Stopwatch.Frequency, gcPause);
         Assert.That(timing.LastSample.UnknownWaits, Is.EqualTo(1));
@@ -99,6 +99,7 @@ public sealed class EntityNetDiagnosticsTest
                 .And.Contain("drain_gc_pause_ms=20.000")
                 .And.Contain("type_rows=64 type_overflow_calls=8")
                 .And.Contain("handler_rows=64 handler_overflow_calls=1")
+                .And.Contain("handler_slowest=System.String/Session/").And.Contain("handler_slowest_ms=500.000")
                 .And.Contain(".Handler").And.Not.Contain("OtherHandler").And.Not.Contain("handler9="));
             Assert.That(summaries, Has.Count.EqualTo(1));
             Assert.That(summaries.Single(), Does.Contain("handler_rows=64 handler_overflow_calls=2")

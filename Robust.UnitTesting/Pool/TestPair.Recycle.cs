@@ -20,14 +20,16 @@ public partial class TestPair<TServer, TClient>
 {
     private void ReportErrorLogs()
     {
-        using (Assert.EnterMultipleScope())
-        {
-            foreach (var log in ServerLogHandler.FailingLogs)
-                Assert.Fail(log);
+        var server = ServerLogHandler.FailingLogs;
+        var client = ClientLogHandler.FailingLogs;
+        if (server.Count == 0 && client.Count == 0)
+            return;
 
-            foreach (var log in ClientLogHandler.FailingLogs)
-                Assert.Fail(log);
-        }
+        // The context already contains every line. NUnit rebuilds the legacy
+        // failure string on every Assert.Fail, which is quadratic for large maps.
+        Assert.Fail($"Unexpected log entries (server {server.Count}, client {client.Count}). " +
+                    "First entries from each side follow. See test output for all entries." + Environment.NewLine +
+                    string.Join(Environment.NewLine, server.Take(20).Concat(client.Take(20))));
     }
 
     private async Task OnDirtyDispose()
@@ -35,7 +37,7 @@ public partial class TestPair<TServer, TClient>
         var usageTime = Watch.Elapsed;
         Watch.Restart();
         await TestOut.WriteLineAsync($"{nameof(DisposeAsync)}: Test gave back pair {Id} in {usageTime.TotalMilliseconds} ms");
-        Kill();
+        await KillAsync();
         var disposeTime = Watch.Elapsed;
         await TestOut.WriteLineAsync($"{nameof(DisposeAsync)}: Disposed pair {Id} in {disposeTime.TotalMilliseconds} ms");
         ReportErrorLogs();
@@ -56,6 +58,11 @@ public partial class TestPair<TServer, TClient>
         }
     }
 
+    /// <summary>
+    /// Override if you wish to specify custom conditions to validate the pair can be recycled safely.
+    /// </summary>
+    protected virtual Task ValidateCleanup() => Task.CompletedTask;
+
     private async Task OnCleanDispose()
     {
         await Server.WaitIdleAsync();
@@ -70,6 +77,7 @@ public partial class TestPair<TServer, TClient>
         await TestOut.WriteLineAsync($"{nameof(CleanReturnAsync)}: Test borrowed pair {Id} for {usageTime.TotalMilliseconds} ms");
         // Let any last minute failures the test cause happen.
         await ReallyBeIdle();
+        await ValidateCleanup();
         if (!Settings.Destructive)
         {
             if (Client.IsAlive == false)
@@ -81,31 +89,19 @@ public partial class TestPair<TServer, TClient>
 
         if (Settings.MustNotBeReused)
         {
-            Kill();
-            await ReallyBeIdle();
+            await KillAsync();
+            ReportErrorLogs();
             await TestOut.WriteLineAsync($"{nameof(CleanReturnAsync)}: Clean disposed in {Watch.Elapsed.TotalMilliseconds} ms");
             return;
         }
 
-        try
-        {
-            var sRuntimeLog = Server.Resolve<IRuntimeLog>();
-            if (sRuntimeLog.ExceptionCount > 0)
-                throw new Exception($"{nameof(CleanReturnAsync)}: Server logged exceptions");
-            var cRuntimeLog = Client.Resolve<IRuntimeLog>();
-            if (cRuntimeLog.ExceptionCount > 0)
-                throw new Exception($"{nameof(CleanReturnAsync)}: Client logged exceptions");
-
-            ReportErrorLogs();
-        }
-        catch (Exception)
-        {
-            Kill();
-            await ReallyBeIdle();
-            await TestOut.WriteLineAsync($"{nameof(CleanReturnAsync)}: Dirty disposed in {Watch.Elapsed.TotalMilliseconds} ms");
-            Assert.Warn("Test was dirty-disposed.");
-            throw;
-        }
+        ReportErrorLogs();
+        var sRuntimeLog = Server.Resolve<IRuntimeLog>();
+        if (sRuntimeLog.ExceptionCount > 0)
+            throw new Exception($"{nameof(CleanReturnAsync)}: Server logged exceptions");
+        var cRuntimeLog = Client.Resolve<IRuntimeLog>();
+        if (cRuntimeLog.ExceptionCount > 0)
+            throw new Exception($"{nameof(CleanReturnAsync)}: Client logged exceptions");
 
         var returnTime = Watch.Elapsed;
         await TestOut.WriteLineAsync($"{nameof(CleanReturnAsync)}: PoolManager took {returnTime.TotalMilliseconds} ms to put pair {Id} back into the pool");
@@ -123,6 +119,19 @@ public partial class TestPair<TServer, TClient>
         try
         {
             await OnCleanDispose();
+        }
+        catch
+        {
+            // Preserve the original failure if shutdown also fails.
+            try
+            {
+                await KillAsync();
+            }
+            catch (Exception cleanup)
+            {
+                await TestContext.Out.WriteLineAsync($"Pair shutdown: {cleanup}");
+            }
+            throw;
         }
         finally
         {

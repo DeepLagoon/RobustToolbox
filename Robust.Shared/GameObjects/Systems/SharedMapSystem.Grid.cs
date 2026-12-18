@@ -589,7 +589,7 @@ public abstract partial class SharedMapSystem
         RaiseLocalEvent(uid, msg, true);
     }
 
-    private void OnGridRemove(EntityUid uid, MapGridComponent component, ComponentShutdown args)
+    private void OnGridRemove(EntityUid uid, MapGridComponent component, ref ComponentShutdown args)
     {
         // Grid lifecycle events have one authoritative component subscriber.
         // Flush retained contacts before the carrier's broadphase disappears.

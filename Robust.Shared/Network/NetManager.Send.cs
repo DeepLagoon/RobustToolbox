@@ -12,6 +12,17 @@ public sealed partial class NetManager
     // We can't *just* thread pool everything though, because most messages still require strict ordering guarantees.
     // For this reason, we create an "encryption channel" per player and use that to do encryption of ordered messages.
 
+    private long _encryptionBytes;
+
+    internal static bool CanQueueState(INetChannel channel, int previousSize)
+    {
+        if (channel is not NetChannel real)
+            return true;
+        // A large initial map must not permanently suppress small subsequent deltas.
+        var estimate = Math.Clamp(previousSize, 1024, 1024 * 1024);
+        return real.Connection.CanQueueMessage(NetDeliveryMethod.ReliableUnordered, estimate);
+    }
+
     private void SetupEncryptionChannel(NetChannel netChannel)
     {
         if (!_config.GetCVar(CVars.NetEncryptionThread))
@@ -21,7 +32,7 @@ public sealed partial class NetManager
         // This is to ensure consistency of behavior between local testing and production scenarios.
 
         var channel = Channel.CreateBounded<EncryptChannelItem>(
-            new BoundedChannelOptions(_config.GetCVar(CVars.NetEncryptionThreadChannelSize))
+            new BoundedChannelOptions(Math.Clamp(_config.GetCVar(CVars.NetEncryptionThreadChannelSize), 1, 65536))
             {
                 FullMode = BoundedChannelFullMode.Wait,
                 SingleReader = true,
@@ -42,11 +53,25 @@ public sealed partial class NetManager
         {
             try
             {
+                // Let in-flight ACKs release space without blocking the game thread or
+                // letting a new ordered message overtake the old one.
+                if (item.Reliable)
+                {
+                    for (var attempt = 0; attempt < 20 && netChannel.IsConnected &&
+                         !netChannel.Connection.CanQueueMessage(item.Method, item.Message.LengthBytes + NetEncryption.EncryptionOverhead); attempt++)
+                        await Task.Delay(10).ConfigureAwait(false);
+                }
                 CoreEncryptSendMessage(netChannel, item);
             }
             catch (Exception e)
             {
                 _logger.Error($"Error while encrypting message for send on channel {netChannel}: {e}");
+                if (item.Reliable)
+                    netChannel.Disconnect("Unable to send reliable game data. Please reconnect.");
+            }
+            finally
+            {
+                ReleaseEncryptionBudget(netChannel, item.Capacity);
             }
         }
     }
@@ -73,56 +98,58 @@ public sealed partial class NetManager
             Message = packet,
             Method = method,
             SequenceChannel = seqChannel,
-            Owner = this,
-            RobustMessage = message,
+            Capacity = packet.Data.Length,
         };
 
-        // If the message is ordered, we have to send it to the encryption channel.
-        if (method is NetDeliveryMethod.ReliableOrdered
-            or NetDeliveryMethod.ReliableSequenced
-            or NetDeliveryMethod.UnreliableSequenced)
+        // PVS already runs on workers. Independent messages do not need to
+        // change threads twice. Ordered sends always use the same FIFO.
+        if (channel.EncryptionChannel is not { } writer ||
+            (method is NetDeliveryMethod.Unreliable or NetDeliveryMethod.ReliableUnordered &&
+             Environment.CurrentManagedThreadId != _mainThreadId))
         {
-            if (channel.EncryptionChannel is { } encryptionChannel)
-            {
-                var task = encryptionChannel.WriteAsync(item);
-                if (!task.IsCompletedSuccessfully)
-                    task.AsTask().Wait();
-            }
-            else
-            {
-                CoreEncryptSendMessage(channel, item);
-            }
+            CoreEncryptSendMessage(channel, item);
+            return;
         }
-        else
-        {
-            if (Environment.CurrentManagedThreadId == _mainThreadId)
-            {
-                ThreadPool.UnsafeQueueUserWorkItem(
-                    static state => CoreEncryptSendMessage(state.channel, state.item),
-                    new
-                    {
-                        channel, item
-                    },
-                    preferLocal: true);
-            }
-            else
-            {
-                CoreEncryptSendMessage(channel, item);
-            }
-        }
+
+        var local = Interlocked.Add(ref channel.PendingEncryptionBytes, item.Capacity);
+        var total = Interlocked.Add(ref _encryptionBytes, item.Capacity);
+        if (local <= 32L * 1024 * 1024 && total <= 256L * 1024 * 1024 && writer.TryWrite(item))
+            return;
+
+        ReleaseEncryptionBudget(channel, item.Capacity);
+        channel.Connection.Peer.RecycleUnsentMessage(packet);
+        if (item.Reliable)
+            channel.Disconnect("Reliable game data queue is full. Please reconnect.");
+    }
+
+    private void ReleaseEncryptionBudget(NetChannel channel, int capacity)
+    {
+        Interlocked.Add(ref channel.PendingEncryptionBytes, -capacity);
+        Interlocked.Add(ref _encryptionBytes, -capacity);
     }
 
     private static void CoreEncryptSendMessage(NetChannel channel, EncryptChannelItem item)
     {
-        channel.Encryption?.Encrypt(item.Message);
-
-        var result = channel.Connection.Peer.SendMessage(item.Message, channel.Connection, item.Method, item.SequenceChannel);
-        if (result is not (NetSendResult.Sent or NetSendResult.Queued))
+        var connection = channel.Connection;
+        if (!channel.IsConnected)
         {
-            // Logging stack trace here won't be useful as it'll likely be thread pooled on production scenarios.
-            item.Owner._logger.Warning(
-                $"Failed to send message {item.RobustMessage} to {channel} via Lidgren: {result}");
+            connection.Peer.RecycleUnsentMessage(item.Message);
+            return;
         }
+        try
+        {
+            channel.Encryption?.Encrypt(item.Message);
+        }
+        catch
+        {
+            connection.Peer.RecycleUnsentMessage(item.Message);
+            throw;
+        }
+
+        // SendMessage owns the packet, including on admission failure.
+        var result = connection.Peer.SendMessage(item.Message, connection, item.Method, item.SequenceChannel);
+        if (item.Reliable && result is not (NetSendResult.Sent or NetSendResult.Queued or NetSendResult.FailedNotConnected))
+            channel.Disconnect($"Reliable game data delivery failed ({result}). Please reconnect.");
     }
 
     private struct EncryptChannelItem
@@ -130,7 +157,7 @@ public sealed partial class NetManager
         public required NetOutgoingMessage Message;
         public required NetDeliveryMethod Method;
         public required int SequenceChannel;
-        public required NetMessage RobustMessage;
-        public required NetManager Owner;
+        public required int Capacity;
+        public readonly bool Reliable => Method >= NetDeliveryMethod.ReliableUnordered;
     }
 }

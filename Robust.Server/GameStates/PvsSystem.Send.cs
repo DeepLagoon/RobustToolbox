@@ -15,7 +15,6 @@ internal sealed partial class PvsSystem
 {
     // Bulk creation states can fill the reliable transport window several times.
     // Ordinary reliable updates remain unpaced; only large snapshots wait for a real ACK.
-    private const int BulkStateThreshold = 64 * 1024;
     private const uint SnapshotRetrySeconds = 5;
     private int _nextSendSession;
 
@@ -78,12 +77,14 @@ internal sealed partial class PvsSystem
             };
 
             _netMan.ServerSendMessage(msg, data.Session.Channel);
+            if (msg.HasWritten)
+                data.LastWireBytes = msg.MsgSize;
             if (data.Timing.Measured && msg.HasWritten)
                 data.Timing.WireBytes = msg.MsgSize;
             // The channel can disconnect between our check and the network manager's check.
             if (msg.HasWritten && msg.ShouldSendReliably())
             {
-                if (data.FromTick == GameTick.Zero || data.Grids.Paced || msg.MsgSize >= BulkStateThreshold)
+                if (data.FromTick == GameTick.Zero || data.Grids.Paced || msg.MsgSize >= MsgState.BulkStateThreshold)
                 {
                     data.PendingSnapshotTick = sendTick;
                     data.SnapshotRetryTick = sendTick + SnapshotRetrySeconds * _gameTiming.TickRate;

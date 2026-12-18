@@ -239,7 +239,8 @@ public sealed class InitialStateBacklogTest : RobustIntegrationTest
             callbacks[typeof(MsgState)] = message =>
             {
                 var state = (MsgState) message;
-                if (state.MsgSize > MsgState.ReliableThreshold)
+                // Ignore small lobby deltas. The non-bulk fixture alone contains 2 KiB of random bytes.
+                if (state.MsgSize > 1024)
                     received.Add((state.State, state.MsgSize));
                 original(message);
             };
@@ -340,7 +341,7 @@ public sealed class InitialStateBacklogTest : RobustIntegrationTest
             var full = received.Where(state => state.FromSequence == GameTick.Zero).ToArray();
             Assert.That(full.Length, Is.EqualTo(waitForRetry ? 2 : 1),
                 "A slow initial receiver must not accumulate a full-world replay on every server tick");
-            Assert.That(full[0].PayloadSize, Is.GreaterThan(MsgState.ReliableThreshold));
+            Assert.That(full[0].PayloadSize, Is.GreaterThan(1024));
         });
         await RunTicksSync(server, client, 10);
         await server.WaitAssertion(() =>

@@ -273,9 +273,17 @@ internal sealed class EntityNetDiagnostics
         private readonly Dictionary<TimingKey, (long Count, long Time)> _rows = new();
         private long _overflowCount;
         private long _overflowTime;
+        // The slowest single call can be outside the bounded aggregate table or its top rows.
+        private TimingKey? _slowest;
+        private long _slowestTime;
 
         public void Add(TimingKey key, long time)
         {
+            if (time > _slowestTime)
+            {
+                _slowest = key;
+                _slowestTime = time;
+            }
             if (_rows.TryGetValue(key, out var old))
                 _rows[key] = (old.Count + 1, old.Time + time);
             else if (_rows.Count < RowLimit)
@@ -291,17 +299,22 @@ internal sealed class EntityNetDiagnostics
         {
             output.Append(CultureInfo.InvariantCulture,
                 $" {label}_rows={_rows.Count} {label}_overflow_calls={_overflowCount} {label}_overflow_ms={Ms(_overflowTime):F3}");
+            if (_slowest is { } slowest)
+                output.Append(CultureInfo.InvariantCulture,
+                    $" {label}_slowest={Describe(slowest)} {label}_slowest_ms={Ms(_slowestTime):F3}");
             var n = 0;
             foreach (var (key, (count, time)) in _rows.OrderByDescending(row => row.Value.Time).Take(LogRowLimit))
             {
                 n++;
-                var name = key.Handler == null
-                    ? TypeName(key.Type)
-                    : $"{TypeName(key.Type)}/{key.Stage}/{TypeName(key.Handler.DeclaringType) ?? "<dynamic>"}.{key.Handler.Name}";
+                var name = Describe(key);
                 output.Append(CultureInfo.InvariantCulture,
                     $" {label}{n}={name} {label}{n}_calls={count} {label}{n}_ms={Ms(time):F3}");
             }
         }
+
+        private static string? Describe(TimingKey key) => key.Handler == null
+            ? TypeName(key.Type)
+            : $"{TypeName(key.Type)}/{key.Stage}/{TypeName(key.Handler.DeclaringType) ?? "<dynamic>"}.{key.Handler.Name}";
 
         private static string? TypeName(Type? type) => type?.IsGenericType == true
             ? type.GetGenericTypeDefinition().FullName
@@ -310,7 +323,8 @@ internal sealed class EntityNetDiagnostics
         public void Clear()
         {
             _rows.Clear();
-            _overflowCount = _overflowTime = 0;
+            _overflowCount = _overflowTime = _slowestTime = 0;
+            _slowest = null;
         }
     }
 }

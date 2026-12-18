@@ -1,13 +1,13 @@
 using System;
+using Arch.LowLevel.Jagged;
 using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.Linq;
-using System.Numerics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using Robust.Shared.Collections;
 using Robust.Shared.Reflection;
-using Robust.Shared.Prototypes;
 using Robust.Shared.Utility;
 
 namespace Robust.Shared.GameObjects
@@ -105,14 +105,12 @@ namespace Robust.Shared.GameObjects
     {
         internal delegate void DirectedEventHandler(EntityUid uid, IComponent comp, ref Unit args);
 
+
         /// <summary>
-        /// Max size of a components event subscription linked list.
-        /// Used to limit the stackalloc in <see cref="EntDispatch"/>
+        /// Component event handlers indexed by <see cref="EventIdx"/>, then <see cref="CompIdx.Value"/>.
+        /// Built lazily per event type.
         /// </summary>
-        /// <remarks>
-        /// SS14 currently requires only 18, I doubt it will ever need to exceed 256.
-        /// </remarks>
-        private const int MaxEventLinkedListSize = 256;
+        private DirectedEventHandler?[]?[] _compEventHandlersById = [];
 
         /// <summary>
         /// Constructs a new instance of <see cref="EntityEventBus"/>.
@@ -177,8 +175,32 @@ namespace Robust.Shared.GameObjects
         public void RaiseComponentEvent<TEvent>(EntityUid uid, IComponent component, CompIdx type, ref TEvent args)
             where TEvent : notnull
         {
-            if (_compEventSubs[type.Value].TryGetValue(typeof(TEvent), out var handler))
+            var id = EventIdx.Of<TEvent>();
+            var byId = _compEventHandlersById;
+            var handlers = (uint) id < (uint) byId.Length ? byId[id] : null;
+            handlers ??= BuildCompEventHandlers(id, typeof(TEvent));
+
+            if ((uint) type.Value < (uint) handlers.Length && handlers[type.Value] is { } handler)
                 handler(uid, component, ref Unsafe.As<TEvent, Unit>(ref args));
+        }
+
+        private DirectedEventHandler?[] BuildCompEventHandlers(int id, Type eventType)
+        {
+            var subs = _compEventSubs;
+            var handlers = new DirectedEventHandler?[subs.Length];
+            for (var i = 0; i < subs.Length; i++)
+            {
+                if (subs[i] is { } compSubs && compSubs.TryGetValue(eventType, out var handler))
+                    handlers[i] = handler;
+            }
+
+            var byId = _compEventHandlersById;
+            if (byId.Length <= id)
+                Array.Resize(ref byId, Math.Max(id + 1, byId.Length * 2));
+
+            byId[id] = handlers;
+            _compEventHandlersById = byId;
+            return handlers;
         }
 
         public void OnlyCallOnRobustUnitTestISwearToGodPleaseSomebodyKillThisNightmare()
@@ -190,54 +212,62 @@ namespace Robust.Shared.GameObjects
         public void RaiseLocalEvent<TEvent>(EntityUid uid, TEvent args, bool broadcast = false)
             where TEvent : notnull
         {
-            var type = typeof(TEvent);
             ref var unitRef = ref Unsafe.As<TEvent, Unit>(ref args);
 
-            RaiseLocalEventCore(uid, ref unitRef, type, broadcast);
+            RaiseLocalEventCore(uid, ref unitRef, GetEventData(EventIdx.Of<TEvent>()), broadcast);
         }
 
         /// <inheritdoc />
         public void RaiseLocalEvent(EntityUid uid, object args, bool broadcast = false)
         {
             var type = args.GetType();
-            ref var unitRef = ref Unsafe.As<object, Unit>(ref args);
+            ref var unitRef = ref ExtractUnitRef(ref args, type);
 
-            RaiseLocalEventCore(uid, ref unitRef, type, broadcast);
+            RaiseLocalEventCore(uid, ref unitRef, _eventData.GetValueOrDefault(type), broadcast);
         }
 
         public void RaiseLocalEvent<TEvent>(EntityUid uid, ref TEvent args, bool broadcast = false)
             where TEvent : notnull
         {
-            var type = typeof(TEvent);
             ref var unitRef = ref Unsafe.As<TEvent, Unit>(ref args);
 
-            RaiseLocalEventCore(uid, ref unitRef, type, broadcast);
+            RaiseLocalEventCore(uid, ref unitRef, GetEventData(EventIdx.Of<TEvent>()), broadcast);
         }
 
         public void RaiseLocalEvent(EntityUid uid, ref object args, bool broadcast = false)
         {
             var type = args.GetType();
-            ref var unitRef = ref Unsafe.As<object, Unit>(ref args);
+            ref var unitRef = ref ExtractUnitRef(ref args, type);
 
-            RaiseLocalEventCore(uid, ref unitRef, type, broadcast);
+            RaiseLocalEventCore(uid, ref unitRef, _eventData.GetValueOrDefault(type), broadcast);
         }
 
-        private void RaiseLocalEventCore(EntityUid uid, ref Unit unitRef, Type type, bool broadcast)
+        /// <summary>
+        /// The subscriptions for an event. Null if nothing subscribes to it.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private EventData? GetEventData(int eventId)
         {
-            if (!_eventData.TryGetValue(type, out var subs))
+            var byId = _eventDataById;
+            return (uint) eventId < (uint) byId.Length ? byId[eventId] : null;
+        }
+
+        private void RaiseLocalEventCore(EntityUid uid, ref Unit unitRef, EventData? subs, bool broadcast)
+        {
+            if (subs == null)
                 return;
 
-            if (subs.IsOrdered)
+            if (subs.IsOrdered && !subs.OrderingUpToDate)
             {
-                RaiseLocalOrdered(uid, type, subs, ref unitRef, broadcast);
-                return;
+                UpdateOrderSeq(subs.Type, subs);
+                // Only this event's handler order changed.
+                subs.Archetypes = [];
             }
 
-            EntDispatch(uid, type, subs.Id, ref unitRef);
-
-            // we also broadcast it so the call site does not have to.
-            if (broadcast)
-                ProcessSingleEventCore(EventSource.Local, ref unitRef, subs);
+            if (broadcast && subs.BroadcastRegistrations.Count > 0)
+                EntDispatchMerged(uid, subs, subs.BroadcastRegistrations.Span, ref unitRef);
+            else
+                EntDispatch(uid, subs, ref unitRef);
         }
 
         /// <inheritdoc />
@@ -251,7 +281,7 @@ namespace Robust.Shared.GameObjects
                 handler(uid, (TComp) comp, tev);
             }
 
-            EntAddSubscription(CompIdx.Index<TComp>(), typeof(TComp), typeof(TEvent), EventHandler);
+            EntAddSubscription(CompIdx.Index<TComp>(), typeof(TComp), typeof(TEvent), handler.Method.DeclaringType, EventHandler);
         }
 
         public void SubscribeLocalEvent<TComp, TEvent>(
@@ -268,7 +298,7 @@ namespace Robust.Shared.GameObjects
                 handler(uid, (TComp) comp, tev);
             }
 
-            EntAddSubscription(CompIdx.Index<TComp>(), typeof(TComp), typeof(TEvent), EventHandler, orderType, before, after);
+            EntAddSubscription(CompIdx.Index<TComp>(), typeof(TComp), typeof(TEvent), handler.Method.DeclaringType, EventHandler, orderType, before, after);
         }
 
         public void SubscribeLocalEvent<TComp, TEvent>(ComponentEventRefHandler<TComp, TEvent> handler)
@@ -280,7 +310,7 @@ namespace Robust.Shared.GameObjects
                 handler(uid, (TComp) comp, ref tev);
             }
 
-            EntAddSubscription(CompIdx.Index<TComp>(), typeof(TComp), typeof(TEvent), EventHandler);
+            EntAddSubscription(CompIdx.Index<TComp>(), typeof(TComp), typeof(TEvent), handler.Method.DeclaringType, EventHandler);
         }
 
         public void SubscribeLocalEvent<TComp, TEvent>(ComponentEventRefHandler<TComp, TEvent> handler, Type orderType,
@@ -293,7 +323,7 @@ namespace Robust.Shared.GameObjects
                 handler(uid, (TComp) comp, ref tev);
             }
 
-            EntAddSubscription(CompIdx.Index<TComp>(), typeof(TComp), typeof(TEvent), EventHandler, orderType, before, after);
+            EntAddSubscription(CompIdx.Index<TComp>(), typeof(TComp), typeof(TEvent), handler.Method.DeclaringType, EventHandler, orderType, before, after);
         }
 
         public void SubscribeLocalEvent<TComp, TEvent>(EntityEventRefHandler<TComp, TEvent> handler, Type orderType,
@@ -306,7 +336,7 @@ namespace Robust.Shared.GameObjects
                 handler(new Entity<TComp>(uid, (TComp) comp), ref tev);
             }
 
-            EntAddSubscription(CompIdx.Index<TComp>(), typeof(TComp), typeof(TEvent), EventHandler, orderType, before, after);
+            EntAddSubscription(CompIdx.Index<TComp>(), typeof(TComp), typeof(TEvent), handler.Method.DeclaringType, EventHandler, orderType, before, after);
         }
 
         /// <inheritdoc />
@@ -343,6 +373,7 @@ namespace Robust.Shared.GameObjects
             {
                 CompIdx.RefArray(ref _eventSubsUnfrozen, reg.Idx) ??= new();
                 CompIdx.RefArray(ref _compEventSubsUnfrozen, reg.Idx) ??= new();
+                CompIdx.RefArray(ref _compEventSubsDeclaringTypes, reg.Idx) ??= new();
             }
         }
 
@@ -366,6 +397,19 @@ namespace Robust.Shared.GameObjects
             _subscriptionLock = true;
             _eventData = _eventDataUnfrozen.ToFrozenDictionary();
 
+            var byId = Array.Empty<EventData?>();
+            foreach (var (type, data) in _eventData)
+            {
+                data.Archetypes = [];
+
+                var id = EventIdx.Of(type);
+                if (byId.Length <= id)
+                    Array.Resize(ref byId, Math.Max(id + 1, byId.Length * 2));
+                byId[id] = data;
+            }
+
+            _eventDataById = byId;
+
             _eventSubs = TrimNull(_eventSubsUnfrozen)
                 .Select(dict => dict?.ToFrozenDictionary()!)
                 .ToArray();
@@ -373,18 +417,9 @@ namespace Robust.Shared.GameObjects
             _compEventSubs = TrimNull(_compEventSubsUnfrozen)
                 .Select(dict => dict?.ToFrozenDictionary()!)
                 .ToArray();
+            _compEventHandlersById = [];
 
             CalcOrdering();
-
-            // The common case is a single unordered transform listener on an otherwise ordinary entity.
-            var transform = CompIdx.Index<TransformComponent>().Value;
-            if (_eventData.TryGetValue(typeof(MoveEvent), out var move) && !move.IsOrdered &&
-                transform < _eventSubs.Length && _eventSubs[transform] is { } subs &&
-                subs.TryGetValue(typeof(MoveEvent), out var listener))
-            {
-                _moveEventId = move.Id;
-                _transformMoveHandler = listener.Handler;
-            }
         }
 
         public void OnComponentRemoved(in RemovedComponentEventArgs e)
@@ -396,6 +431,7 @@ namespace Robust.Shared.GameObjects
             CompIdx compType,
             Type compTypeObj,
             Type eventType,
+            Type? declaringType,
             DirectedEventHandler handler,
             Type? orderType = null,
             Type[]? before = null,
@@ -415,7 +451,12 @@ namespace Robust.Shared.GameObjects
             if (eventType.GetCustomAttribute<ComponentEventAttribute>() is { } attr)
             {
                 if (!_compEventSubsUnfrozen[compType.Value]!.TryAdd(eventType, handler))
-                    throw new InvalidOperationException($"Duplicate Subscriptions for comp={compTypeObj}, event={eventType.Name}");
+                {
+                    var original = _compEventSubsDeclaringTypes[compType.Value]![(eventType, true)]?.Name;
+                    throw new InvalidOperationException($"Duplicate Subscriptions for comp={compTypeObj}, event={eventType.Name}, original={original}, new={declaringType?.Name}");
+                }
+
+                _compEventSubsDeclaringTypes[compType.Value]![(eventType, true)] = declaringType;
 
                 // An exclusive component-event is only raised via RaiseComponentEvent, hence it don't need a normal
                 // directed event subscription
@@ -427,368 +468,151 @@ namespace Robust.Shared.GameObjects
             var reg = new DirectedRegistration(orderData, handler);
 
             if (!_eventSubsUnfrozen[compType.Value]!.TryAdd(eventType, reg))
-                throw new InvalidOperationException($"Duplicate Subscriptions for comp={compTypeObj}, event={eventType.Name}");
-
-            RegisterCommon(eventType, reg.Ordering, out var data);
-            reg.EventId = data.Id;
-            _eventSubsInv.GetOrNew(eventType).Add(compType);
-        }
-
-        private int _moveEventId = -1;
-        private DirectedEventHandler? _transformMoveHandler;
-
-        internal void RaiseMoveEvent(EntityUid uid, TransformComponent transform, ref MoveEvent ev)
-        {
-            // The caller supplies the transform itself. Only bypass the directed table for
-            // an unordered, single listener. Nested moves see any subscription changes.
-            if (transform.SoleMoveListener && !transform.Deleted && _transformMoveHandler != null &&
-                ev.Sender == uid && ReferenceEquals(ev.Component, transform))
             {
-                _transformMoveHandler(ev.Sender, transform, ref Unsafe.As<MoveEvent, Unit>(ref ev));
-                return;
+                var original = _compEventSubsDeclaringTypes[compType.Value]![(eventType, false)]?.Name;
+                throw new InvalidOperationException($"Duplicate Subscriptions for comp={compTypeObj}, event={eventType.Name}, original={original}, new={declaringType?.Name}");
             }
 
-            RaiseLocalEvent(ev.Sender, ref ev);
+            _compEventSubsDeclaringTypes[compType.Value]![(eventType, false)] = declaringType;
+
+            RegisterCommon(eventType, reg.Ordering, out _);
+            _eventSubsInv.GetOrNew(eventType).Add(compType);
         }
 
         private void EntAddEntity(EntityUid euid)
         {
-            // odds are at least 1 component will subscribe to an event on the entity, so just
-            // preallocate the table now. Dispatch does not need to check this later.
-            _entEventTables.Add(euid, new EventTable());
+            _entMan.ArchetypeAddEntity(euid);
         }
 
         private void EntRemoveEntity(EntityUid euid)
         {
-            _entEventTables.Remove(euid);
+            _entMan.ArchetypeRemoveEntity(euid);
         }
-
-        private readonly ConditionalWeakTable<EntityPrototype, EventTableCapacity> _prototypeEventCapacities = new();
-
-        // A prototype's immutable subscription shape is shared, but component
-        // instances and dispatch lists always remain private to each entity.
-        internal void PrepareEntityPrototypeTable(EntityUid uid, EntityPrototype prototype)
-        {
-            DebugTools.Assert(_subscriptionLock);
-            if (!_prototypeEventCapacities.TryGetValue(prototype, out var capacity))
-            {
-                var components = new HashSet<CompIdx> { CompIdx.Index<MetaDataComponent>(), CompIdx.Index<TransformComponent>() };
-                foreach (var entry in prototype.Components.Values)
-                    if (_comFac.TryGetRegistration(entry.Component.GetType(), out var registration))
-                        components.Add(registration.Idx);
-                var events = new HashSet<int>();
-                var nodes = 0;
-                foreach (var component in components)
-                {
-                    var subscriptions = _eventSubs[component.Value];
-                    nodes = checked(nodes + subscriptions.Count);
-                    foreach (var subscription in subscriptions.Values) events.Add(subscription.EventId);
-                }
-                capacity = new EventTableCapacity(nodes, events.Count);
-                _prototypeEventCapacities.Add(prototype, capacity);
-            }
-            var table = _entEventTables[uid];
-            table.EventIndices.EnsureCapacity(capacity.Events);
-            if (capacity.Nodes > table.ComponentLists.Length)
-                GrowEventTable(table, checked((int) BitOperations.RoundUpToPowerOf2((uint) capacity.Nodes)));
-            table.Version++;
-        }
-
-        private sealed record EventTableCapacity(int Nodes, int Events);
 
         private void EntAddComponent(EntityUid euid, CompIdx compType, IComponent component)
         {
             DebugTools.Assert(_subscriptionLock);
-
-            var eventTable = _entEventTables[euid];
-            eventTable.Version++;
-            var compSubs = _eventSubs[compType.Value];
-
-            foreach (var subscription in compSubs.Values)
-            {
-                if (eventTable.Free < 0)
-                    GrowEventTable(eventTable);
-
-                DebugTools.Assert(eventTable.Free >= 0);
-
-                ref var indices = ref CollectionsMarshal.GetValueRefOrAddDefault(
-                    eventTable.EventIndices,
-                    subscription.EventId,
-                    out var exists);
-
-                // Allocate linked list entry by popping free list.
-                var entryIdx = eventTable.Free;
-                ref var entry = ref eventTable.ComponentLists[entryIdx];
-                eventTable.Free = entry.Next;
-
-                // Set it up
-                entry.Component = compType;
-                entry.ComponentInstance = component;
-                entry.Next = exists ? indices.Start : -1;
-
-                // Assign new list entry to EventIndices dictionary.
-                indices.Start = entryIdx;
-                indices.Count++;
-                if (subscription.EventId == _moveEventId)
-                {
-                    if (component is TransformComponent transform)
-                        transform.SoleMoveListener = indices.Count == 1;
-                    else if (indices.Count == 2 &&
-                             eventTable.ComponentLists[entry.Next].ComponentInstance is TransformComponent previous)
-                        previous.SoleMoveListener = false;
-                }
-                if (indices.Count > MaxEventLinkedListSize)
-                    throw new NotSupportedException($"Exceeded maximum event linked list size. Need to implement stackalloc fallback.");
-            }
-        }
-
-        private static void GrowEventTable(EventTable table)
-            => GrowEventTable(table, checked(table.ComponentLists.Length * 2));
-
-        private static void GrowEventTable(EventTable table, int newSize)
-        {
-            var oldArray = table.ComponentLists;
-            var newArray = GC.AllocateUninitializedArray<EventTableListEntry>(newSize);
-            Array.Copy(oldArray, newArray, oldArray.Length);
-
-            InitEventTableFreeList(newArray, newArray.Length, oldArray.Length);
-            // Pre-sizing can happen after the required metadata/transform
-            // components were added. Preserve their remaining free entries.
-            newArray[^1].Next = table.Free;
-
-            table.Free = oldArray.Length;
-            table.ComponentLists = newArray;
-        }
-
-        private static void InitEventTableFreeList(Span<EventTableListEntry> entries, int end, int start)
-        {
-            var lastFree = -1;
-            for (var i = end - 1; i >= start; i--)
-            {
-                ref var entry = ref entries[i];
-                entry.Component = default;
-                entry.Next = lastFree;
-                lastFree = i;
-            }
+            _entMan.ArchetypeAddComponent(euid, compType);
         }
 
         private void EntRemoveComponent(EntityUid euid, CompIdx compType)
         {
-            var eventTable = _entEventTables[euid];
-            eventTable.Version++;
-            var compSubs = _eventSubs[compType.Value];
+            _entMan.ArchetypeRemoveComponent(euid, compType);
+        }
 
-            foreach (var subscription in compSubs.Values)
+        /// <param name="DenseIndex">Dense storage index of the component, or -1.</param>
+        internal readonly record struct ArchetypeEventEntry(CompIdx Component, int DenseIndex, DirectedRegistration Registration);
+
+        /// <summary>
+        /// All directed events handled on an archetype with their handlers in order.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal Dictionary<Type, ArchetypeEventEntry[]> GetEventTable(int archetype)
+        {
+            var table = new Dictionary<Type, ArchetypeEventEntry[]>();
+            foreach (var data in _eventData.Values)
             {
-                ref var indices = ref CollectionsMarshal.GetValueRefOrNullRef(eventTable.EventIndices, subscription.EventId);
-                if (Unsafe.IsNullRef(ref indices))
+                var entries = GetArchetypeEntries(data, archetype);
+                if (entries.Length > 0)
+                    table[data.Type] = entries;
+            }
+
+            return table;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private ArchetypeEventEntry[] GetArchetypeEntries(EventData data, int archetype)
+        {
+            var index = _entMan.GetDispatchIndex(archetype);
+            var archetypes = data.Archetypes;
+            return ((uint) index < (uint) archetypes.Length ? archetypes[index] : null)
+                   ?? BuildArchetypeEntries(data, archetype, index);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private ArchetypeEventEntry[] BuildArchetypeEntries(EventData data, int archetype, int index)
+        {
+            var list = new List<ArchetypeEventEntry>();
+            foreach (var comp in _entMan.GetArchetype(archetype).Components)
+            {
+                if (comp.Value < _eventSubs.Length &&
+                    _eventSubs[comp.Value] is { } compSubs &&
+                    compSubs.TryGetValue(data.Type, out var reg))
                 {
-                    DebugTools.Assert("This should not be possible. Were the events for this component never added?");
+                    list.Add(new ArchetypeEventEntry(comp, _entMan.GetDenseIndex(comp), reg));
+                }
+            }
+
+            // Sorted by subscription order (stable, so equal orders keep component order).
+            var entries = list.Count == 0
+                ? Array.Empty<ArchetypeEventEntry>()
+                : list.OrderBy(e => e.Registration.Order).ToArray();
+
+            var archetypes = data.Archetypes;
+            if (archetypes.Length <= index)
+            {
+                Array.Resize(ref archetypes, Math.Max(index + 1, Math.Max(_entMan.DispatchArchetypeCount, archetypes.Length * 2)));
+                data.Archetypes = archetypes;
+            }
+
+            archetypes[index] = entries;
+            return entries;
+        }
+
+        private void EntDispatch(EntityUid euid, EventData data, ref Unit args)
+        {
+            var archetype = _entMan.GetArchetypeIndex(euid);
+            if (archetype == EntityManager.NoArchetype)
+                return;
+
+            var entries = GetArchetypeEntries(data, archetype);
+
+            // The table is shared and never modified, so handlers adding / removing components can't break this loop.
+            // Components are fetched per handler: removed ones are skipped, added ones aren't raised on.
+            foreach (var entry in entries)
+            {
+                if (_entMan.TryGetComponentForEvent(euid, entry.Component, entry.DenseIndex, out var comp))
+                    entry.Registration.Handler(euid, comp, ref args);
+            }
+        }
+
+        /// <summary>
+        /// Raises directed and broadcast handlers together, both already sorted by order. On equal order directed
+        /// handlers run first.
+        /// </summary>
+        private void EntDispatchMerged(EntityUid euid, EventData data, ReadOnlySpan<BroadcastRegistration> broadcast, ref Unit args)
+        {
+            ReadOnlySpan<ArchetypeEventEntry> directed = default;
+            var archetype = _entMan.GetArchetypeIndex(euid);
+            if (archetype != EntityManager.NoArchetype)
+                directed = GetArchetypeEntries(data, archetype);
+
+            var i = 0;
+            var j = 0;
+            while (i < directed.Length || j < broadcast.Length)
+            {
+                if (j >= broadcast.Length || (i < directed.Length && directed[i].Registration.Order <= broadcast[j].Order))
+                {
+                    var entry = directed[i++];
+                    if (_entMan.TryGetComponentForEvent(euid, entry.Component, entry.DenseIndex, out var comp))
+                        entry.Registration.Handler(euid, comp, ref args);
                     continue;
                 }
 
-                var entryIdx = indices.Start;
-                ref var entry = ref eventTable.ComponentLists[entryIdx];
-
-                if (indices.Count == 1)
-                {
-                    // Last entry for this event type, remove from dict.
-                    DebugTools.AssertEqual(entry.Next, -1);
-                    eventTable.EventIndices.Remove(subscription.EventId);
-                }
-                else
-                {
-                    ref var updateNext = ref indices.Start;
-
-                    // Go over linked list to find index of component.
-                    while (entry.Component != compType)
-                    {
-                        updateNext = ref entry.Next;
-                        entryIdx = entry.Next;
-                        entry = ref eventTable.ComponentLists[entryIdx];
-                    }
-
-                    // Rewrite previous index to point to next in chain.
-                    updateNext = entry.Next;
-                    indices.Count--;
-                    if (subscription.EventId == _moveEventId && indices.Count == 1 &&
-                        eventTable.ComponentLists[indices.Start].ComponentInstance is TransformComponent transform)
-                        transform.SoleMoveListener = true;
-                }
-
-                if (subscription.EventId == _moveEventId && entry.ComponentInstance is TransformComponent removed)
-                    removed.SoleMoveListener = false;
-
-                // Push entry back onto free list.
-                entry.ComponentInstance = null!;
-                entry.Next = eventTable.Free;
-                eventTable.Free = entryIdx;
-            }
-        }
-
-        private readonly record struct EventTableDispatchEntry(CompIdx Component, int Entry);
-
-        private void EntDispatch(EntityUid euid, Type eventType, int eventId, ref Unit args)
-        {
-            if (!_entEventTables.TryGetValue(euid, out var eventTable))
-                return;
-
-            if (!eventTable.EventIndices.TryGetValue(eventId, out var indices))
-                return;
-
-            DebugTools.Assert(indices.Count > 0);
-            DebugTools.Assert(indices.Start >= 0);
-
-            var version = eventTable.Version;
-
-            // Fastpath no stackalloc
-            if (indices.Count == 1)
-            {
-                ref var entry = ref eventTable.ComponentLists[indices.Start];
-                var comp = entry.ComponentInstance;
-                var compIdx = entry.Component;
-                var compSubs = _eventSubs[compIdx.Value];
-
-                if (comp.Deleted)
-                    return;
-
-#if DEBUG
-                eventTable.DirectedDispatchDepth++;
-#endif
-                try
-                {
-                    compSubs[eventType].Handler(euid, comp, ref args);
-                }
-                finally
-                {
-#if DEBUG
-                    eventTable.DirectedDispatchDepth--;
-#endif
-                }
-
-                return;
-            }
-
-            // First, collect all subscribing components.
-            // This is to avoid infinite loops over the linked list if subscription handlers add or remove components.
-            Span<EventTableDispatchEntry> dispatchEntries = stackalloc EventTableDispatchEntry[indices.Count];
-            var idx = indices.Start;
-            for (var index = 0; index < dispatchEntries.Length; index++)
-            {
-                DebugTools.Assert(idx >= 0);
-                ref var entry = ref eventTable.ComponentLists[idx];
-                dispatchEntries[index] = new EventTableDispatchEntry(entry.Component, idx);
-                idx = entry.Next;
-            }
-
-            var fallback = false;
-#if DEBUG
-            eventTable.DirectedDispatchDepth++;
-#endif
-            try
-            {
-                foreach (var (compIdx, entry) in dispatchEntries)
-                {
-                    IComponent comp;
-
-                    // If we haven't degenned then just use the indexed component.
-                    if (!fallback && eventTable.Version == version)
-                    {
-                        comp = eventTable.ComponentLists[entry].ComponentInstance;
-                    }
-                    // Debug mode do NOT change components during eventbus, however still need it work in release (even if slow).
-                    else
-                    {
-                        fallback = true;
-
-                        if (!_entMan.TryGetComponent(euid, compIdx, out var fallbackComp))
-                            continue;
-
-                        comp = fallbackComp;
-                    }
-
-                    if (comp.Deleted)
-                        continue;
-
-                    var compSubs = _eventSubs[compIdx.Value];
-                    compSubs[eventType].Handler(euid, comp, ref args);
-                }
-            }
-            finally
-            {
-#if DEBUG
-                eventTable.DirectedDispatchDepth--;
-#endif
-            }
-        }
-
-        private EventTable? EntCollectOrdered(
-            EntityUid euid,
-            Type eventType,
-            int eventId,
-            List<OrderedEventDispatch> found)
-        {
-            if (!_entEventTables.TryGetValue(euid, out var eventTable))
-                return null;
-
-            if (!eventTable.EventIndices.TryGetValue(eventId, out var indices))
-                return null;
-
-            DebugTools.Assert(indices.Count > 0);
-            DebugTools.Assert(indices.Start >= 0);
-
-            for (var idx = indices.Start; idx != -1;)
-            {
-                ref var entry = ref eventTable.ComponentLists[idx];
-                var reg = _eventSubs[entry.Component.Value][eventType];
-                found.Add(new OrderedEventDispatch(reg, new EventTableDispatchEntry(entry.Component, idx)));
-                idx = entry.Next;
-            }
-
-            return eventTable;
-        }
-
-        private void DispatchOrderedComponent(
-            EntityUid uid,
-            EventTable eventTable,
-            int version,
-            in OrderedEventDispatch dispatch,
-            ref Unit args)
-        {
-            IComponent? component;
-            if (eventTable.Version == version)
-                component = eventTable.ComponentLists[dispatch.Entry.Entry].ComponentInstance;
-            else if (!_entMan.TryGetComponent(uid, dispatch.Entry.Component, out component))
-                return;
-
-            if (component.Deleted)
-                return;
-
-#if DEBUG
-            eventTable.DirectedDispatchDepth++;
-#endif
-            try
-            {
-                ((DirectedRegistration) dispatch.Registration).Handler(uid, component, ref args);
-            }
-            finally
-            {
-#if DEBUG
-                eventTable.DirectedDispatchDepth--;
-#endif
+                var handler = broadcast[j++];
+                if ((handler.Mask & EventSource.Local) != 0)
+                    handler.Handler(ref args);
             }
         }
 
         public void ClearSubscriptions()
         {
-            _moveEventId = -1;
-            _transformMoveHandler = null;
-            _prototypeEventCapacities.Clear();
             _subscriptionLock = false;
             _eventDataUnfrozen.Clear();
-            _entEventTables.Clear();
+            _eventDataById = [];
             _inverseEventSubscriptions.Clear();
             _compEventSubs = default!;
+            _compEventHandlersById = [];
             _eventSubs = default!;
             _eventData = FrozenDictionary<Type, EventData>.Empty;
             foreach (var sub in _eventSubsUnfrozen)
@@ -805,17 +629,15 @@ namespace Robust.Shared.GameObjects
         {
             _comFac.ComponentsAdded -= ComFacOnComponentsAdded;
 
-            _transformMoveHandler = null;
-
             // punishment for use-after-free
             _entMan = null!;
             _comFac = null!;
             _reflection = null!;
-            _entEventTables = null!;
             _compEventSubs = null!;
             _eventSubs = null!;
             _eventSubsUnfrozen = null!;
             _compEventSubsUnfrozen = null!;
+            _compEventSubsDeclaringTypes = null!;
             _eventSubsInv = null!;
         }
 
@@ -823,51 +645,11 @@ namespace Robust.Shared.GameObjects
             : OrderedRegistration(ordering)
         {
             public readonly DirectedEventHandler Handler = handler;
-            public int EventId;
 
             public void SetOrder(int order)
             {
                 Order = order;
             }
-        }
-
-        internal sealed class EventTable
-        {
-            private const int InitialListSize = 8;
-
-            // Event -> { Comp, Comp, ... } is stored in a simple linked list.
-            // EventIndices contains indices into ComponentLists where linked list nodes start.
-            // Free contains the first free linked list node, or -1 if there is none.
-            // Free nodes form their own linked list.
-            // ComponentList is the actual region of memory containing linked list nodes.
-            // Dense bus-local IDs make the backing entries reference-free for the GC.
-            public readonly Dictionary<int, EventTableIndices> EventIndices = new();
-            public int Free;
-            public int Version;
-#if DEBUG
-            public int DirectedDispatchDepth;
-#endif
-            public EventTableListEntry[] ComponentLists = new EventTableListEntry[InitialListSize];
-
-            public EventTable()
-            {
-                InitEventTableFreeList(ComponentLists, ComponentLists.Length, 0);
-                Free = 0;
-            }
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        internal struct EventTableIndices
-        {
-            public int Start;
-            public int Count;
-        }
-
-        internal struct EventTableListEntry
-        {
-            public int Next;
-            public CompIdx Component;
-            public IComponent ComponentInstance;
         }
 
         /// <summary>

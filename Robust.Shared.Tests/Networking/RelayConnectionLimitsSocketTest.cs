@@ -110,6 +110,33 @@ public sealed class RelayConnectionLimitsSocketTest
     }
 
     [Test]
+    public void PendingApprovalsDoNotConsumeActiveSlotsAndCanFinishAtCapacity()
+    {
+        var server = StartServer(requireApproval: true);
+        server.Configuration.RelayConnectionLimits = new NetRelayConnectionLimits([IPAddress.Loopback]);
+        server.Configuration.MaximumPendingApprovals = 4;
+        var clients = new List<NetClient>();
+        var requests = new List<NetIncomingMessage>();
+        for (var i = 0; i < 4; i++)
+        {
+            clients.Add(Connect(server));
+            requests.Add(Receive(server, NetIncomingMessageType.ConnectionApproval));
+        }
+        Assert.That(server.ConnectionsCount, Is.Zero);
+        Assert.That(ExpectStatus(Connect(server), NetConnectionStatus.Disconnected), Is.EqualTo("Server busy"));
+        for (var i = 0; i < 3; i++)
+        {
+            requests[i].SenderConnection!.Approve();
+            server.Recycle(requests[i]);
+            ExpectStatus(clients[i], NetConnectionStatus.Connected);
+        }
+        requests[3].SenderConnection!.Approve();
+        server.Recycle(requests[3]);
+        Assert.That(ExpectStatus(clients[3], NetConnectionStatus.Disconnected), Is.EqualTo("Server full"));
+        Assert.That(server.ConnectionsCount, Is.EqualTo(3));
+    }
+
+    [Test]
     public void RemovingRelayRestoresOrdinaryCapWithoutKickingExistingClients()
     {
         var server = StartServer();

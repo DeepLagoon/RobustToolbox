@@ -305,7 +305,7 @@ namespace Robust.Shared.GameObjects
                 OnBeforeMoveEvent?.Invoke(ref ev);
             }
 
-            EntityManager.EventBusInternal.RaiseMoveEvent(ent.Owner, ent.Comp1, ref ev);
+            RaiseLocalEvent(ev.Sender, ref ev);
             OnGlobalMoveEvent?.Invoke(ref ev);
 
             // Finally, handle grid traversal. This is handled separately to avoid out-of-order move events.

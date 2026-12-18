@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Immutable;
 using System.Net;
 using System.Threading.Channels;
@@ -56,6 +56,7 @@ namespace Robust.Shared.Network
 
             public ChannelWriter<EncryptChannelItem>? EncryptionChannel;
             public Task? EncryptionChannelTask;
+            public long PendingEncryptionBytes;
 
             /// <summary>
             ///     Creates a new instance of a NetChannel.

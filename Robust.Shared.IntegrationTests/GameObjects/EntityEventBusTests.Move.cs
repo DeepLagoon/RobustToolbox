@@ -17,13 +17,13 @@ internal sealed partial class EntityEventBusTests
             .RegisterComponents(f => f.RegisterClass<DummyComponent>())
             .RegisterEntitySystems(f => f.LoadExtraSystemType<MoveListeners>())
             .InitializeInstance();
-        var em = sim.Resolve<IEntityManager>();
+        var em = sim.Resolve<EntityManager>();
         var moves = em.System<MoveListeners>();
         var transforms = em.System<SharedTransformSystem>();
         var uid = em.Spawn(null, new MapCoordinates(0, 0, sim.CreateMap().MapId));
         moves.Target = uid;
-        var xform = em.GetComponent<TransformComponent>(uid);
-        Assert.That(xform.SoleMoveListener, Is.True);
+        Assert.That(MoveListenerCount(), Is.EqualTo(1));
+        var transformFirst = CompIdx.Index<TransformComponent>().Value < CompIdx.Index<DummyComponent>().Value;
 
         transforms.OnGlobalMoveEvent += (ref MoveEvent ev) =>
         {
@@ -35,9 +35,10 @@ internal sealed partial class EntityEventBusTests
         transforms.SetLocalPosition(uid, Vector2.UnitX);
         Assert.That(moves.Calls, Is.EqualTo(new[]
         {
-            "transform 1", "extra 2", "transform 2", "global 2", "global 1",
+            "transform 1", transformFirst ? "transform 2" : "extra 2",
+            transformFirst ? "extra 2" : "transform 2", "global 2", "global 1",
         }));
-        Assert.That(xform.SoleMoveListener, Is.False);
+        Assert.That(MoveListenerCount(), Is.EqualTo(2));
 
         // A pre-move observer can change the listener set before directed dispatch.
         transforms.OnBeforeMoveEvent += (ref MoveEvent ev) =>
@@ -52,11 +53,17 @@ internal sealed partial class EntityEventBusTests
 
         moves.Calls.Clear();
         transforms.SetLocalPosition(uid, new Vector2(3, 0));
-        Assert.That(xform.SoleMoveListener, Is.True);
+        Assert.That(MoveListenerCount(), Is.EqualTo(1));
         transforms.SetLocalPosition(uid, new Vector2(4, 0));
-        Assert.That(moves.Calls, Is.EqualTo(new[] { "transform 3", "global 3", "extra 4", "transform 4", "global 4" }));
+        Assert.That(moves.Calls, Is.EqualTo(new[]
+        {
+            "transform 3", "global 3", transformFirst ? "transform 4" : "extra 4",
+            transformFirst ? "extra 4" : "transform 4", "global 4",
+        }));
         em.DeleteEntity(uid);
-        Assert.That(xform.SoleMoveListener, Is.False);
+        Assert.That(em.GetArchetypeIndex(uid), Is.EqualTo(EntityManager.NoArchetype));
+
+        int MoveListenerCount() => em.EventBusInternal.GetEventTable(em.GetArchetypeIndex(uid))[typeof(MoveEvent)].Length;
     }
 
     [Test]
@@ -70,12 +77,12 @@ internal sealed partial class EntityEventBusTests
                 f.LoadExtraSystemType<SecondMoveListener>();
             })
             .InitializeInstance();
-        var em = sim.Resolve<IEntityManager>();
+        var em = sim.Resolve<EntityManager>();
         var transforms = em.System<SharedTransformSystem>();
         var uid = em.Spawn(null, new MapCoordinates(0, 0, sim.CreateMap().MapId));
         var calls = em.System<OrderedMoveListener>().Calls;
         calls.Clear();
-        Assert.That(em.GetComponent<TransformComponent>(uid).SoleMoveListener, Is.False);
+        Assert.That(em.EventBusInternal.GetEventTable(em.GetArchetypeIndex(uid))[typeof(MoveEvent)], Has.Length.EqualTo(1));
         transforms.SetLocalPosition(uid, Vector2.UnitX);
         em.AddComponent<DummyComponent>(uid);
         transforms.SetLocalPosition(uid, Vector2.UnitY);

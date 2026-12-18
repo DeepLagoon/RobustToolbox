@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Immutable;
 using System.Linq;
 using System.Net;
@@ -44,7 +44,14 @@ namespace Robust.Shared.Network
                 var incPacket = await AwaitData(connection);
 
                 var msgLogin = new MsgLoginStart();
-                msgLogin.ReadFromBuffer(incPacket, _serializer);
+                try
+                {
+                    msgLogin.ReadFromBuffer(incPacket, _serializer);
+                }
+                finally
+                {
+                    peer.Peer.Recycle(incPacket);
+                }
 
                 var ip = connection.RemoteEndPoint.Address;
                 var isLocal = IPAddress.IsLoopback(ip) && _config.GetCVar(CVars.AuthAllowLocal);
@@ -92,7 +99,12 @@ namespace Robust.Shared.Network
                     outMsgEncReq.Write(false);
                     outMsgEncReq.WritePadBits();
                     msgEncReq.WriteToBuffer(outMsgEncReq, _serializer);
-                    peer.Peer.SendMessage(outMsgEncReq, connection, NetDeliveryMethod.ReliableOrdered);
+                    if (peer.Peer.SendMessage(outMsgEncReq, connection, NetDeliveryMethod.ReliableOrdered)
+                        is not (NetSendResult.Sent or NetSendResult.Queued))
+                    {
+                        connection.Disconnect("Login delivery failed. Please reconnect.");
+                        return;
+                    }
 
                     _logger.Verbose(
                         $"{connection.RemoteEndPoint}: Awaiting MsgEncryptionResponse");
@@ -100,7 +112,14 @@ namespace Robust.Shared.Network
                     incPacket = await AwaitData(connection);
 
                     var msgEncResponse = new MsgEncryptionResponse();
-                    msgEncResponse.ReadFromBuffer(incPacket, _serializer);
+                    try
+                    {
+                        msgEncResponse.ReadFromBuffer(incPacket, _serializer);
+                    }
+                    finally
+                    {
+                        peer.Peer.Recycle(incPacket);
+                    }
 
                     _logger.Verbose(
                         $"{connection.RemoteEndPoint}: Received MsgEncryptionResponse");
@@ -313,7 +332,12 @@ namespace Robust.Shared.Network
 
                 msgResp.WriteToBuffer(msg, _serializer);
                 encryption?.Encrypt(msg);
-                peer.Peer.SendMessage(msg, connection, NetDeliveryMethod.ReliableOrdered);
+                if (peer.Peer.SendMessage(msg, connection, NetDeliveryMethod.ReliableOrdered)
+                    is not (NetSendResult.Sent or NetSendResult.Queued))
+                {
+                    connection.Disconnect("Login delivery failed. Please reconnect.");
+                    return;
+                }
 
                 _logger.Info("Approved {ConnectionEndpoint} with username {Username} user ID {userId} into the server",
                     connection.RemoteEndPoint, userData.UserName, userData.UserId);
@@ -363,29 +387,33 @@ namespace Robust.Shared.Network
             return tcs.Task;
         }
 
-        private async void HandleApproval(NetIncomingMessage message)
+        private async void HandleApproval(NetConnection connection)
         {
-            DebugTools.Assert(message.SenderConnection != null);
-            // TODO: Maybe preemptively refuse connections here in some cases?
-            if (message.SenderConnection.Status != NetConnectionStatus.RespondedAwaitingApproval)
-            {
-                // This can happen if the approval message comes in after the state changes to disconnected.
-                // In that case just ignore it.
+            // The packet belongs to ProcessPackets. No async continuation may retain its buffer.
+            if (connection.Status != NetConnectionStatus.RespondedAwaitingApproval)
                 return;
-            }
 
-            if (HandleApprovalCallback != null)
+            try
             {
-                var approval = await HandleApprovalCallback(new NetApprovalEventArgs(message.SenderConnection));
-
-                if (!approval.IsApproved)
+                if (HandleApprovalCallback != null)
                 {
-                    message.SenderConnection.Deny(approval.DenyReason);
-                    return;
+                    var approval = await HandleApprovalCallback(new NetApprovalEventArgs(connection));
+                    if (connection.Status != NetConnectionStatus.RespondedAwaitingApproval)
+                        return;
+                    if (!approval.IsApproved)
+                    {
+                        connection.Deny(approval.DenyReason);
+                        return;
+                    }
                 }
+                connection.Approve();
             }
-
-            message.SenderConnection.Approve();
+            catch (Exception e)
+            {
+                _logger.Error($"Error during connection approval: {e}");
+                if (connection.Status == NetConnectionStatus.RespondedAwaitingApproval)
+                    connection.Deny("Connection approval failed. Please retry.");
+            }
         }
 
         // ReSharper disable ClassNeverInstantiated.Local

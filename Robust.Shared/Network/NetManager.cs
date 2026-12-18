@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
@@ -86,6 +87,21 @@ namespace Robust.Shared.Network
             "robust_net_socket_expired_packets", "Datagrams discarded after the socket retry age limit.");
         private static readonly Counter SocketOverflowMetrics = Metrics.CreateCounter(
             "robust_net_socket_queue_overflows", "Datagrams discarded at the socket retry byte limit.");
+        private static readonly Gauge IncomingDepth = Metrics.CreateGauge("robust_net_incoming_messages", "Waiting application messages.");
+        private static readonly Gauge IncomingBytes = Metrics.CreateGauge("robust_net_incoming_bytes", "Queued game buffer capacity.");
+        private static readonly Gauge IncomingOldest = Metrics.CreateGauge("robust_net_incoming_oldest_seconds", "Age of oldest waiting application message.");
+        private static readonly Gauge PendingSendBytes = Metrics.CreateGauge("robust_net_outgoing_reserved_bytes", "Admitted send buffers and fragments, including reliable flight.");
+        private static readonly Gauge AssemblyBytes = Metrics.CreateGauge("robust_net_fragment_reserved_bytes", "Bytes reserved for reassembly.");
+        private static readonly Gauge AssemblyCount = Metrics.CreateGauge("robust_net_fragment_groups", "Incomplete fragment groups.");
+        private static readonly Gauge IncomingRejected = Metrics.CreateGauge("robust_net_incoming_rejected", "Application queue refusals on current peers.");
+        private static readonly Gauge SendRefusals = Metrics.CreateGauge("robust_net_outgoing_refused", "Send admission refusals on current peers.");
+        private static readonly Gauge ExpiredAssemblies = Metrics.CreateGauge("robust_net_fragment_expired", "Expired incomplete groups on current peers.");
+        private static readonly Gauge RefusedParts = Metrics.CreateGauge("robust_net_fragment_refused", "Fragment admission refusals on current peers.");
+        private static readonly Gauge ReservedParts = Metrics.CreateGauge("robust_net_outgoing_reserved_parts", "Outgoing parts including reliable flight.");
+        private static readonly Gauge DrainSeconds = Metrics.CreateGauge("robust_net_drain_seconds", "Last application packet processing pass.");
+        private static readonly Counter LimitedPasses = Metrics.CreateCounter("robust_net_drain_limited", "Peer passes with work deferred by a packet budget.");
+        private static readonly Gauge EncryptionBytes = Metrics.CreateGauge("robust_net_encryption_bytes", "Game buffers awaiting encryption and send.");
+
         private static readonly Gauge SocketPendingBytesMetrics = Metrics.CreateGauge(
             "robust_net_socket_pending_bytes", "Payload bytes currently waiting in bounded socket retry queues.");
 
@@ -147,7 +163,7 @@ namespace Robust.Shared.Network
         private readonly List<NetPeerData> _netPeers = new();
 
         // Client connect happens during status changed and such callbacks, so we need to defer deletion of these.
-        private readonly List<NetPeer> _toCleanNetPeers = new();
+        private readonly ConcurrentQueue<NetPeer> _toCleanNetPeers = new();
 
         private readonly Dictionary<NetConnection, TaskCompletionSource<object?>> _awaitingDisconnect
             = new();
@@ -665,64 +681,101 @@ namespace Robust.Shared.Network
 
             var countProcessed = 0;
             var countDataProcessed = 0;
+            long waiting = 0, bytes = 0, reserved = 0, assembly = 0, groups = 0;
+            long refused = 0, sendRefused = 0, expired = 0, partsRefused = 0, reservedParts = 0;
+            var oldest = 0d;
+            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+            var peerCount = Math.Max(1, _netPeers.Count);
+            var maxMessages = IsServer ? Math.Max(1, _config.GetCVar(CVars.NetDrainMessages) / peerCount) : int.MaxValue;
+            var maxBytes = IsServer ? Math.Max(1, _config.GetCVar(CVars.NetDrainBytes) / peerCount) : int.MaxValue;
+            var timeSlice = IsServer
+                ? (long) Math.Clamp(_config.GetCVar(CVars.NetDrainMicros), 100, 100000) * System.Diagnostics.Stopwatch.Frequency / (1000000L * peerCount)
+                : 0L;
 
             foreach (var peer in _netPeers)
             {
-                NetIncomingMessage? msg;
-                var recycle = true;
-                while ((msg = peer.Peer.ReadMessage()) != null)
+                // Each socket receives a slice, and Lidgren rotates non-empty connections
+                // without letting status changes overtake earlier data on the same connection.
+                var deadline = System.Diagnostics.Stopwatch.GetTimestamp() + timeSlice;
+                var remaining = maxMessages;
+                var remainingBytes = maxBytes;
+                while (remaining > 0 && remainingBytes > 0 &&
+                       (remaining == maxMessages || !IsServer || System.Diagnostics.Stopwatch.GetTimestamp() < deadline) &&
+                       peer.Peer.ReadMessage() is { } msg)
                 {
-                    countProcessed += 1;
-                    switch (msg.MessageType)
+                    remaining--;
+                    remainingBytes -= msg.LengthBytes;
+                    countProcessed++;
+                    var recycle = true;
+                    try
                     {
-                        case NetIncomingMessageType.VerboseDebugMessage:
-                            _logger.Debug("{PeerAddress}: {Message}", peer.Peer.Configuration.LocalAddress,
-                                msg.ReadString());
-                            break;
+                        switch (msg.MessageType)
+                        {
+                            case NetIncomingMessageType.VerboseDebugMessage:
+                                _logger.Debug("{PeerAddress}: {Message}", peer.Peer.Configuration.LocalAddress,
+                                    msg.ReadString());
+                                break;
 
-                        case NetIncomingMessageType.DebugMessage:
-                            _logger.Info("{PeerAddress}: {Message}", peer.Peer.Configuration.LocalAddress,
-                                msg.ReadString());
-                            break;
+                            case NetIncomingMessageType.DebugMessage:
+                                _logger.Info("{PeerAddress}: {Message}", peer.Peer.Configuration.LocalAddress,
+                                    msg.ReadString());
+                                break;
 
-                        case NetIncomingMessageType.WarningMessage:
-                            _logger.Warning("{PeerAddress}: {Message}", peer.Peer.Configuration.LocalAddress,
-                                msg.ReadString());
-                            break;
+                            case NetIncomingMessageType.WarningMessage:
+                                _logger.Warning("{PeerAddress}: {Message}", peer.Peer.Configuration.LocalAddress,
+                                    msg.ReadString());
+                                break;
 
-                        case NetIncomingMessageType.ErrorMessage:
-                            _logger.Error("{PeerAddress}: {Message}", peer.Peer.Configuration.LocalAddress,
-                                msg.ReadString());
-                            break;
+                            case NetIncomingMessageType.ErrorMessage:
+                                _logger.Error("{PeerAddress}: {Message}", peer.Peer.Configuration.LocalAddress,
+                                    msg.ReadString());
+                                break;
 
-                        case NetIncomingMessageType.ConnectionApproval:
-                            HandleApproval(msg);
-                            recycle = false;
-                            break;
+                            case NetIncomingMessageType.ConnectionApproval:
+                                HandleApproval(msg.SenderConnection!);
+                                break;
 
-                        case NetIncomingMessageType.Data:
-                            countDataProcessed += 1;
-                            recycle = DispatchNetMessage(msg);
-                            break;
+                            case NetIncomingMessageType.Data:
+                                countDataProcessed += 1;
+                                recycle = DispatchNetMessage(msg);
+                                break;
 
-                        case NetIncomingMessageType.StatusChanged:
-                            HandleStatusChanged(peer, msg);
-                            break;
+                            case NetIncomingMessageType.StatusChanged:
+                                HandleStatusChanged(peer, msg);
+                                break;
 
-                        default:
-                            _logger.Warning("{0}: Unhandled incoming packet type from {1}: {2}",
-                                peer.Peer.Configuration.LocalAddress,
-                                msg.SenderConnection?.RemoteEndPoint,
-                                msg.MessageType);
-                            break;
+                            default:
+                                _logger.Warning("{0}: Unhandled incoming packet type from {1}: {2}",
+                                    peer.Peer.Configuration.LocalAddress,
+                                    msg.SenderConnection?.RemoteEndPoint,
+                                    msg.MessageType);
+                                break;
+                        }
                     }
-
-                    if (recycle)
+                    finally
                     {
-                        peer.Peer.Recycle(msg);
+                        if (recycle)
+                            peer.Peer.Recycle(msg);
                     }
                 }
 
+                var pending = peer.Peer.IncomingQueueCount;
+                if (pending > 0 && IsServer)
+                {
+                    oldest = Math.Max(oldest, peer.Peer.OldestIncomingSeconds);
+                    if (remaining <= 0 || remainingBytes <= 0 || System.Diagnostics.Stopwatch.GetTimestamp() >= deadline)
+                        LimitedPasses.Inc();
+                }
+                waiting += pending;
+                bytes += peer.Peer.IncomingQueueBytes;
+                reserved += peer.Peer.OutgoingReservedBytes;
+                assembly += peer.Peer.FragmentReassemblyBytes;
+                groups += peer.Peer.ActiveFragmentGroups;
+                refused += peer.Peer.IncomingQueueRejections;
+                sendRefused += peer.Peer.OutgoingBudgetRefusals;
+                expired += peer.Peer.ExpiredFragmentGroups;
+                partsRefused += peer.Peer.RefusedFragments;
+                reservedParts += peer.Peer.OutgoingReservedFragments;
                 var statistics = peer.Peer.Statistics;
                 sentMessages += statistics.SentMessages;
                 recvMessages += statistics.ReceivedMessages;
@@ -746,14 +799,9 @@ namespace Robust.Shared.Network
                 */
             }
 
-            if (_toCleanNetPeers.Count != 0)
+            while (_toCleanNetPeers.TryDequeue(out var peer))
             {
-                foreach (var peer in _toCleanNetPeers)
-                {
-                    _netPeers.RemoveAll(p => p.Peer == peer);
-                }
-
-                _toCleanNetPeers.Clear();
+                _netPeers.RemoveAll(p => p.Peer == peer);
             }
 
             SentMessagesMetrics.IncTo(sentMessages);
@@ -770,6 +818,19 @@ namespace Robust.Shared.Network
             SocketExpiredMetrics.IncTo(socketExpired);
             SocketOverflowMetrics.IncTo(socketOverflows);
             SocketPendingBytesMetrics.Set(socketPending);
+            IncomingDepth.Set(waiting);
+            IncomingBytes.Set(bytes);
+            IncomingOldest.Set(oldest);
+            PendingSendBytes.Set(reserved);
+            AssemblyBytes.Set(assembly);
+            AssemblyCount.Set(groups);
+            IncomingRejected.Set(refused);
+            SendRefusals.Set(sendRefused);
+            ExpiredAssemblies.Set(expired);
+            RefusedParts.Set(partsRefused);
+            ReservedParts.Set(reservedParts);
+            EncryptionBytes.Set(Interlocked.Read(ref _encryptionBytes));
+            DrainSeconds.Set(System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds);
 
             _prof.WriteValue("Count Processed", countProcessed);
             _prof.WriteValue("Count Data Processed", countDataProcessed);
@@ -849,6 +910,9 @@ namespace Robust.Shared.Network
                 netConfig.ReliableSendWindowBytes = Math.Max(0, _config.GetCVar(CVars.NetReliableWindowBytes));
                 netConfig.SetMessageTypeEnabled(NetIncomingMessageType.ConnectionApproval, true);
                 netConfig.MaximumConnections = _config.GetEffectiveMaxConnections();
+                netConfig.MaximumFragmentReassemblyBytes = Math.Max(32 * 1024 * 1024, _config.GetCVar(CVars.NetMaxReassemblyBytes));
+                netConfig.MaximumIncomingBytes = Math.Max(32 * 1024 * 1024, _config.GetCVar(CVars.NetMaxIncomingBytes));
+                netConfig.MaximumPendingSendBytes = Math.Max(32 * 1024 * 1024, _config.GetCVar(CVars.NetMaxPendingBytes));
             }
             else
             {
@@ -880,6 +944,10 @@ namespace Robust.Shared.Network
             netConfig.ExpandMTUFailAttempts = _config.GetCVar(CVars.NetMtuExpandFailAttempts);
             netConfig.MaximumFragmentReassemblyBytesPerConnection = _config.GetCVar(CVars.NetMaxFragmentReassemblyBytesPerConnection);
             netConfig.FragmentGroupTimeout = _config.GetCVar(CVars.NetFragmentGroupTimeout);
+
+            // Game states are sent unreliably and are often larger than the MTU.
+            // Let Lidgren fragment them instead of hoping the ISP does it well.
+            netConfig.UnreliableSizeBehaviour = NetUnreliableSizeBehaviour.NormalFragmentation;
 
             return netConfig;
         }
@@ -1108,8 +1176,7 @@ namespace Robust.Shared.Network
                 var (cancel, tcs) = info;
                 _awaitingData.Remove(msg.SenderConnection);
                 cancel.Dispose();
-                tcs.TrySetResult(msg);
-                return false;
+                return !tcs.TrySetResult(msg);
             }
 
             if (msg.LengthBytes < 1)
@@ -1270,15 +1337,22 @@ namespace Robust.Shared.Network
             if (channel.Encryption != null)
                 initialCapacity += NetEncryption.EncryptionOverhead;
 
-            var packet = channel.Connection.Peer.CreateMessage(initialCapacity);
-
             if (!_strings.TryFindStringId(message.MsgName, out int msgId))
                 throw new NetManagerException(
                     $"[NET] No string in table with name {message.MsgName}. Was it registered?");
 
-            packet.Write((byte) msgId);
-            message.WriteToBuffer(packet, _serializer);
-            return packet;
+            var packet = channel.Connection.Peer.CreateMessage(initialCapacity);
+            try
+            {
+                packet.Write((byte) msgId);
+                message.WriteToBuffer(packet, _serializer);
+                return packet;
+            }
+            catch
+            {
+                channel.Connection.Peer.RecycleUnsentMessage(packet);
+                throw;
+            }
         }
 
         /// <inheritdoc />

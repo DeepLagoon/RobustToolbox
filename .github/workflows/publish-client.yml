@@ -33,7 +33,7 @@ jobs:
           mkdir "release/${{ steps.parse_version.outputs.version }}"
           mv release/*.zip "release/${{ steps.parse_version.outputs.version }}"
 
-      - name: Upload files to Dropwig
+      - name: Upload files to robust-builds
         uses: appleboy/scp-action@ff85246acaad7bdce478db94a363cd2bf7c90345
         with:
           host: robust-builds.fallback.cdn.spacestation14.com

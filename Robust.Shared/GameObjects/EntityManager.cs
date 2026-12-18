@@ -181,37 +181,45 @@ namespace Robust.Shared.GameObjects
                 return false;
             }
 
-            var comps = _entCompIndex[uid];
             var hasIgnoredComps = ignoredComps is { Count: > 0 };
+            FixedArray32<IComponent?> compsFixed = default;
+            var comps = CopyComponents(uid, compsFixed.AsSpan, out _, out var rented);
 
-            // Fast check if the component counts match.
-            if (prototype.Components.Count + 2 != comps.Count)
-                return false;
-
-            foreach (var component in comps)
+            try
             {
-                if (component.Deleted)
+                // Fast check if the component counts match.
+                if (prototype.Components.Count + 2 != comps.Length)
                     return false;
 
-                var compType = component.GetType();
+                foreach (var component in comps)
+                {
+                    if (component == null || component.Deleted)
+                        return false;
 
-                if (compType == _xformReg.Type || compType == _metaReg.Type)
-                    continue;
+                    var compType = component.GetType();
 
-                var compReg = _componentFactory.GetRegistration(compType);
+                    if (compType == _xformReg.Type || compType == _metaReg.Type)
+                        continue;
 
-                if (hasIgnoredComps && ignoredComps!.Contains(compReg.Name))
-                    continue;
+                    var compReg = _componentFactory.GetRegistration(compType);
 
-                // If the component isn't on the prototype then it's custom.
-                if (!prototype.Components.TryGetValue(compReg.Name, out var protoEntry))
-                    return false;
+                    if (hasIgnoredComps && ignoredComps!.Contains(compReg.Name))
+                        continue;
 
-                if (!_serManager.DataFieldEquals(compReg.Type, component, protoEntry.Component, _context))
-                    return false;
+                    // If the component isn't on the prototype then it's custom.
+                    if (!prototype.Components.TryGetValue(compReg.Name, out var protoEntry))
+                        return false;
+
+                    if (!_serManager.DataFieldEquals(compReg.Type, component, protoEntry.Component, _context))
+                        return false;
+                }
+
+                return true;
             }
-
-            return true;
+            finally
+            {
+                ReturnComponents(rented);
+            }
         }
 
         public virtual void Startup()
@@ -619,14 +627,9 @@ namespace Robust.Shared.GameObjects
             {
                 if (xform.LifeStage < ComponentLifeStage.Initialized)
                 {
-                    // SetCoordinates attaches an allocated entity immediately; a raw
-                    // deserialized parent is attached later by Transform initialization.
-                    // Cancellation must unlink either legitimate pre-init representation.
+                    // SetCoordinates can attach an allocated entity before initialization.
                     if (TransformQuery.TryComp(xform.ParentUid, out parentXform))
-                    {
-                        parentXform._children.Remove(e);
-                        DebugTools.Assert(!parentXform._children.Contains(e));
-                    }
+                        parentXform.RemoveChild(e);
 
                     parentXform = null;
                     xform._parent = EntityUid.Invalid;
@@ -670,7 +673,7 @@ namespace Robust.Shared.GameObjects
                 if (!MetaQuery.TryGetComponent(child, out var childMeta) || childMeta.EntityDeleted)
                 {
                     _sawmill.Error($"A deleted entity was still the transform child of another entity. Parent: {ToPrettyString(uid, metadata)}.");
-                    xform._children.Remove(child);
+                    xform.RemoveChild(child);
                     continue;
                 }
 
@@ -715,16 +718,19 @@ namespace Robust.Shared.GameObjects
                 _sawmill.Error($"Failed to delete all children of entity: {ToPrettyString(uid)}");
 
             // Shut down all components.
-            FixedArray32<IComponent> buffer = default;
-            var components = buffer.AsSpan;
-            CopyComponentsInto(ref components, uid, removalOrder: true);
-            foreach (var component in components)
+            // Reverse CompIdx order.
+            FixedArray32<IComponent?> compsFixed = default;
+            var shutdown = CopyComponents(uid, compsFixed.AsSpan, out var types, out var rented);
+            try
             {
-                if (component.Running)
+                for (var i = shutdown.Length - 1; i >= 0; i--)
                 {
+                    if (shutdown[i] is not { Running: true } component)
+                        continue;
+
                     try
                     {
-                        LifeShutdown(uid, component, _componentFactory.GetIndex(component.GetType()));
+                        LifeShutdown(uid, component, metadata, types[i]);
                     }
                     catch (Exception e)
                     {
@@ -734,6 +740,10 @@ namespace Robust.Shared.GameObjects
 #endif
                     }
                 }
+            }
+            finally
+            {
+                ReturnComponents(rented);
             }
 
             // Dispose all my components, in a safe order so transform is available
@@ -934,8 +944,6 @@ namespace Robust.Shared.GameObjects
         {
             var entity = AllocEntity(out metadata);
             metadata._entityPrototype = prototype;
-            if (prototype != null)
-                EventBusInternal.PrepareEntityPrototypeTable(entity, prototype);
             Dirty(entity, metadata, metadata);
             return entity;
         }
@@ -1010,7 +1018,7 @@ namespace Robust.Shared.GameObjects
             var entity = AllocEntity(prototype, out metadata);
             try
             {
-                EntityPrototype.LoadEntity((entity, metadata), ComponentFactory, this, _serManager, context);
+                EntityPrototype.LoadEntity((entity, metadata), ComponentFactory, this, (SerializationManager) _serManager, context);
                 return entity;
             }
             catch (Exception e)

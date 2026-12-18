@@ -1,9 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
+using Stopwatch = System.Diagnostics.Stopwatch;
 using System.Runtime.CompilerServices;
 using JetBrains.Annotations;
 using Robust.Shared.Utility;
-using Stopwatch = System.Diagnostics.Stopwatch;
 
 namespace Robust.Shared.GameObjects
 {
@@ -274,7 +275,7 @@ namespace Robust.Shared.GameObjects
             if (source == EventSource.None)
                 throw new ArgumentOutOfRangeException(nameof(source));
 
-            ProcessSingleEvent(source, ref Unsafe.As<T, Unit>(ref toRaise), typeof(T));
+            ProcessSingleEvent(source, ref Unsafe.As<T, Unit>(ref toRaise), GetEventData(EventIdx.Of<T>()));
         }
 
         public void RaiseEvent<T>(EventSource source, ref T toRaise) where T : notnull
@@ -282,7 +283,7 @@ namespace Robust.Shared.GameObjects
             if (source == EventSource.None)
                 throw new ArgumentOutOfRangeException(nameof(source));
 
-            ProcessSingleEvent(source, ref Unsafe.As<T, Unit>(ref toRaise), typeof(T));
+            ProcessSingleEvent(source, ref Unsafe.As<T, Unit>(ref toRaise), GetEventData(EventIdx.Of<T>()));
         }
 
         /// <inheritdoc />
@@ -312,32 +313,37 @@ namespace Robust.Shared.GameObjects
 
         private void ProcessSingleEvent(EventSource source, ref Unit unitRef, Type eventType)
         {
-            if (GetBroadcastRegistrations(eventType) is { } subs)
-                ProcessSingleEventCore(source, ref unitRef, subs);
+            ProcessSingleEvent(source, ref unitRef, _eventData!.GetValueOrDefault(eventType));
         }
 
-        private EventData? GetBroadcastRegistrations(Type eventType)
+        private void ProcessSingleEvent(EventSource source, ref Unit unitRef, EventData? subs)
         {
-            if (!_eventData.TryGetValue(eventType, out var subs))
-                return null;
+            if (subs == null)
+                return;
 
+            EnsureEventOrdering(subs);
+            ProcessSingleEventCore(source, ref unitRef, subs);
+        }
+
+        private void EnsureEventOrdering(EventData subs)
+        {
             if (subs.IsOrdered && !subs.OrderingUpToDate)
             {
-                UpdateOrderSeq(eventType, subs);
+                UpdateOrderSeq(subs.Type, subs);
+                subs.Archetypes = [];
 
                 // For ordered events, the Registrations list in the sub list is already sorted to be the correct order.
                 // This means ordered broadcast events have no overhead over non-ordered ones.
             }
-
-            return subs;
         }
 
         internal void RaiseMeasuredNetworkEvent(object message, Action<Delegate, long> observe)
         {
             var type = message.GetType();
-            if (GetBroadcastRegistrations(type) is not { } subs)
+            if (!_eventData.TryGetValue(type, out var subs))
                 return;
 
+            EnsureEventOrdering(subs);
             ref var unitRef = ref ExtractUnitRef(ref message, type);
             foreach (var registration in subs.BroadcastRegistrations.Span)
             {

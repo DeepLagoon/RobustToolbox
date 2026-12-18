@@ -1,5 +1,3 @@
-using System.Reflection;
-using System.Runtime.CompilerServices;
 using NUnit.Framework;
 using Robust.Shared.GameObjects;
 
@@ -55,28 +53,27 @@ internal sealed partial class EntityEventBusTests
     }
 
     [Test]
-    public void PerEntityEventIndexStorageDoesNotContainGcReferences()
+    public void SameArchetypeSharesDispatchEntriesAcrossEntities()
     {
-        var (bus, sim, uid, component) = EntFactory();
-        bus.SubscribeLocalEvent<MetaDataComponent, TestEvent>((_, _, _) => { });
+        var (bus, sim, first, _) = EntFactory();
+        var manager = sim.Resolve<EntityManager>();
+        var calls = new List<EntityUid>();
+        bus.SubscribeLocalEvent<MetaDataComponent, TestEvent>((uid, component, _) =>
+        {
+            Assert.That(component, Is.SameAs(manager.MetaQuery.Comp(uid)));
+            calls.Add(uid);
+        });
         bus.LockSubscriptions();
-        bus.OnEntityAdded(uid);
-        var registration = sim.Resolve<IComponentFactory>().GetRegistration(CompIdx.Index<MetaDataComponent>());
-        bus.OnComponentAdded(new AddedComponentEventArgs(new ComponentEventArgs(component, uid), registration));
 
-        var table = bus._entEventTables[uid].EventIndices;
-        var entries = (Array) table.GetType().GetField("_entries", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(table)!;
-        Assert.That(entries.Length, Is.GreaterThan(0));
-        var hasReferences = (bool) typeof(RuntimeHelpers)
-            .GetMethod(nameof(RuntimeHelpers.IsReferenceOrContainsReferences))!
-            .MakeGenericMethod(entries.GetType().GetElementType()!)
-            .Invoke(null, null)!;
-        Assert.That(hasReferences, Is.False,
-            "GC must not have to scan Type references in every entity's event index backing array.");
-        var size = (int) typeof(Unsafe).GetMethod(nameof(Unsafe.SizeOf))!
-            .MakeGenericMethod(entries.GetType().GetElementType()!).Invoke(null, null)!;
-        Assert.That(size, Is.EqualTo(20),
-            "A ValueTuple value can silently restore 24-byte entries through runtime alignment.");
+        var second = manager.Spawn();
+        var archetype = manager.GetArchetypeIndex(first);
+        Assert.That(manager.GetArchetypeIndex(second), Is.EqualTo(archetype));
+        var entries = bus.GetEventTable(archetype)[typeof(TestEvent)];
+        Assert.That(entries, Has.Length.EqualTo(1));
+        bus.RaiseLocalEvent(first, new TestEvent(0));
+        bus.RaiseLocalEvent(second, new TestEvent(0));
+        Assert.That(calls, Is.EqualTo(new[] { first, second }));
+        Assert.That(bus.GetEventTable(manager.GetArchetypeIndex(second))[typeof(TestEvent)], Is.SameAs(entries));
     }
 
     private sealed class CompactIndexEvent;
