@@ -6,7 +6,6 @@ using System.Reflection;
 using System.Text;
 using Robust.Shared.Configuration;
 using Robust.Shared.Log;
-using Robust.Shared.Network.Messages;
 using Robust.Shared.Timing;
 using Stopwatch = System.Diagnostics.Stopwatch;
 
@@ -27,7 +26,7 @@ internal sealed class EntityNetDiagnostics
     private static readonly long PeakInterval = Stopwatch.Frequency * 15L;
     private static readonly long PeakThreshold = Stopwatch.Frequency / 20;
 
-    private readonly Dictionary<MsgEntity, long> _arrival = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<ulong, long> _arrival = new();
     private readonly BoundedTimings _types = new();
     private readonly BoundedTimings _handlers = new();
     private BoundedTimings _tickTypes = new();
@@ -67,12 +66,12 @@ internal sealed class EntityNetDiagnostics
         _transportPause += pause100Ns;
     }
 
-    public void Enqueued(MsgEntity message, GameTick tick, long timestamp)
+    public void Enqueued(ulong arrival, GameTick source, GameTick tick, long timestamp)
     {
         if (_arrival.Count < TimestampLimit)
-            _arrival.TryAdd(message, timestamp);
+            _arrival.TryAdd(arrival, timestamp);
 
-        if (_draining && message.SourceTick <= tick)
+        if (_draining && source <= tick)
             _readyAdded++;
     }
 
@@ -97,11 +96,11 @@ internal sealed class EntityNetDiagnostics
         _nextPeak = timestamp + PeakInterval;
     }
 
-    public void Dequeued(MsgEntity message, long started, long taken)
+    public void Dequeued(ulong sequence, long started, long taken)
     {
         _sample.Ready++;
         _sample.Dequeue += taken - started;
-        if (_arrival.Remove(message, out var arrival))
+        if (_arrival.Remove(sequence, out var arrival))
         {
             _sample.Wait += taken - arrival;
             _sample.Oldest = Math.Max(_sample.Oldest, _start - arrival);

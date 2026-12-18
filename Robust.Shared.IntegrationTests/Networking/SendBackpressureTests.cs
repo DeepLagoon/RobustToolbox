@@ -196,7 +196,7 @@ public sealed class SendBackpressureTests
             received.Add(data[1]);
             Assert.That(endpoint, Is.EqualTo(Target));
             return NetSocketSendResult.Sent;
-        }, n => new byte[n], _ => recycled++, (_, messages) => sent += messages);
+        }, n => new byte[n], n => n, _ => recycled++, (_, messages) => sent += messages);
         var buffer = new byte[] { 1, 42 };
         queue.Send(buffer, buffer.Length, Target, 3, 0);
         buffer[1] = 99;
@@ -226,10 +226,12 @@ public sealed class SendBackpressureTests
             if (blocked) return NetSocketSendResult.WouldBlock;
             received.Add(data[0]);
             return NetSocketSendResult.Sent;
-        }, n => new byte[n], _ => { }, (_, _) => { });
-        var data = new byte[NetPendingSendQueue.MaximumBytes - NetPendingSendQueue.ControlReserveBytes];
+        }, n => new byte[n], n => n, _ => { }, (_, _) => { });
+        const int packetOverhead = 64;
+        var data = new byte[NetPendingSendQueue.MaximumBytes - NetPendingSendQueue.ControlReserveBytes - packetOverhead];
         data[0] = 1;
         queue.Send(data, data.Length, Target, 1, 0);
+        Assert.That(queue.ReservedBytes, Is.EqualTo(NetPendingSendQueue.MaximumBytes - NetPendingSendQueue.ControlReserveBytes));
         queue.Send(data, data.Length, Target, 1, 0);
         queue.Send(new byte[] { 134 }, 1, Target, 1, 0);
         blocked = false;
@@ -237,6 +239,7 @@ public sealed class SendBackpressureTests
         Assert.That(received, Is.EqualTo(new byte[] { 134, 1 }));
         Assert.That(queue.Overflow, Is.EqualTo(1));
         Assert.That(queue.Bytes, Is.Zero);
+        Assert.That(queue.ReservedBytes, Is.Zero);
     }
 
     [Test]
@@ -248,7 +251,7 @@ public sealed class SendBackpressureTests
         {
             attempts++;
             return NetSocketSendResult.WouldBlock;
-        }, n => new byte[n], _ => recycled++, (_, _) => Assert.Fail("Blocked packet counted as sent"));
+        }, n => new byte[n], n => n, _ => recycled++, (_, _) => Assert.Fail("Blocked packet counted as sent"));
         queue.Send(new byte[] { 1 }, 1, Target, 1, 0);
         queue.Send(new byte[] { 134 }, 1, Target, 1, 0);
         queue.Drain(NetPendingSendQueue.MaximumAge);
@@ -265,7 +268,7 @@ public sealed class SendBackpressureTests
     public void PermanentFailureIsNotRetriedOrCountedAsSent()
     {
         var queue = new NetPendingSendQueue((_, _, _) => NetSocketSendResult.Failed,
-            _ => throw new Exception("Unexpected allocation"), _ => Assert.Fail("Unexpected recycle"),
+            _ => throw new Exception("Unexpected allocation"), n => n, _ => Assert.Fail("Unexpected recycle"),
             (_, _) => Assert.Fail("Failed send counted as sent"));
         queue.Send(new byte[] { 1 }, 1, Target, 1, 0);
         Assert.That(queue.Count, Is.Zero);

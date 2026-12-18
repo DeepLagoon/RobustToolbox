@@ -8,6 +8,7 @@ using Robust.Shared.GameStates;
 using Robust.Shared.Player;
 using Robust.Shared.Timing;
 using Robust.Shared.Utility;
+using Stopwatch = System.Diagnostics.Stopwatch;
 
 namespace Robust.Server.GameStates;
 
@@ -24,6 +25,7 @@ internal sealed partial class PvsSystem
     private HashSet<ICommonSession> _seenAllEnts = new();
 
     internal readonly Dictionary<ICommonSession, PvsSession> PlayerData = new();
+    private int _nextSessionDiagnosticId;
     // Rebuilt alongside _sessions on the game thread; workers never mutate this set.
     private readonly HashSet<PvsSession> _serializationSessions = new();
 
@@ -35,7 +37,10 @@ internal sealed partial class PvsSystem
         {
             WaitDeletionTask();
             var memoryRegion = CreateSessionDataMemory();
-            PlayerData[session] = pvsSession = new(session, memoryRegion);
+            PlayerData[session] = pvsSession = new(session, memoryRegion)
+            {
+                DiagnosticId = ++_nextSessionDiagnosticId,
+            };
         }
 
         return pvsSession;
@@ -43,8 +48,16 @@ internal sealed partial class PvsSystem
 
     internal GameState ComputeSessionState(PvsSession session)
     {
+        var detailed = session.Timing.Detailed;
+        var start = detailed ? Stopwatch.GetTimestamp() : 0;
         UpdateSession(session);
         BeginGridTransfer(session);
+        if (detailed)
+        {
+            var now = Stopwatch.GetTimestamp();
+            session.Timing.PrepareSession = now - start;
+            start = now;
+        }
 
         if (CullingEnabled && !session.DisableCulling)
             GetEntityStates(session);
@@ -55,6 +68,8 @@ internal sealed partial class PvsSystem
         }
 
         FinishGridTransfer(session);
+        if (detailed)
+            session.Timing.GatherEntities = Stopwatch.GetTimestamp() - start;
 
         _playerManager.GetPlayerStates(session.FromTick, session.PlayerStates);
         // FromTick is the real ACK for deltas, or zero for a full resynchronization.
@@ -162,7 +177,8 @@ internal sealed partial class PvsSystem
 
         session.ToSend = _entDataListPool.Get();
 
-        if (session.PreviouslySent.TryGetValue(_gameTiming.CurTick - 1, out var lastSent))
+        // A transport deferral may have left several ticks without visibility work.
+        if (session.PreviouslySent.TryGetValue(session.LastSerializedTick, out var lastSent))
             session.LastSent = (_gameTiming.CurTick, lastSent);
     }
 

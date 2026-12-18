@@ -1,7 +1,9 @@
 using System;
 using System.Threading;
+using Lidgren.Network;
 using Prometheus;
 using Robust.Shared.Log;
+using Robust.Shared.Network;
 using Robust.Shared.Network.Messages;
 using Robust.Shared.Player;
 using Robust.Shared.Threading;
@@ -73,22 +75,58 @@ internal sealed partial class PvsSystem
             {
                 StateStream = stateStream,
                 ForceSendReliably = data.ForceSendReliably,
-                CompressionContext = ctx
+                CompressionContext = ctx,
+                MeasureCompression = data.Timing.Measured,
             };
 
-            _netMan.ServerSendMessage(msg, data.Session.Channel);
-            if (msg.HasWritten)
-                data.LastWireBytes = msg.MsgSize;
-            if (data.Timing.Measured && msg.HasWritten)
+            bool accepted;
+            if (_netMan is NetManager netManager)
+            {
+                var admission = netManager.SendGameState(msg, data.Session.Channel, data.Timing.Measured);
+                accepted = admission.Accepted;
+                if (admission.Retryable &&
+                    !data.AdmissionRetry.RecordRefusal(admission.Result, sendTick, _gameTiming.TickRate))
+                    DisconnectAfterPvsBackpressure(data);
+                if (data.Timing.Measured)
+                {
+                    data.Timing.Admission = admission.Result;
+                    data.Timing.AdmissionMeasured = true;
+                    data.Timing.Pack = admission.PackTicks;
+                    data.Timing.Mtu = admission.Mtu;
+                    data.Timing.ExceedsMtu = admission.ExceedsMtu;
+                    data.Timing.EncryptedBytes = admission.EncryptedBytes;
+                }
+            }
+            else
+            {
+                // The in-process integration transport hands a written message to its peer.
+                _netMan.ServerSendMessage(msg, data.Session.Channel);
+                accepted = msg.HasWritten;
+            }
+
+            if (msg.HasWritten && data.Timing.Measured)
+            {
                 data.Timing.WireBytes = msg.MsgSize;
-            // The channel can disconnect between our check and the network manager's check.
-            if (msg.HasWritten && msg.ShouldSendReliably())
+                data.Timing.Compress = msg.CompressionTicks;
+                data.Timing.Reliable = msg.ShouldSendReliably();
+                data.Timing.Forced = data.ForceSendReliably;
+            }
+
+            if (!accepted)
+                return;
+
+            data.AdmissionRetry = default;
+            data.LastWireBytes = msg.MsgSize;
+            data.LastEnteringSent = data.RequestedFull ? 0 : data.Budget.EnteringSent;
+            if (msg.ShouldSendReliably())
             {
                 if (data.FromTick == GameTick.Zero || data.Grids.Paced || msg.MsgSize >= MsgState.BulkStateThreshold)
                 {
                     data.PendingSnapshotTick = sendTick;
+                    data.PendingSnapshotTimestamp = data.Timing.Measured ? Stopwatch.GetTimestamp() : 0;
                     data.SnapshotRetryTick = sendTick + SnapshotRetrySeconds * _gameTiming.TickRate;
-                    Log.Debug($"Sending bulk PVS state to {data.Session}: {data.FromTick}->{sendTick}, {msg.MsgSize} bytes, ACK {data.LastReceivedAck}.");
+                    if (Log.IsLogLevelEnabled(LogLevel.Debug))
+                        Log.Debug($"Sending bulk PVS state to {data.Session}: {data.FromTick}->{sendTick}, {msg.MsgSize} bytes, ACK {data.LastReceivedAck}.");
                 }
 
                 // Retry a lost explicit reset from zero. Only its real ACK establishes a baseline.
@@ -102,6 +140,7 @@ internal sealed partial class PvsSystem
         else
         {
             // Always "ack" dummy sessions.
+            data.LastEnteringSent = data.RequestedFull ? 0 : data.Budget.EnteringSent;
             data.RequestedFull = false;
             lock (PendingAcks)
             {
@@ -109,6 +148,17 @@ internal sealed partial class PvsSystem
                 PendingAcks.Add(data.Session);
             }
         }
+    }
+
+    private void DisconnectAfterPvsBackpressure(PvsSession data)
+    {
+        if (data.AdmissionRetry.Closing)
+            return;
+
+        data.AdmissionRetry.Closing = true;
+        var reason = $"Game state delivery remained blocked ({data.AdmissionRetry.LastRefusal}). Please reconnect.";
+        Log.Warning($"Closing session {data.DiagnosticId}: {reason}");
+        data.Channel.Disconnect(reason);
     }
 
     private record struct PvsSendJob(PvsSystem _pvs) : IParallelRobustJob
@@ -152,5 +202,30 @@ internal sealed partial class PvsSystem
                 _pvs._threadResourcesPool.Return(resource);
             }
         }
+    }
+}
+
+/// <summary>Tracks a refused state until a newly built state can enter the transport.</summary>
+internal struct PvsAdmissionRetry
+{
+    private const int MaximumRefusals = 8;
+    private const uint MaximumSeconds = 5;
+
+    public NetSendResult LastRefusal;
+    public bool Closing;
+    private GameTick _nextAttempt, _deadline;
+    private int _refusals;
+
+    public bool Waiting(GameTick tick) => Closing || tick < _nextAttempt;
+    public bool Expired(GameTick tick) => _refusals != 0 && tick >= _deadline;
+
+    public bool RecordRefusal(NetSendResult result, GameTick tick, uint tickRate)
+    {
+        if (_refusals == 0)
+            _deadline = tick + MaximumSeconds * tickRate;
+
+        LastRefusal = result;
+        _nextAttempt = tick + Math.Max(1u, tickRate / 4);
+        return ++_refusals < MaximumRefusals && tick < _deadline;
     }
 }

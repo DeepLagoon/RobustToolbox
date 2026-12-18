@@ -20,6 +20,8 @@ namespace Robust.Shared.Network.Messages
         public EntityEventArgs SystemMessage { get; set; }
         public uint Sequence { get; set; }
         public GameTick SourceTick { get; set; }
+        // Server diagnostics for messages synthesized from a redundant input packet.
+        internal bool FromInputPacket { get; set; }
 
         public override void ReadFromBuffer(NetIncomingMessage buffer, IRobustSerializer serializer)
         {

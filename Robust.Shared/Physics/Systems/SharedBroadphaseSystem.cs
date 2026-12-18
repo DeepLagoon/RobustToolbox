@@ -198,7 +198,6 @@ namespace Robust.Shared.Physics.Systems
         internal void FindNewContacts()
         {
             _contactJob.FrameTime = _frameTime;
-            _contactJob.Pairs.Clear();
 
             var moveBuffer = _physicsSystem.MoveBuffer;
             var movedGrids = _physicsSystem.MovedGrids;
@@ -225,19 +224,34 @@ namespace Robust.Shared.Physics.Systems
             if (moveBuffer.Count == 0)
                 return;
 
-            _contactJob.MoveBuffer.Clear();
-
             foreach (var proxy in moveBuffer)
             {
                 DebugTools.Assert(_xformQuery.GetComponent(proxy.Entity).Broadphase?.Uid != null);
                 _contactJob.MoveBuffer.Add(proxy);
             }
 
-            var count = moveBuffer.Count;
+            // Use one result buffer per contiguous range. Lock acquisition order
+            // used to determine contact list order, and hence solver iteration order.
+            var batches = _contactJob.PrepareBatches();
+            try
+            {
+                _parallel.ProcessNow(_contactJob, batches);
+                for (var i = 0; i < batches; i++)
+                    ApplyPairs(_contactJob.PairBatches[i]);
+            }
+            finally
+            {
+                for (var i = 0; i < batches; i++)
+                    _contactJob.PairBatches[i].Clear();
+                _contactJob.MoveBuffer.Clear();
+            }
 
-            _parallel.ProcessNow(_contactJob, count);
+            moveBuffer.Clear();
+        }
 
-            foreach (var (proxyA, proxyB, flags) in _contactJob.Pairs)
+        private void ApplyPairs(List<(FixtureProxy, FixtureProxy, PairFlag)> pairs)
+        {
+            foreach (var (proxyA, proxyB, flags) in pairs)
             {
                 var otherBody = proxyB.Body;
                 var contactFlags = ContactFlags.None;
@@ -260,8 +274,6 @@ namespace Robust.Shared.Physics.Systems
 
                 _physicsSystem.AddPair(proxyA.FixtureId, proxyB.FixtureId, proxyA, proxyB, flags: contactFlags);
             }
-
-            moveBuffer.Clear();
         }
 
         private void HandleGridCollisions(HashSet<EntityUid> movedGrids)
@@ -487,8 +499,6 @@ namespace Robust.Shared.Physics.Systems
                 //if (!tuple.proxy.Fixture.Hard || !other.Fixture.Hard)
                 //    return true;
 
-                // TODO: Check if interlocked + array is better here which is what box2d does
-                // It then just heap allocates anything over the array size.
                 var flags = PairFlag.None;
                 if (tuple.proxy.Fixture.Hard &&
                     other.Fixture.Hard &&
@@ -497,10 +507,7 @@ namespace Robust.Shared.Physics.Systems
                     flags |= PairFlag.Wake;
                 }
 
-                lock (tuple.pairs)
-                {
-                    tuple.pairs.Add((tuple.proxy, other, flags));
-                }
+                tuple.pairs.Add((tuple.proxy, other, flags));
 
                 return true;
             }, aabb, true);
@@ -641,15 +648,33 @@ namespace Robust.Shared.Physics.Systems
 
             public readonly List<FixtureProxy> MoveBuffer = new();
 
-            public List<(FixtureProxy, FixtureProxy, PairFlag)> Pairs = new(64);
+            public readonly List<List<(FixtureProxy, FixtureProxy, PairFlag)>> PairBatches = new();
 
             public float FrameTime;
 
-            // Box2D uses 64 but we have to do grid queries for each fixtureproxy which will add a fair bit of overhead.
-            // Plus we also run events + trycomp for joints on top.
-            public int BatchSize => 16;
+            // Keep the existing granularity of 16 proxies per worker job. A
+            // batch has a single writer even if the scheduler splits work differently.
+            private const int ProxiesPerBatch = 16;
+            public int BatchSize => 1;
 
-            public void Execute(int index)
+            public int PrepareBatches()
+            {
+                var count = (MoveBuffer.Count + ProxiesPerBatch - 1) / ProxiesPerBatch;
+                while (PairBatches.Count < count)
+                    PairBatches.Add(new());
+                return count;
+            }
+
+            public void Execute(int batch)
+            {
+                var start = batch * ProxiesPerBatch;
+                var end = Math.Min(start + ProxiesPerBatch, MoveBuffer.Count);
+                var pairs = PairBatches[batch];
+                for (var i = start; i < end; i++)
+                    CollectPairs(i, pairs);
+            }
+
+            private void CollectPairs(int index, List<(FixtureProxy, FixtureProxy, PairFlag)> pairs)
             {
                 var proxy = MoveBuffer[index];
                 // Reuse the transform already resolved for this proxy throughout its contact queries.
@@ -664,7 +689,7 @@ namespace Robust.Shared.Physics.Systems
                 var proxyBody = proxy.Body;
                 DebugTools.Assert(!proxyBody.Deleted);
 
-                var state = (System, proxy, xform, worldAABB, Pairs);
+                var state = (System, proxy, xform, worldAABB, pairs);
 
                 // Get every broadphase we may be intersecting.
                 MapSys.FindGridsIntersecting(mapUid, worldAABB.Enlarged(broadphaseExpand), ref state,
@@ -683,7 +708,7 @@ namespace Robust.Shared.Physics.Systems
                     includeMap: false);
 
                 // Struct ref moment, I have no idea what's fastest.
-                System.FindPairs(proxy, xform, worldAABB, mapUid, Pairs);
+                System.FindPairs(proxy, xform, worldAABB, mapUid, pairs);
             }
         }
 

@@ -1,5 +1,4 @@
 using System;
-using System;
 using System.Linq;
 using System.Reflection;
 using System.Threading.Tasks;
@@ -16,6 +15,75 @@ namespace Robust.UnitTesting.Server.GameStates;
 [TestFixture, NonParallelizable]
 public sealed class PvsSnapshotRetryTest : RobustIntegrationTest
 {
+    [Test]
+    public void RefusedStateRetriesAreBoundedByDelayAttemptsAndTime()
+    {
+        var retry = new PvsAdmissionRetry();
+        var refused = new GameTick(10);
+        Assert.That(retry.RecordRefusal(NetSendResult.QueueFull, refused, 30), Is.True);
+        Assert.That(retry.Waiting(new GameTick(16)), Is.True);
+        Assert.That(retry.Waiting(new GameTick(17)), Is.False);
+        Assert.That(retry.Expired(new GameTick(159)), Is.False);
+        Assert.That(retry.Expired(new GameTick(160)), Is.True);
+        Assert.That(retry.LastRefusal, Is.EqualTo(NetSendResult.QueueFull));
+
+        for (var i = 1u; i < 7; i++)
+            Assert.That(retry.RecordRefusal(NetSendResult.Dropped, refused + i * 7, 30), Is.True);
+        Assert.That(retry.RecordRefusal(NetSendResult.Dropped, refused + 7 * 7, 30), Is.False);
+        Assert.That(retry.LastRefusal, Is.EqualTo(NetSendResult.Dropped));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task CooldownThenBuildUsesRealAckAndRetainsFullRequest(bool requestedFull)
+    {
+        using var server = StartServer(new ServerIntegrationOptions { Pool = false });
+        await server.WaitIdleAsync();
+        await server.WaitRunTicks(12);
+        PvsSession data = null!;
+        PvsSystem pvs = null!;
+        var retriesAfterTicks = 0;
+        var receivedAck = new GameTick(5);
+        var previousSnapshot = new GameTick(4);
+        var serialize = typeof(PvsSystem).GetMethod("SerializeSessionState", BindingFlags.NonPublic | BindingFlags.Instance)!;
+
+        await server.WaitPost(() =>
+        {
+            pvs = server.System<PvsSystem>();
+            pvs.ProcessDisconnections();
+            server.CfgMan.SetCVar(Robust.Shared.CVars.NetPVS, false);
+            var channel = new Mock<INetChannel>();
+            channel.Setup(c => c.CanSendImmediately(NetDeliveryMethod.ReliableUnordered, 0)).Returns(true);
+            var session = new Mock<ICommonSession>();
+            session.SetupGet(s => s.Channel).Returns(channel.Object);
+            data = new PvsSession(session.Object, null!)
+            {
+                RequestedFull = requestedFull, LastReceivedAck = receivedAck, PendingSnapshotTick = previousSnapshot,
+            };
+            retriesAfterTicks = Math.Max(1, server.Timing.TickRate / 4);
+            data.AdmissionRetry.RecordRefusal(NetSendResult.QueueFull, server.Timing.CurTick, server.Timing.TickRate);
+            serialize.Invoke(pvs, [data, false]);
+            Assert.That(data.StateStream, Is.Null);
+            Assert.That(data.Timing.WaitingForAdmission, Is.True);
+            Assert.That(data.RequestedFull, Is.EqualTo(requestedFull));
+            Assert.That(data.PendingSnapshotTick, Is.EqualTo(previousSnapshot));
+            Assert.That(data.LastReceivedAck, Is.EqualTo(receivedAck));
+        });
+
+        await server.WaitRunTicks(retriesAfterTicks);
+        await server.WaitPost(() =>
+        {
+            pvs.ProcessDisconnections();
+            serialize.Invoke(pvs, [data, false]);
+            using var stream = data.StateStream;
+            Assert.That(stream, Is.Not.Null);
+            Assert.That(data.FromTick, Is.EqualTo(requestedFull ? GameTick.Zero : receivedAck));
+            Assert.That(data.PendingSnapshotTick, Is.EqualTo(previousSnapshot));
+            Assert.That(data.LastReceivedAck, Is.EqualTo(receivedAck));
+            Assert.That(data.RequestedFull, Is.EqualTo(requestedFull));
+        });
+    }
+
     [TestCase(false)]
     [TestCase(true)]
     public async Task FailedPayloadWriterReleasesStatesAndDoesNotPublishAPartialPacket(bool full)

@@ -1,7 +1,9 @@
 using System;
 using System.Linq;
 using System.Numerics;
+using System.Reflection;
 using System.Threading.Tasks;
+using Moq;
 using NUnit.Framework;
 using Robust.Shared;
 using Robust.Shared.Configuration;
@@ -26,6 +28,43 @@ namespace Robust.UnitTesting.Shared.Physics;
 [TestFixture]
 public sealed class ContactRegistrationTests : RobustIntegrationTest
 {
+    [Test]
+    public void ReversedBroadphaseJobsKeepSerialContactOrder()
+    {
+        var serial = Collect(false);
+        Assert.That(serial, Has.Length.EqualTo(81));
+        Assert.That(Collect(true), Is.EqualTo(serial));
+
+        static EntityUid[] Collect(bool reverse)
+        {
+            var sim = RobustServerSimulation.NewSimulation().InitializeInstance();
+            var entities = sim.Resolve<IEntityManager>();
+            var broadphase = entities.System<SharedBroadphaseSystem>();
+            var map = sim.CreateMap();
+            // Create the static body last, so every smaller proxy finds its
+            // own pair with the target. Include a final partial worker batch.
+            for (var i = 0; i < 81; i++)
+                Spawn(entities, map.Uid, new PhysShapeCircle(.2f), BodyType.Dynamic, new Vector2(i - 40, 0));
+            var target = Spawn(entities, map.Uid, new PhysShapeCircle(42), BodyType.Static, Vector2.Zero);
+            if (reverse)
+            {
+                var scheduler = new Mock<IParallelManager>(MockBehavior.Strict);
+                scheduler.Setup(p => p.ProcessNow(It.IsAny<IParallelRobustJob>(), It.IsAny<int>()))
+                    .Callback<IParallelRobustJob, int>((job, count) =>
+                    {
+                        Assert.That(count, Is.GreaterThan(1));
+                        for (var i = count - 1; i >= 0; i--)
+                            job.Execute(i);
+                    });
+                typeof(SharedBroadphaseSystem).GetField("_parallel", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .SetValue(broadphase, scheduler.Object);
+            }
+
+            broadphase.FindNewContacts();
+            return target.Body.Contacts.Select(c => c.OtherEnt(target.Uid)).ToArray();
+        }
+    }
+
     [TestCase(80, false)]
     [TestCase(80, true)]
     [TestCase(4, false)]

@@ -134,6 +134,7 @@ internal sealed partial class ServerTickTiming
         _performanceEndTick = tick.Value;
         var budgetMs = budget.TotalMilliseconds;
         CompleteDiagnostics();
+        CapturePeakInput(tick);
         RecordPerformanceTick(elapsed);
         _sample[(int) Phase.PvsDispatch] = _phaseStart - _pvsStart;
         _samples++;
@@ -226,6 +227,7 @@ internal sealed partial class ServerTickTiming
                 $" {name}_avg_ms={_sums[i] * MillisecondsPerTimestamp / _samples:F2} {name}_max_ms={_maxima[i] * MillisecondsPerTimestamp:F2}");
         }
         AppendDiagnosticSummary(msg);
+        AppendPeakInput(msg);
         if (DetailLevel > 0) _performanceSummaryLine = msg.ToString();
         else _log.Info(msg.ToString());
     }

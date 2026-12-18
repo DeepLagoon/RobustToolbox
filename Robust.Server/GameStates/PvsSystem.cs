@@ -310,6 +310,7 @@ internal sealed partial class PvsSystem : EntitySystem
         // The reset can be sent on this very tick. Advancing LastReceivedAck
         // here would accept its first grid page without a client ACK.
         session.PendingSnapshotTick = GameTick.Zero;
+        session.PendingSnapshotTimestamp = 0;
         session.RequestedFull = true;
         _seenAllEnts.Remove(session.Session);
         session.FullResyncTick = _gameTiming.CurTick;
@@ -378,9 +379,6 @@ internal sealed partial class PvsSystem : EntitySystem
 #if DEBUG
         VerifySessionData(session);
 #endif
-
-        // Full states have separate retry pacing. Only a client ACK advances the baseline.
-        session.LastEnteringSent = session.RequestedFull ? 0 : session.Budget.EnteringSent;
 
         var toSend = session.ToSend!;
         session.ToSend = null;

@@ -1,8 +1,10 @@
 using System;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 using Lidgren.Network;
+using Robust.Shared.Network.Messages;
 
 namespace Robust.Shared.Network;
 
@@ -14,13 +16,65 @@ public sealed partial class NetManager
 
     private long _encryptionBytes;
 
-    internal static bool CanQueueState(INetChannel channel, int previousSize)
+    internal enum StateSendBlock : byte
+    {
+        None,
+        AdmissionBudget,
+        ReliableSlots,
+    }
+
+    internal static StateSendBlock CheckStateSendCapacity(INetChannel channel, int previousSize)
     {
         if (channel is not NetChannel real)
-            return true;
+            return channel.CanSendImmediately(NetDeliveryMethod.ReliableUnordered, 0)
+                ? StateSendBlock.None
+                : StateSendBlock.ReliableSlots;
+
+        var connection = real.Connection;
         // A large initial map must not permanently suppress small subsequent deltas.
-        var estimate = Math.Clamp(previousSize, 1024, 1024 * 1024);
-        return real.Connection.CanQueueMessage(NetDeliveryMethod.ReliableUnordered, estimate);
+        var overhead = real.Encryption == null ? 0 : NetEncryption.EncryptionOverhead;
+        var estimate = Math.Clamp(previousSize, 1024, 1024 * 1024) + overhead;
+        if (!connection.CanQueueMessage(NetDeliveryMethod.ReliableUnordered, estimate))
+            return StateSendBlock.AdmissionBudget;
+
+        // Socket retries and bytes reserved on the peer are observed separately.
+        // One destination's pending datagram must not gate every PVS producer.
+        connection.GetSendQueueInfo(NetDeliveryMethod.ReliableUnordered, 0, out _, out var freeWindowSlots);
+        return freeWindowSlots > 0 ? StateSendBlock.None : StateSendBlock.ReliableSlots;
+    }
+
+    internal readonly record struct StateAdmission(NetSendResult Result, long PackTicks, int EncryptedBytes, int Mtu)
+    {
+        public bool Accepted => Result is NetSendResult.Sent or NetSendResult.Queued;
+        public bool Retryable => Result is NetSendResult.QueueFull or NetSendResult.Dropped;
+
+        // The connected Lidgren message header is five bytes. This comparison
+        // describes one datagram at the connection's current MTU.
+        public bool ExceedsMtu => Mtu != 0 && EncryptedBytes + 5 > Mtu;
+    }
+
+    internal StateAdmission SendGameState(MsgState message, INetChannel recipient, bool measure)
+    {
+        if (!_initialized || recipient is not NetChannel { IsConnected: true } channel)
+            return default;
+
+        var start = measure ? Stopwatch.GetTimestamp() : 0;
+        var packet = BuildMessage(message, channel);
+        var packed = measure ? Stopwatch.GetTimestamp() - start : 0;
+        var method = message.DeliveryMethod;
+        LogSend(message, method, packet);
+        var mtu = measure ? channel.Connection.CurrentMTU : 0;
+
+        // State messages are unordered, including when PVS is synchronous.
+        // Hand the packet straight to Lidgren so the caller can observe admission.
+        var result = CoreEncryptSendMessage(channel, new EncryptChannelItem
+        {
+            Message = packet,
+            Method = method,
+            SequenceChannel = message.SequenceChannel,
+            Capacity = packet.Data.Length,
+        }, out var size, replaceableState: true);
+        return new StateAdmission(result, packed, size, mtu);
     }
 
     private void SetupEncryptionChannel(NetChannel netChannel)
@@ -61,7 +115,7 @@ public sealed partial class NetManager
                          !netChannel.Connection.CanQueueMessage(item.Method, item.Message.LengthBytes + NetEncryption.EncryptionOverhead); attempt++)
                         await Task.Delay(10).ConfigureAwait(false);
                 }
-                CoreEncryptSendMessage(netChannel, item);
+                CoreEncryptSendMessage(netChannel, item, out _);
             }
             catch (Exception e)
             {
@@ -107,7 +161,7 @@ public sealed partial class NetManager
             (method is NetDeliveryMethod.Unreliable or NetDeliveryMethod.ReliableUnordered &&
              Environment.CurrentManagedThreadId != _mainThreadId))
         {
-            CoreEncryptSendMessage(channel, item);
+            CoreEncryptSendMessage(channel, item, out _);
             return;
         }
 
@@ -128,13 +182,15 @@ public sealed partial class NetManager
         Interlocked.Add(ref _encryptionBytes, -capacity);
     }
 
-    private static void CoreEncryptSendMessage(NetChannel channel, EncryptChannelItem item)
+    private static NetSendResult CoreEncryptSendMessage(
+        NetChannel channel, EncryptChannelItem item, out int size, bool replaceableState = false)
     {
+        size = 0;
         var connection = channel.Connection;
         if (!channel.IsConnected)
         {
             connection.Peer.RecycleUnsentMessage(item.Message);
-            return;
+            return NetSendResult.FailedNotConnected;
         }
         try
         {
@@ -147,9 +203,13 @@ public sealed partial class NetManager
         }
 
         // SendMessage owns the packet, including on admission failure.
+        size = item.Message.LengthBytes;
         var result = connection.Peer.SendMessage(item.Message, connection, item.Method, item.SequenceChannel);
-        if (item.Reliable && result is not (NetSendResult.Sent or NetSendResult.Queued or NetSendResult.FailedNotConnected))
+        if (item.Reliable &&
+            result is not (NetSendResult.Sent or NetSendResult.Queued or NetSendResult.FailedNotConnected) &&
+            (!replaceableState || result is not (NetSendResult.QueueFull or NetSendResult.Dropped)))
             channel.Disconnect($"Reliable game data delivery failed ({result}). Please reconnect.");
+        return result;
     }
 
     private struct EncryptChannelItem

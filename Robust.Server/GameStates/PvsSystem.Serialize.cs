@@ -7,6 +7,7 @@ using Robust.Shared.GameObjects;
 using Robust.Shared.GameStates;
 using Robust.Shared.IoC;
 using Robust.Shared.Log;
+using Robust.Shared.Network;
 using Robust.Shared.Player;
 using Robust.Shared.Serialization;
 using Robust.Shared.Timing;
@@ -140,6 +141,8 @@ internal sealed partial class PvsSystem
             {
                 Tick = _gameTiming.CurTick, Measured = true, Detailed = _detailPvs,
                 Generation = _pvsDiagnosticGeneration, SampleComponents = sampleComponents,
+                SessionId = data.DiagnosticId,
+                AckLag = _gameTiming.CurTick.Value - data.LastReceivedAck.Value,
             };
         // Preparation is shared by the frame, not repeated for each recipient.
         if (_detailPvs && ReferenceEquals(data, _sessions[0]))
@@ -156,27 +159,43 @@ internal sealed partial class PvsSystem
         {
             var ackStart = _measurePvs ? Stopwatch.GetTimestamp() : 0;
             ProcessSessionQueuedAck(data);
-            // ACK preparation is now part of this worker's build time, including deferred receivers.
             if (_measurePvs)
-                data.Timing.Build = Stopwatch.GetTimestamp() - ackStart;
+                data.Timing.ApplyAck = Stopwatch.GetTimestamp() - ackStart;
         }
 
-        // Medium reliable states can also outrun the 64-fragment transport window
-        // at high RTT. Build a fresh state when capacity returns instead of queueing
-        // a growing replay of obsolete movement. Keep the real ACK as the baseline.
-        var transportBlocked = data.Channel is not DummyChannel
-                               && (!data.Channel.CanSendImmediately(NetDeliveryMethod.ReliableUnordered, 0)
-                                   || !Robust.Shared.Network.NetManager.CanQueueState(data.Channel, data.LastWireBytes));
+        var awaitingSnapshot = data.LastReceivedAck < data.PendingSnapshotTick;
+        if (!awaitingSnapshot && data.PendingSnapshotTimestamp != 0)
+        {
+            if (_measurePvs && data.LastGameStateAckTimestamp >= data.PendingSnapshotTimestamp)
+            {
+                data.Timing.SnapshotAcknowledged = true;
+                data.Timing.SnapshotAckTime = data.LastGameStateAckTimestamp - data.PendingSnapshotTimestamp;
+            }
+            data.PendingSnapshotTimestamp = 0;
+        }
+
+        // Start new work when a logical send can be admitted and the window can
+        // make progress. Large admitted groups can drain across many windows.
+        var transportBlock = data.Channel is DummyChannel
+            ? NetManager.StateSendBlock.None
+            : NetManager.CheckStateSendCapacity(data.Channel, data.LastWireBytes);
+        var transportBlocked = transportBlock != NetManager.StateSendBlock.None;
         // A fragmented snapshot can take longer than the retry interval to drain. Give its
         // real game-state ACK time to arrive after the transport becomes writable; otherwise
         // we enqueue another full snapshot just before acknowledging the previous one.
-        if (transportBlocked && data.LastReceivedAck < data.PendingSnapshotTick)
+        if (transportBlocked && awaitingSnapshot)
             data.SnapshotRetryTick = _gameTiming.CurTick + SnapshotRetrySeconds * _gameTiming.TickRate;
 
-        if (transportBlocked || (data.LastReceivedAck < data.PendingSnapshotTick
-                                 && _gameTiming.CurTick < data.SnapshotRetryTick))
+        var waitingForRetry = awaitingSnapshot && _gameTiming.CurTick < data.SnapshotRetryTick;
+        if (data.AdmissionRetry.Expired(_gameTiming.CurTick))
+            DisconnectAfterPvsBackpressure(data);
+        var waitingForAdmission = data.AdmissionRetry.Waiting(_gameTiming.CurTick);
+        if (transportBlocked || waitingForRetry || waitingForAdmission)
         {
             data.Timing.Deferred = true;
+            data.Timing.TransportBlock = transportBlock;
+            data.Timing.WaitingForSnapshot = waitingForRetry;
+            data.Timing.WaitingForAdmission = waitingForAdmission;
             // A deferred receiver must retain its unacknowledged deletion history.
             InterlockedHelper.Min(ref _oldestAck, data.LastReceivedAck.Value);
             data.ClearState();
@@ -190,12 +209,11 @@ internal sealed partial class PvsSystem
             var state = ComputeSessionState(data);
             if (_measurePvs)
             {
-                data.Timing.Build += Stopwatch.GetTimestamp() - start;
+                data.Timing.Build = Stopwatch.GetTimestamp() - start;
                 data.Timing.Entities = data.States.Count;
                 data.Timing.Chunks = data.Chunks.Count;
                 data.Timing.Viewers = data.Viewers.Length;
                 data.Timing.Full = data.RequestedFull || data.FromTick == GameTick.Zero;
-                data.Timing.AckLag = _gameTiming.CurTick.Value - data.LastReceivedAck.Value;
                 data.Timing.DeferredUpdates = data.DeferredUpdates;
                 data.Timing.PendingUpdates = data.PendingUpdates.Count;
             }

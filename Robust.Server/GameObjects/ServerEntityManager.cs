@@ -42,6 +42,7 @@ namespace Robust.Server.GameObjects
         [Dependency] private IGameTiming _gameTiming = default!;
         [Dependency] private IPlayerManager _playerManager = default!;
         [Dependency] private IConfigurationManager _configurationManager = default!;
+        [Dependency] private ServerTickTiming _tickTiming = default!;
 #if EXCEPTION_TOLERANCE
         [Dependency] private IRuntimeLog _runtimeLog = default!;
 #endif
@@ -195,7 +196,7 @@ namespace Robust.Server.GameObjects
             var started = timing != null ? Stopwatch.GetTimestamp() : 0;
             using (_entityNetHistogram?.NewTimer())
             {
-                if (diagnostics == null)
+                if (diagnostics == null && !_tickTiming.Collecting)
                 {
                     while (_queue.Count != 0 && _queue.Peek().msg.SourceTick <= _gameTiming.CurTick)
                         DispatchEntityNetworkMessage(_queue.Take().msg);
@@ -209,7 +210,7 @@ namespace Robust.Server.GameObjects
 
             if (_lateMessageCount > 0 && _gameTiming.RealTime >= _nextLateMessageLog)
             {
-                _netEntSawmill.Warning("Received {Count} late entity messages (maximum delay: {Ticks} ticks).",
+                _netEntSawmill.Warning("Received {Count} entity messages with an older source tick (maximum source tick difference: {Ticks} ticks).",
                     _lateMessageCount, _maxLateMessageTicks);
                 _lateMessageCount = 0;
                 _maxLateMessageTicks = 0;
@@ -295,7 +296,8 @@ namespace Robust.Server.GameObjects
                 return false;
             }
             _queue.Add((++_incomingMsgSequence, message));
-            EntityNetTiming?.Enqueued(message, _gameTiming.CurTick, Stopwatch.GetTimestamp());
+            EntityNetTiming?.Enqueued(_incomingMsgSequence, message.SourceTick, _gameTiming.CurTick,
+                Stopwatch.GetTimestamp());
             return true;
         }
 
@@ -351,6 +353,7 @@ namespace Robust.Server.GameObjects
                     SourceTick = tick,
                     Sequence = sequence,
                     MsgChannel = message.MsgChannel,
+                    FromInputPacket = true,
                 };
 
                 if (_logLateMsgs && tick < _gameTiming.CurTick)
@@ -364,20 +367,34 @@ namespace Robust.Server.GameObjects
             }
         }
 
-        private void DrainMeasuredEntityMessages(EntityNetDiagnostics diagnostics)
+        private void DrainMeasuredEntityMessages(EntityNetDiagnostics? diagnostics)
         {
-            diagnostics.BeginDrain(_queue.Count, Stopwatch.GetTimestamp(), GC.GetTotalPauseDuration().Ticks);
+            var sample = new ServerTickTiming.EntityNetTiming { Queued = _queue.Count };
+            diagnostics?.BeginDrain(_queue.Count, Stopwatch.GetTimestamp(), GC.GetTotalPauseDuration().Ticks);
             while (_queue.Count != 0 && _queue.Peek().msg.SourceTick <= _gameTiming.CurTick)
             {
-                var takeStart = Stopwatch.GetTimestamp();
-                var message = _queue.Take().msg;
+                var takeStart = diagnostics != null ? Stopwatch.GetTimestamp() : 0;
+                var (arrival, message) = _queue.Take();
                 var taken = Stopwatch.GetTimestamp();
-                diagnostics.Dequeued(message, takeStart, taken);
+                diagnostics?.Dequeued(arrival, takeStart, taken);
                 var outcome = DispatchEntityNetworkMessage(message, diagnostics);
-                diagnostics.RecordDispatch(message.SystemMessage?.GetType(), Stopwatch.GetTimestamp() - taken, outcome);
+                var elapsed = Stopwatch.GetTimestamp() - taken;
+                diagnostics?.RecordDispatch(message.SystemMessage?.GetType(), elapsed, outcome);
+                sample.Handled++;
+                if (elapsed <= sample.Slowest)
+                    continue;
+
+                sample.Slowest = elapsed;
+                sample.SlowestType = message.SystemMessage?.GetType();
+                sample.SourceTick = message.SourceTick;
+                sample.FromInputPacket = message.FromInputPacket;
             }
 
-            diagnostics.EndDrain(_gameTiming.CurTick, _queue.Count, Stopwatch.GetTimestamp(),
+            sample.Remaining = _queue.Count;
+            if (_tickTiming.Collecting)
+                _tickTiming.RecordEntityNet(in sample);
+
+            diagnostics?.EndDrain(_gameTiming.CurTick, _queue.Count, Stopwatch.GetTimestamp(),
                 GC.GetTotalPauseDuration().Ticks);
         }
 

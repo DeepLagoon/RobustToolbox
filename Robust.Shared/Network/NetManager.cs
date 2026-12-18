@@ -100,6 +100,12 @@ namespace Robust.Shared.Network
         private static readonly Gauge ReservedParts = Metrics.CreateGauge("robust_net_outgoing_reserved_parts", "Outgoing parts including reliable flight.");
         private static readonly Gauge DrainSeconds = Metrics.CreateGauge("robust_net_drain_seconds", "Last application packet processing pass.");
         private static readonly Counter LimitedPasses = Metrics.CreateCounter("robust_net_drain_limited", "Peer passes with work deferred by a packet budget.");
+        private static readonly Counter CountLimitedPasses = Metrics.CreateCounter("robust_net_drain_count_limited", "Peer passes with work waiting after reaching the message count budget.");
+        private static readonly Counter ByteLimitedPasses = Metrics.CreateCounter("robust_net_drain_bytes_limited", "Peer passes with work waiting after reaching the payload byte budget.");
+        private static readonly Counter TimeLimitedPasses = Metrics.CreateCounter("robust_net_drain_time_limited", "Peer passes with work waiting after reaching the elapsed time budget.");
+        private static readonly Histogram ServerDrainDuration = Metrics.CreateHistogram(
+            "robust_net_server_drain_duration_seconds", "Distribution of server application packet processing time.",
+            new HistogramConfiguration { Buckets = [0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.002, 0.004, 0.008, 0.016, 0.033, 0.066, 0.15, 0.5, 1, 5] });
         private static readonly Gauge EncryptionBytes = Metrics.CreateGauge("robust_net_encryption_bytes", "Game buffers awaiting encryption and send.");
 
         private static readonly Gauge SocketPendingBytesMetrics = Metrics.CreateGauge(
@@ -658,6 +664,15 @@ namespace Robust.Shared.Network
             _initialized = false;
         }
 
+        private int _nextDrainPeer;
+
+        internal readonly record struct PacketDrainSample(
+            long Duration, int Messages, int DataMessages, long PayloadBytes, long Remaining,
+            double OldestSeconds, double OldestDataAtStartSeconds, int CountLimited, int BytesLimited,
+            int TimeLimited, long SocketPendingBytes, long OutgoingReservedBytes);
+
+        internal PacketDrainSample LastPacketDrain { get; private set; }
+
         public void ProcessPackets()
         {
             var sentMessages = 0L;
@@ -681,30 +696,48 @@ namespace Robust.Shared.Network
 
             var countProcessed = 0;
             var countDataProcessed = 0;
+            long payloadProcessed = 0;
+            int countLimited = 0, bytesLimited = 0, timeLimited = 0;
             long waiting = 0, bytes = 0, reserved = 0, assembly = 0, groups = 0;
             long refused = 0, sendRefused = 0, expired = 0, partsRefused = 0, reservedParts = 0;
             var oldest = 0d;
             var started = System.Diagnostics.Stopwatch.GetTimestamp();
-            var peerCount = Math.Max(1, _netPeers.Count);
-            var maxMessages = IsServer ? Math.Max(1, _config.GetCVar(CVars.NetDrainMessages) / peerCount) : int.MaxValue;
-            var maxBytes = IsServer ? Math.Max(1, _config.GetCVar(CVars.NetDrainBytes) / peerCount) : int.MaxValue;
-            var timeSlice = IsServer
-                ? (long) Math.Clamp(_config.GetCVar(CVars.NetDrainMicros), 100, 100000) * System.Diagnostics.Stopwatch.Frequency / (1000000L * peerCount)
+            var peerCount = _netPeers.Count;
+            var divisor = Math.Max(1, peerCount);
+            var server = IsServer;
+            var networkTime = server ? NetTime.Now : 0;
+            var oldestDataReceiveTime = networkTime;
+            var remainingMessages = server ? Math.Max(1, _config.GetCVar(CVars.NetDrainMessages)) : int.MaxValue;
+            var remainingPayload = server ? Math.Max(1, _config.GetCVar(CVars.NetDrainBytes)) : long.MaxValue;
+            var maxMessages = Math.Max(1, remainingMessages / divisor);
+            var maxBytes = Math.Max(1, remainingPayload / divisor);
+            var timeBudget = server
+                ? (long) Math.Clamp(_config.GetCVar(CVars.NetDrainMicros), 100, 100000) * System.Diagnostics.Stopwatch.Frequency / 1000000L
                 : 0L;
+            var frameDeadline = started + timeBudget;
+            var firstPeer = server ? _nextDrainPeer % divisor : 0;
+            _nextDrainPeer = (firstPeer + 1) % divisor;
 
-            foreach (var peer in _netPeers)
+            for (var i = 0; i < peerCount; i++)
             {
-                // Each socket receives a slice, and Lidgren rotates non-empty connections
-                // without letting status changes overtake earlier data on the same connection.
-                var deadline = System.Diagnostics.Stopwatch.GetTimestamp() + timeSlice;
-                var remaining = maxMessages;
-                var remainingBytes = maxBytes;
-                while (remaining > 0 && remainingBytes > 0 &&
-                       (remaining == maxMessages || !IsServer || System.Diagnostics.Stopwatch.GetTimestamp() < deadline) &&
+                // Rotate the first listening socket so a long dispatch cannot starve the same socket
+                // on every pass. Lidgren preserves the order of data and status within each connection.
+                var peer = _netPeers[(firstPeer + i) % peerCount];
+                var deadline = server
+                    ? Math.Min(frameDeadline, System.Diagnostics.Stopwatch.GetTimestamp() + timeBudget / divisor)
+                    : 0;
+                var remaining = Math.Min(remainingMessages, maxMessages);
+                var remainingBytes = Math.Min(remainingPayload, maxBytes);
+                while ((!server || (remaining > 0 && remainingBytes > 0 &&
+                                    (countProcessed == 0 || System.Diagnostics.Stopwatch.GetTimestamp() < deadline))) &&
                        peer.Peer.ReadMessage() is { } msg)
                 {
+                    var length = msg.LengthBytes;
                     remaining--;
-                    remainingBytes -= msg.LengthBytes;
+                    remainingMessages--;
+                    remainingBytes -= length;
+                    remainingPayload -= length;
+                    payloadProcessed += length;
                     countProcessed++;
                     var recycle = true;
                     try
@@ -737,6 +770,8 @@ namespace Robust.Shared.Network
 
                             case NetIncomingMessageType.Data:
                                 countDataProcessed += 1;
+                                if (server)
+                                    oldestDataReceiveTime = Math.Min(oldestDataReceiveTime, msg.ReceiveTime);
                                 recycle = DispatchNetMessage(msg);
                                 break;
 
@@ -760,11 +795,17 @@ namespace Robust.Shared.Network
                 }
 
                 var pending = peer.Peer.IncomingQueueCount;
-                if (pending > 0 && IsServer)
+                if (pending > 0 && server)
                 {
                     oldest = Math.Max(oldest, peer.Peer.OldestIncomingSeconds);
-                    if (remaining <= 0 || remainingBytes <= 0 || System.Diagnostics.Stopwatch.GetTimestamp() >= deadline)
+                    var countExhausted = remaining <= 0;
+                    var bytesExhausted = remainingBytes <= 0;
+                    var timeExhausted = System.Diagnostics.Stopwatch.GetTimestamp() >= deadline;
+                    if (countExhausted || bytesExhausted || timeExhausted)
                         LimitedPasses.Inc();
+                    if (countExhausted) countLimited++;
+                    if (bytesExhausted) bytesLimited++;
+                    if (timeExhausted) timeLimited++;
                 }
                 waiting += pending;
                 bytes += peer.Peer.IncomingQueueBytes;
@@ -830,7 +871,18 @@ namespace Robust.Shared.Network
             RefusedParts.Set(partsRefused);
             ReservedParts.Set(reservedParts);
             EncryptionBytes.Set(Interlocked.Read(ref _encryptionBytes));
-            DrainSeconds.Set(System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds);
+            var duration = System.Diagnostics.Stopwatch.GetTimestamp() - started;
+            var seconds = duration / (double) System.Diagnostics.Stopwatch.Frequency;
+            DrainSeconds.Set(seconds);
+            if (server)
+            {
+                LastPacketDrain = new(duration, countProcessed, countDataProcessed, payloadProcessed, waiting, oldest,
+                    networkTime - oldestDataReceiveTime, countLimited, bytesLimited, timeLimited, socketPending, reserved);
+                ServerDrainDuration.Observe(seconds);
+                if (countLimited != 0) CountLimitedPasses.Inc(countLimited);
+                if (bytesLimited != 0) ByteLimitedPasses.Inc(bytesLimited);
+                if (timeLimited != 0) TimeLimitedPasses.Inc(timeLimited);
+            }
 
             _prof.WriteValue("Count Processed", countProcessed);
             _prof.WriteValue("Count Data Processed", countDataProcessed);

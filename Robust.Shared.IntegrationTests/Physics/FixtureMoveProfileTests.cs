@@ -17,6 +17,8 @@ using Robust.Shared.Physics.Dynamics;
 using Robust.Shared.Physics.Systems;
 using Robust.Shared.Threading;
 using Robust.UnitTesting.Server;
+using GameTiming = Robust.Shared.Timing.GameTiming;
+using IGameTiming = Robust.Shared.Timing.IGameTiming;
 
 namespace Robust.UnitTesting.Shared.Physics;
 
@@ -120,8 +122,12 @@ public sealed class FixtureMoveProfileTests
         {
             // A fresh simulation also resets entity IDs, broadphase trees, pools,
             // map IDs and solver history. FlushEntities alone retains this state.
+            // The simulation's default mock records every CurTick read during
+            // Dirty/Move. Those allocations and retained calls distort GC timing.
+            var timing = new GameTiming { TickRate = 30, InSimulation = true };
             var sim = RobustServerSimulation.NewSimulation().RegisterDependencies(c =>
             {
+                c.RegisterInstance<IGameTiming>(timing, overwrite: true);
                 c.Register<IParallelManager, ParallelManager>(overwrite: true);
                 c.Register<IParallelManagerInternal, ParallelManager>(overwrite: true);
             }).InitializeInstance();
@@ -197,14 +203,18 @@ public sealed class FixtureMoveProfileTests
                 physics.SetLinearVelocity(uid, new Vector2(pile ? ((i & 1) == 0 ? .05f : -.05f) : .5f, 0), body: body);
                 bodies[i] = (uid, body, em.GetComponent<TransformComponent>(uid), fixture);
             }
-            for (var tick = 0; tick < warmup; tick++) physics.Update(1f / 30);
+            for (var tick = 0; tick < warmup; tick++)
+            {
+                physics.Update(1f / 30);
+                timing.CurTick += 1;
+            }
 
             var elapsed = new double[ticks];
-            long jobs = 0, apply = 0;
+            var phases = new Dictionary<string, long>();
             physics.DiagnosticTiming = (name, time, _) =>
             {
-                if (name == "physics.island_jobs_and_wait") jobs += time;
-                if (name == "physics.apply_body_updates") apply += time;
+                if (time > 0)
+                    phases[name] = phases.GetValueOrDefault(name) + time;
             };
             var allocated = GC.GetTotalAllocatedBytes(true);
             var pause = GC.GetTotalPauseDuration();
@@ -214,6 +224,7 @@ public sealed class FixtureMoveProfileTests
                 var started = Stopwatch.GetTimestamp();
                 physics.Update(1f / 30);
                 elapsed[tick] = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+                timing.CurTick += 1;
             }
             var allocatedBytes = GC.GetTotalAllocatedBytes(true) - allocated;
             var pauseMs = (GC.GetTotalPauseDuration() - pause).TotalMilliseconds;
@@ -259,15 +270,20 @@ public sealed class FixtureMoveProfileTests
                 counters["counter.physics.fixture_moves.applied"] + counters["counter.physics.fixture_moves.discarded"]));
             var mean = 0d;
             foreach (var ms in elapsed) mean += ms / ticks;
-            Array.Sort(elapsed);
+            var sorted = (double[]) elapsed.Clone();
+            Array.Sort(sorted);
+            var phaseMeanMs = new Dictionary<string, double>();
+            foreach (var (phase, duration) in phases)
+                phaseMeanMs[phase] = duration * 1000d / Stopwatch.Frequency / ticks;
             Console.WriteLine((gridProfile ? "GRID_CANDIDATE_AB " : "FIXTURE_MOVE_AB ") + JsonSerializer.Serialize(new
             {
                 synthetic = true, contentTick = false, pile, workers, pass, prepare, reuse, preparationOverride,
                 warmup, ticks, inertEntities, bodies = count, movingGrids = grids.Count, sleepingGrids = gridProfile ? 3000 : 0, fingerprint,
-                physicsMeanMs = mean, physicsP95Ms = elapsed[(int) Math.Ceiling(.95 * ticks) - 1],
-                physicsP99Ms = elapsed[(int) Math.Ceiling(.99 * ticks) - 1],
-                jobsMeanMs = jobs * 1000d / Stopwatch.Frequency / ticks,
-                applyMeanMs = apply * 1000d / Stopwatch.Frequency / ticks,
+                physicsMeanMs = mean, physicsP95Ms = sorted[(int) Math.Ceiling(.95 * ticks) - 1],
+                physicsP99Ms = sorted[(int) Math.Ceiling(.99 * ticks) - 1],
+                jobsMeanMs = phaseMeanMs.GetValueOrDefault("physics.island_jobs_and_wait"),
+                applyMeanMs = phaseMeanMs.GetValueOrDefault("physics.apply_body_updates"),
+                phaseMeanMs, physicsSamplesMs = elapsed,
                 allocatedBytes, pauseMs, cpuMs, validationCounters = counters,
             }));
             physics.DiagnosticTiming = null;

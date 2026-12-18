@@ -745,6 +745,9 @@ namespace Robust.Server
             }
             else
                 _network.ProcessPackets();
+
+            if (_tickTiming.Enabled && _network is NetManager netManager)
+                _tickTiming.RecordPacketDrain(netManager.LastPacketDrain);
             _taskManager.ProcessPendingTasks();
 
             _modLoader.BroadcastUpdate(ModUpdateLevel.InputPostEngine, args);
@@ -773,6 +776,8 @@ namespace Robust.Server
 
         private void UpdateTick(FrameEventArgs frameEventArgs, ServerTickTiming? timing)
         {
+            var detail = timing is { DetailLevel: > 0 } ? timing : null;
+            var setupStart = detail != null ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             ServerCurTick.Set(_time.CurTick.Value);
             ServerCurTime.Set(_time.CurTime.TotalSeconds);
 
@@ -782,22 +787,30 @@ namespace Robust.Server
             {
                 _modLoader.BroadcastUpdate(ModUpdateLevel.PreEngine, frameEventArgs);
             }
+            if (detail != null)
+                setupStart = RecordSetup(detail, "setup.console_pre_engine", setupStart);
 
             using (TickUsage.WithLabels("NetworkedCVar").NewTimer())
             {
                 _config.TickProcessMessages();
             }
+            if (detail != null)
+                setupStart = RecordSetup(detail, "setup.networked_cvars", setupStart);
 
             using (TickUsage.WithLabels("Timers").NewTimer())
             {
                 _consoleHost.CommandBufferExecute();
                 _timerManager.UpdateTimers(frameEventArgs);
             }
+            if (detail != null)
+                setupStart = RecordSetup(detail, "setup.commands_timers", setupStart);
 
             using (TickUsage.WithLabels("AsyncTasks").NewTimer())
             {
                 _taskManager.ProcessPendingTasks();
             }
+            if (detail != null)
+                RecordSetup(detail, "setup.async_tasks", setupStart);
 
             // Pass Histogram into the IEntityManager.Update so it can do more granular measuring.
             timing?.Mark(ServerTickTiming.Phase.Setup);
@@ -813,6 +826,13 @@ namespace Robust.Server
             using (TickUsage.WithLabels("GameState").NewTimer())
             {
                 _stateManager.SendGameStateUpdate();
+            }
+
+            static long RecordSetup(ServerTickTiming timing, string stage, long start)
+            {
+                var now = System.Diagnostics.Stopwatch.GetTimestamp();
+                timing.RecordDetail(stage, now - start, 1);
+                return now;
             }
         }
 

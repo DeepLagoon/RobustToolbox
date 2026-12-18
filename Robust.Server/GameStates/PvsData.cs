@@ -127,6 +127,10 @@ internal sealed class PvsSession(ICommonSession session, PvsSessionMemory memory
     /// </summary>
     public int LastEnteringSent;
     public int LastWireBytes;
+    public int DiagnosticId;
+    public long LastGameStateAckTimestamp;
+    public long PendingSnapshotTimestamp;
+    public PvsAdmissionRetry AdmissionRetry;
 
     /// <summary>
     /// The tick of the last acknowledged game state.

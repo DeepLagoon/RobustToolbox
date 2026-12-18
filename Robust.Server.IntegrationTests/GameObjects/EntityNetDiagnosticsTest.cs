@@ -14,16 +14,14 @@ public sealed class EntityNetDiagnosticsTest
     public void SeparatesAgeAndDepthAtStartFromInDrainArrivals()
     {
         var timing = new EntityNetDiagnostics(1);
-        var later = new MsgEntity { SourceTick = new GameTick(10) };
-        var earlier = new MsgEntity { SourceTick = new GameTick(9) };
-        var sameTick = new MsgEntity { SourceTick = new GameTick(10) };
-        timing.Enqueued(later, new GameTick(8), 4);
-        timing.Enqueued(earlier, new GameTick(9), 10);
+        const ulong later = 1, earlier = 2, sameTick = 3;
+        timing.Enqueued(later, new GameTick(10), new GameTick(8), 4);
+        timing.Enqueued(earlier, new GameTick(9), new GameTick(9), 10);
         timing.RecordTransport(6, 40);
         timing.BeginDrain(3, 25, 100);
         timing.Dequeued(earlier, 26, 30);
         timing.RecordDispatch(typeof(MsgEntity), 5, EntityNetDiagnostics.Outcome.Processed);
-        timing.Enqueued(sameTick, new GameTick(10), 35);
+        timing.Enqueued(sameTick, new GameTick(10), new GameTick(10), 35);
         timing.Dequeued(later, 36, 39);
         timing.RecordDispatch(typeof(MsgEntity), 2, EntityNetDiagnostics.Outcome.Dropped);
         timing.Dequeued(sameTick, 50, 52);
@@ -59,10 +57,10 @@ public sealed class EntityNetDiagnosticsTest
         log.Setup(l => l.Info(It.IsAny<string>())).Callback(summaries.Add);
 
         var timing = new EntityNetDiagnostics(2);
-        var untracked = new MsgEntity();
+        const ulong untracked = EntityNetDiagnostics.TimestampLimit;
         for (var i = 0; i < EntityNetDiagnostics.TimestampLimit; i++)
-            timing.Enqueued(new MsgEntity(), GameTick.First, i + 1);
-        timing.Enqueued(untracked, GameTick.First, 1);
+            timing.Enqueued((ulong) i, GameTick.First, GameTick.First, i + 1);
+        timing.Enqueued(untracked, GameTick.First, GameTick.First, 1);
 
         var first = Stopwatch.Frequency;
         timing.BeginDrain(1, first, 0);

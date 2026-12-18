@@ -24,8 +24,7 @@ internal sealed partial class PvsSystem
     /// </summary>
     private void OnClientAck(ICommonSession session, GameTick ackedTick)
     {
-        DebugTools.Assert(ackedTick < _gameTiming.CurTick);
-        if (!PlayerData.TryGetValue(session, out var sessionData))
+        if (ackedTick >= _gameTiming.CurTick || !PlayerData.TryGetValue(session, out var sessionData))
             return;
 
         lock (PendingAcks)
@@ -34,6 +33,8 @@ internal sealed partial class PvsSystem
                 return;
 
             sessionData.LastReceivedAck = ackedTick;
+            if (_tickTiming.Enabled)
+                sessionData.LastGameStateAckTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
             PendingAcks.Add(session);
         }
     }

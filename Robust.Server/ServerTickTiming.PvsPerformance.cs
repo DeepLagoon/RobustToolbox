@@ -64,6 +64,7 @@ internal sealed partial class ServerTickTiming
 
     private void LogPvsPerformanceDetails()
     {
+        LogPvsTransportSizes();
         EmitPerformanceLine(FormattableString.Invariant(
             $"Performance PVS coverage: handler_calls={_componentCalls} failed_handler_calls={_componentFailures} null_states={_nullStates} delta_states={_deltaStates} unclassified_dirty_states={_unclassifiedStates} transform_calls={_transformStates} physics_calls={_physicsStates} timed_handler_samples={_sampledComponentCalls} candidates_in_sampled_packets={_componentCandidates} sampled_packets={_sampledPackets} sampling_stride=8 max_timed_calls_per_tick=64 categories_dropped={_componentCategoriesDropped} fallback_calls_included=True"));
         EmitPerformanceLine(FormattableString.Invariant(

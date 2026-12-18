@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Diagnostics;
 using System.IO;
 using Lidgren.Network;
 using Robust.Shared.GameObjects;
@@ -29,6 +30,8 @@ namespace Robust.Shared.Network.Messages
         internal bool HasWritten;
 
         internal bool ForceSendReliably;
+        internal bool MeasureCompression;
+        internal long CompressionTicks;
 
         public override int EstimateBufferSize()
         {
@@ -109,15 +112,22 @@ namespace Robust.Shared.Network.Messages
             // We compress the state.
             if (StateStream.Length > CompressionThreshold)
             {
-                // var sw = Stopwatch.StartNew();
                 StateStream.Position = 0;
                 var buf = ArrayPool<byte>.Shared.Rent(ZStd.CompressBound((int)StateStream.Length));
-                var length = CompressionContext.Compress2(buf, StateStream.AsSpan());
+                try
+                {
+                    var start = MeasureCompression ? Stopwatch.GetTimestamp() : 0;
+                    var length = CompressionContext.Compress2(buf, StateStream.AsSpan());
+                    if (MeasureCompression)
+                        CompressionTicks = Stopwatch.GetTimestamp() - start;
 
-                buffer.WriteVariableInt32(length);
-                buffer.Write(buf.AsSpan(0, length));
-
-                ArrayPool<byte>.Shared.Return(buf);
+                    buffer.WriteVariableInt32(length);
+                    buffer.Write(buf.AsSpan(0, length));
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buf);
+                }
             }
             // The state is sent as is.
             else

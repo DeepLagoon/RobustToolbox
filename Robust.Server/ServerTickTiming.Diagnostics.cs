@@ -2,7 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
+using Lidgren.Network;
 using Robust.Shared.Log;
+using Robust.Shared.Network;
 using Robust.Shared.Timing;
 
 namespace Robust.Server;
@@ -68,9 +70,16 @@ internal sealed partial class ServerTickTiming
 
     internal void RecordPvs(in PvsSessionTiming sample)
     {
-        if (!Collecting)
+        if (!Collecting || sample.Generation != 0 && sample.Generation != CaptureGeneration)
             return;
         RecordPvsPerformance(in sample);
+        RecordPvsTransport(in sample);
+        if (sample.Total > _slowPvs.Total)
+        {
+            _slowPvs = sample;
+            _slowPvs.Components = null;
+        }
+
         if (sample.Deferred)
         {
             _pvsDeferred++;
@@ -89,8 +98,6 @@ internal sealed partial class ServerTickTiming
         _pvsWireBytes += sample.WireBytes;
         _pvsWireBytesMax = Math.Max(_pvsWireBytesMax, sample.WireBytes);
         _pvsEntitiesMax = Math.Max(_pvsEntitiesMax, sample.Entities);
-        if (sample.Total > _slowPvs.Total)
-            _slowPvs = sample;
     }
 
     internal void RecordPvsReplay(long elapsed)
@@ -101,6 +108,7 @@ internal sealed partial class ServerTickTiming
 
     private void BeginDiagnostics()
     {
+        BeginNetworkDiagnostics();
         _diagnosticSample++;
         _allocatedStart = GC.GetTotalAllocatedBytes(precise: false);
         _pauseStart = GC.GetTotalPauseDuration();
@@ -127,6 +135,7 @@ internal sealed partial class ServerTickTiming
         _slowAllocated = _tickAllocated;
         _slowPause = _tickPause;
         _tickCollections.CopyTo(_slowCollections, 0);
+        CaptureSlowNetworkDiagnostics();
         CaptureSlowPerformanceDetails();
     }
 
@@ -150,6 +159,7 @@ internal sealed partial class ServerTickTiming
         for (var i = 0; i < _slowSystems.Length && _slowSystems[i].Name != null; i++)
             msg.Append(CultureInfo.InvariantCulture,
                 $" system{i + 1}={_slowSystems[i].Name} system{i + 1}_ms={_slowSystems[i].Elapsed * MillisecondsPerTimestamp:F2}");
+        AppendSlowNetworkDiagnostics(msg);
     }
 
     private void AppendDiagnosticSummary(StringBuilder msg)
@@ -168,6 +178,7 @@ internal sealed partial class ServerTickTiming
             $" pvs_build_session_max_ms={_pvsBuildMax * MillisecondsPerTimestamp:F2} pvs_write_session_max_ms={_pvsWriteMax * MillisecondsPerTimestamp:F2} pvs_send_session_max_ms={_pvsSendMax * MillisecondsPerTimestamp:F2}");
         msg.Append(CultureInfo.InvariantCulture,
             $" pvs_state_bytes={_pvsBytes} pvs_state_bytes_max={_pvsBytesMax} pvs_wire_bytes={_pvsWireBytes} pvs_wire_bytes_max={_pvsWireBytesMax} pvs_entities_max={_pvsEntitiesMax}");
+        AppendPvsTransportSummary(msg);
         Array.Clear(_topSystems);
         foreach (var (name, sample) in _systems)
             InsertSystem(_topSystems, name, sample.Total);
@@ -186,7 +197,7 @@ internal sealed partial class ServerTickTiming
         if (_slowPvs.Total * MillisecondsPerTimestamp > budgetMs && _log.IsLogLevelEnabled(LogLevel.Warning))
         {
             var message = FormattableString.Invariant(
-                $"Slow PVS session work: tick={_slowPvs.Tick.Value} build_ms={_slowPvs.Build * MillisecondsPerTimestamp:F2} write_ms={_slowPvs.Write * MillisecondsPerTimestamp:F2} send_ms={_slowPvs.Send * MillisecondsPerTimestamp:F2} entities={_slowPvs.Entities} viewers={_slowPvs.Viewers} chunks={_slowPvs.Chunks} state_bytes={_slowPvs.Bytes} wire_bytes={_slowPvs.WireBytes} full={_slowPvs.Full} ack_lag_ticks={_slowPvs.AckLag}");
+                $"Slow PVS session work: tick={_slowPvs.Tick.Value} build_ms={_slowPvs.Build * MillisecondsPerTimestamp:F2} write_ms={_slowPvs.Write * MillisecondsPerTimestamp:F2} send_ms={_slowPvs.Send * MillisecondsPerTimestamp:F2} session_id={_slowPvs.SessionId} ack_apply_ms={_slowPvs.ApplyAck * MillisecondsPerTimestamp:F2} prepare_ms={_slowPvs.PrepareSession * MillisecondsPerTimestamp:F2} gather_ms={_slowPvs.GatherEntities * MillisecondsPerTimestamp:F2} pack_ms={_slowPvs.Pack * MillisecondsPerTimestamp:F2} compress_ms={_slowPvs.Compress * MillisecondsPerTimestamp:F2} encrypt_admit_ms={(_slowPvs.Send - _slowPvs.Pack) * MillisecondsPerTimestamp:F2} entities={_slowPvs.Entities} viewers={_slowPvs.Viewers} chunks={_slowPvs.Chunks} state_bytes={_slowPvs.Bytes} wire_bytes={_slowPvs.WireBytes} encrypted_bytes={_slowPvs.EncryptedBytes} mtu={_slowPvs.Mtu} full={_slowPvs.Full} reliable={_slowPvs.Reliable} ack_lag_ticks={_slowPvs.AckLag} admission={(_slowPvs.AdmissionMeasured ? _slowPvs.Admission : null)} transport_block={_slowPvs.TransportBlock} waiting_for_snapshot={_slowPvs.WaitingForSnapshot}");
             if (DetailLevel > 0) QueuePerformanceWarning(message);
             else _log.Warning(message);
         }
@@ -210,6 +221,8 @@ internal sealed partial class ServerTickTiming
         _pvsBuildMax = _pvsWriteMax = _pvsSendMax = _pvsBytes = _pvsBytesMax = 0;
         _pvsWireBytes = _pvsWireBytesMax = 0;
         _pvsEntitiesMax = 0;
+        ResetPvsTransportSummary();
+        ResetNetworkDiagnostics();
         ResetPerformanceWindow();
     }
 
@@ -237,11 +250,17 @@ internal struct PvsSessionTiming
     public long CommonPreparation;
     public Dictionary<ushort, PvsComponentTiming>? Components;
     public GameTick Tick;
+    public int SessionId;
     public bool Measured;
     public bool Deferred;
     public long Build;
     public long Write;
     public long Send;
+    public long ApplyAck, PrepareSession, GatherEntities, Pack, Compress, SnapshotAckTime;
+    public NetManager.StateSendBlock TransportBlock;
+    public NetSendResult Admission;
+    public int Mtu, EncryptedBytes;
+    public bool AdmissionMeasured, ExceedsMtu, Reliable, Forced, WaitingForSnapshot, WaitingForAdmission, SnapshotAcknowledged;
     public int Entities;
     public int Viewers;
     public int Chunks;
@@ -249,7 +268,7 @@ internal struct PvsSessionTiming
     public long WireBytes;
     public bool Full;
     public uint AckLag;
-    public readonly long Total => Build + Write + Send;
+    public readonly long Total => ApplyAck + Build + Write + Send;
 }
 
 internal struct PvsComponentTiming

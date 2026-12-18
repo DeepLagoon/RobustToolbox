@@ -2,6 +2,7 @@ using Moq;
 using NUnit.Framework;
 using Robust.Server;
 using Robust.Shared.Log;
+using Robust.Shared.Network;
 using Robust.Shared.Timing;
 using Stopwatch = System.Diagnostics.Stopwatch;
 
@@ -28,8 +29,10 @@ public sealed class ServerTickTimingTest
 
         void Sample()
         {
+            timing.RecordPacketDrain(new NetManager.PacketDrainSample(1, 1, 1, 15, 2, 0.1, 0.2, 0, 0, 1, 200, 2000));
             timing.BeginTick(0);
             timing.RecordSystem("NPCSystem", 1);
+            timing.RecordEntityNet(new ServerTickTiming.EntityNetTiming { Queued = 1, Handled = 1, Slowest = 1 });
             timing.RecordPvs(new PvsSessionTiming { Measured = true, Build = 1 });
             timing.CompleteTick(new GameTick(1), budget, 1);
             timing.StopTick();
@@ -50,15 +53,29 @@ public sealed class ServerTickTimingTest
         timing.SetEnabled(true);
         var budget = TimeSpan.FromMilliseconds(33.33);
 
+        timing.RecordPacketDrain(new NetManager.PacketDrainSample(Timestamp(8), 3, 2, 205, 2, 0.045, 0.050, 0, 1, 0, 500, 3000));
+        timing.RecordPacketDrain(new NetManager.PacketDrainSample(Timestamp(4), 2, 1, 100, 1, 0.012, 0.020, 0, 0, 0, 400, 2800));
         timing.BeginTick(0);
         timing.RecordSystem("NPCSystem", Timestamp(40));
         timing.RecordSystem("PhysicsSystem", Timestamp(5));
+        timing.RecordEntityNet(new ServerTickTiming.EntityNetTiming
+        {
+            Queued = 3, Handled = 2, Remaining = 1,
+            Slowest = Timestamp(6), SlowestType = typeof(Robust.Shared.Network.Messages.MsgEntity),
+            SourceTick = new GameTick(10), FromInputPacket = true,
+        });
         timing.RecordPvs(new PvsSessionTiming
         {
             Tick = new GameTick(17), Measured = true, Build = Timestamp(20), Write = Timestamp(15),
             Send = Timestamp(5), Entities = 123, Bytes = 60000, WireBytes = 9000, Full = true, AckLag = 60,
+            AdmissionMeasured = true, Admission = Lidgren.Network.NetSendResult.Queued, ExceedsMtu = true,
+            EncryptedBytes = 9024, Mtu = 700, SnapshotAcknowledged = true, SnapshotAckTime = Timestamp(43),
         });
-        timing.RecordPvs(new PvsSessionTiming { Measured = true, Deferred = true });
+        timing.RecordPvs(new PvsSessionTiming
+        {
+            Measured = true, Deferred = true, TransportBlock = NetManager.StateSendBlock.ReliableSlots,
+            WaitingForSnapshot = true,
+        });
         timing.CompleteTick(new GameTick(18), budget, Timestamp(100));
         timing.StopTick();
         Assert.That(warnings, Is.Empty);
@@ -70,9 +87,14 @@ public sealed class ServerTickTimingTest
         timing.StopTick();
         Assert.That(warnings, Has.Count.EqualTo(2));
         Assert.That(warnings[0], Does.Contain("system1=NPCSystem system1_ms=40.00")
-            .And.Contain("system2=PhysicsSystem system2_ms=5.00").And.Contain("gc_pause_ms="));
+            .And.Contain("system2=PhysicsSystem system2_ms=5.00").And.Contain("gc_pause_ms=")
+            .And.Contain("input_passes=2 input_drain_ms=12.000 input_messages=5")
+            .And.Contain("input_oldest_read_data_at_start_ms=50.000")
+            .And.Contain("entitynet_slowest_type=Robust.Shared.Network.Messages.MsgEntity")
+            .And.Contain("entitynet_slowest_source=input_batch entitynet_slowest_source_tick=10"));
         Assert.That(warnings[1], Does.Contain("tick=17 build_ms=20.00 write_ms=15.00 send_ms=5.00")
-            .And.Contain("entities=123").And.Contain("wire_bytes=9000").And.Contain("ack_lag_ticks=60"));
+            .And.Contain("entities=123").And.Contain("wire_bytes=9000").And.Contain("ack_lag_ticks=60")
+            .And.Contain("admission=Queued"));
 
         timing.BeginTick(Timestamp(60000));
         timing.CompleteTick(new GameTick(20), budget, Timestamp(60001));
@@ -81,6 +103,9 @@ public sealed class ServerTickTimingTest
         Assert.That(summaries, Has.Count.EqualTo(1));
         Assert.That(summaries[0], Does.Contain("system1=NPCSystem").And.Contain("system1_calls=1")
             .And.Contain("pvs_worker_samples=1 pvs_deferred=1").And.Contain("pvs_state_bytes=60000")
+            .And.Contain("pvs_wait_reliable_slots=1 pvs_wait_snapshot_ack=1 pvs_admitted=1")
+            .And.Contain("pvs_snapshot_acks=1 pvs_snapshot_ack_sum_ms=43.00")
+            .And.Contain("peak_input_next_tick=18")
             .And.Contain("gc_gen2=").And.Contain("gc_committed_bytes=").And.Not.Contain("OutsideTick"));
         timing.SetEnabled(false);
         Assert.That(timing.Collecting, Is.False);

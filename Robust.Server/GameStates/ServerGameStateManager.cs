@@ -58,7 +58,8 @@ namespace Robust.Server.GameStates
 
         private void HandleStateAck(MsgStateAck msg)
         {
-            if (_playerManager.TryGetSessionById(msg.MsgChannel.UserId, out var session))
+            if (_playerManager.TryGetSessionById(msg.MsgChannel.UserId, out var session) &&
+                ReferenceEquals(session.Channel, msg.MsgChannel))
                 ClientAck?.Invoke(session, msg.Sequence);
         }
 
