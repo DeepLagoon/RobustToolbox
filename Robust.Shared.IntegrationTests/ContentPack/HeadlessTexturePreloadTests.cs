@@ -13,9 +13,11 @@ namespace Robust.UnitTesting.Shared.ContentPack;
 [TestFixture]
 public sealed class HeadlessTexturePreloadTests : RobustIntegrationTest
 {
-    [TestCase(false)]
-    [TestCase(true)]
-    public async Task DisabledPreloadingDefersRsiUntilRequested(bool preload)
+    [TestCase(false, false)]
+    [TestCase(false, true)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public async Task DisabledPreloadingDefersRsiUntilRequested(bool preload, bool preloadRsis)
     {
         var options = new ClientIntegrationOptions { Pool = false, LoadTestAssembly = false };
         var client = StartClient(options);
@@ -41,8 +43,9 @@ public sealed class HeadlessTexturePreloadTests : RobustIntegrationTest
             var path = new ResPath("/Textures/" + name + ".rsi");
             Assert.That(cache.GetAllResources<RSIResource>().Any(pair => pair.Key == path), Is.False);
             client.CfgMan.SetCVar(CVars.ResTexturePreloadingEnabled, preload);
+            client.CfgMan.SetCVar(CVars.ResRsiPreloadingEnabled, preloadRsis);
             ((IResourceCacheInternal)cache).PreloadTextures();
-            Assert.That(cache.GetAllResources<RSIResource>().Any(pair => pair.Key == path), Is.EqualTo(preload));
+            Assert.That(cache.GetAllResources<RSIResource>().Any(pair => pair.Key == path), Is.EqualTo(preload && preloadRsis));
             var resource = cache.GetResource<RSIResource>(path);
             Assert.That(resource.RSI, Is.Not.Null);
             Assert.That(cache.GetResource<RSIResource>(path), Is.SameAs(resource));

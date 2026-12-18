@@ -17,11 +17,12 @@ public sealed class EngineTestErrorLogFails
         var pair = await pool.GetPair();
 
         // Log on both sides.. nothing should happen.
-        Assert.DoesNotThrow(() => pair.Server.Log.Error("Mogus"));
-        Assert.DoesNotThrow(() => pair.Client.Log.Error("Mogus"));
+        Assert.DoesNotThrow(() => pair.Server.Log.Error("Server failure"));
+        Assert.DoesNotThrow(() => pair.Client.Log.Error("Client failure"));
 
         // But it should get very mad here.
-        Assert.ThrowsAsync<MultipleAssertException>(async () => await pair.CleanReturnAsync());
+        var error = Assert.ThrowsAsync<AssertionException>(async () => await pair.CleanReturnAsync());
+        Assert.That(error!.Message, Does.Contain("server 1, client 1").And.Contain("Server failure").And.Contain("Client failure"));
 
         Assert.That(pair.State, NUnit.Framework.Is.EqualTo(PairState.Dead), "Expected the pair's return to result in its death.");
 
@@ -38,10 +39,11 @@ public sealed class EngineTestErrorLogFails
 
         var pair = await pool.GetPair();
 
-        Assert.DoesNotThrow(() => pair.Server.Log.Error("Mogus"));
-        Assert.DoesNotThrow(() => pair.Client.Log.Error("Mogus"));
+        Assert.DoesNotThrow(() => pair.Server.Log.Error("Server failure"));
+        Assert.DoesNotThrow(() => pair.Client.Log.Error("Client failure"));
 
-        Assert.ThrowsAsync<MultipleAssertException>(async () => await pair.DisposeAsync());
+        var error = Assert.ThrowsAsync<AssertionException>(async () => await pair.DisposeAsync());
+        Assert.That(error!.Message, Does.Contain("server 1, client 1").And.Contain("Server failure").And.Contain("Client failure"));
 
         Assert.That(pair.State, NUnit.Framework.Is.EqualTo(PairState.Dead), "Expected the pair's return to result in its death.");
 
