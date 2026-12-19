@@ -38,10 +38,11 @@ public sealed class RelayConnectionLimitsSocketTest
 
     private NetClient Connect(NetServer server)
     {
+        // Keep the normal handshake lifetime. The first client must remain pending
+        // while the other peers start and the server rejects the excess request.
         var client = new NetClient(new NetPeerConfiguration("relay-socket-test")
         {
-            LocalAddress = IPAddress.Loopback,
-            ResendHandshakeInterval = 0.1f
+            LocalAddress = IPAddress.Loopback
         });
         _peers.Add(client);
         client.Start();
