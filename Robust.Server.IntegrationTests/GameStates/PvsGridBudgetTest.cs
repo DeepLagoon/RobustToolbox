@@ -22,8 +22,9 @@ namespace Robust.UnitTesting.Server.GameStates;
 [TestFixture, NonParallelizable]
 public sealed class PvsGridBudgetTest : RobustIntegrationTest
 {
-    [Test]
-    public async Task DelayedFirstPageAckCannotAcknowledgeAReusedIndex()
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task DelayedFirstPageAckAndLeaveIgnoreRetiredIndices(bool reuse)
     {
         await using var pair = await StartConnectedPair(new() { Pool = false }, new() { Pool = false });
         var (client, server) = pair;
@@ -53,8 +54,11 @@ public sealed class PvsGridBudgetTest : RobustIntegrationTest
         await server.WaitRunTicks(12);
         await server.WaitAssertion(() =>
         {
-            var replacement = server.EntMan.SpawnEntity(null, new EntityCoordinates(map, new Vector2(1024, 0)));
-            Assert.That(server.EntMan.GetComponent<MetaDataComponent>(replacement).PvsData, Is.EqualTo(index));
+            if (reuse)
+            {
+                var replacement = server.EntMan.SpawnEntity(null, new EntityCoordinates(map, new Vector2(1024, 0)));
+                Assert.That(server.EntMan.GetComponent<MetaDataComponent>(replacement).PvsData, Is.EqualTo(index));
+            }
             var data = server.System<PvsSystem>().PlayerData[server.PlayerMan.Sessions.Single()];
             Assert.That(data.PreviouslySent[data.PendingSnapshotTick], Does.Contain(index));
             Assert.That(data.LastReceivedAck, Is.EqualTo(GameTick.Zero));
@@ -65,7 +69,10 @@ public sealed class PvsGridBudgetTest : RobustIntegrationTest
         {
             var data = server.System<PvsSystem>().PlayerData[server.PlayerMan.Sessions.Single()];
             Assert.That(data.LastReceivedAck, Is.GreaterThan(GameTick.Zero));
-            Assert.That(data.DataMemory.Read(index.Index).EntityLastAcked, Is.EqualTo(GameTick.Zero));
+            var entry = data.DataMemory.Read(index.Index);
+            Assert.That(entry.EntityLastAcked, Is.EqualTo(GameTick.Zero));
+            Assert.That(entry.LastLeftView, Is.EqualTo(GameTick.Zero),
+                "The old snapshot must not detach a deleted entity or the new occupant of its slot.");
         });
     }
 

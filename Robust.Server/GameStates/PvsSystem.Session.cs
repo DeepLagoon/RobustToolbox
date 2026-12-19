@@ -179,7 +179,7 @@ internal sealed partial class PvsSystem
 
         // A transport deferral may have left several ticks without visibility work.
         if (session.PreviouslySent.TryGetValue(session.LastSerializedTick, out var lastSent))
-            session.LastSent = (_gameTiming.CurTick, lastSent);
+            session.LastSent = (session.LastSerializedTick, _gameTiming.CurTick, lastSent);
     }
 
     private void OnPlayerStatusChanged(object? sender, SessionStatusEventArgs e)

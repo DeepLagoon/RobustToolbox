@@ -171,11 +171,13 @@ public sealed class ContactRegistrationTests : RobustIntegrationTest
           {
               dependencies!.Resolve<IParallelManagerInternal>().Initialize();
               cfg.SetCVar(CVars.ThreadParallelCount, 8);
-              cfg.SetCVar(CVars.NetTickrate, 30);
-              cfg.SetCVar(CVars.TargetMinimumTickrate, 30);
-              cfg.SetCVar(CVars.LocalGridSubsteps, true);
           }).InitializeInstance();
 
+        // Replicated settings need the simulation's server network manager initialized.
+        var config = sim.Resolve<IConfigurationManager>();
+        config.SetCVar(CVars.NetTickrate, 30);
+        config.SetCVar(CVars.TargetMinimumTickrate, 30);
+        config.SetCVar(CVars.LocalGridSubsteps, true);
         var entities = sim.Resolve<IEntityManager>();
         var physics = entities.System<SharedPhysicsSystem>();
         var transforms = entities.System<SharedTransformSystem>();

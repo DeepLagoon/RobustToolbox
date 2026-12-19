@@ -145,7 +145,7 @@ internal sealed partial class PvsSystem
         foreach (ref var intPtr in CollectionsMarshal.AsSpan(ackedEnts))
         {
             ref var slot = ref metadata[intPtr.Index];
-            if (slot.NetEntity == NetEntity.Invalid || slot.AssignedAt > ackedTick)
+            if (!slot.MatchesSnapshot(ackedTick))
                 continue;
             ref var data = ref sessionData.GetRef(intPtr.Index);
             DebugTools.AssertNotEqual(data.LastSeen, GameTick.Zero);

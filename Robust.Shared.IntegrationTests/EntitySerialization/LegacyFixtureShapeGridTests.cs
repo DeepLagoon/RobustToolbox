@@ -13,6 +13,7 @@ using Robust.Shared.Physics.Dynamics;
 using Robust.Shared.Physics.Systems;
 using Robust.Shared.Serialization.Manager;
 using Robust.Shared.Serialization.Markdown.Mapping;
+using Robust.Shared.Serialization.Markdown.Sequence;
 using Robust.Shared.Serialization.Markdown.Value;
 using Robust.Shared.Utility;
 
@@ -49,9 +50,11 @@ public sealed class LegacyFixtureShapeGridTests : RobustIntegrationTest
             maps.CreateMap(out map);
             grid = maps.CreateGridEntity(map);
             maps.SetTile((grid, entities.GetComponent<MapGridComponent>(grid)), Robust.Shared.Maths.Vector2i.Zero, tile);
-            var polygon = serialization.Read<PolygonShape>(
-                new MappingDataNode { { "radius", new ValueDataNode("0.02") } }, notNullableOverride: true);
-            polygon.SetAsBox(0.45f, 0.3f);
+            var polygon = serialization.Read<PolygonShape>(new MappingDataNode
+            {
+                { "radius", new ValueDataNode("0.02") },
+                { "vertices", new SequenceDataNode("-0.45,-0.3", "0.45,-0.3", "0.45,0.3", "-0.45,0.3") },
+            }, notNullableOverride: true);
             foreach (var (id, shape) in new (string, IPhysShape)[]
                      {
                          ("polygon", polygon),

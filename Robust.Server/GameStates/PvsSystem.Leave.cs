@@ -48,17 +48,20 @@ internal sealed partial class PvsSystem
         if (session.LastSent == null)
             return;
 
-        var (toTick, lastSent) = session.LastSent.Value;
+        var (previousTick, toTick, lastSent) = session.LastSent.Value;
 
         var sessionData = session.DataMemory;
         var metadata = _metadataMemory.GetSpan();
         foreach (var intPtr in CollectionsMarshal.AsSpan(lastSent))
         {
+            ref var meta = ref metadata[intPtr.Index];
+            if (!meta.MatchesSnapshot(previousTick))
+                continue;
+
             ref var data = ref sessionData.GetRef(intPtr.Index);
             if (data.LastSeen == toTick)
                 continue;
 
-            ref var meta = ref metadata[intPtr.Index];
             DebugTools.Assert(_assignedEnts.Contains(intPtr));
             if (meta.IsChunkEntity)
                 session.LeftViewChunkEntities.Add(meta.NetEntity);

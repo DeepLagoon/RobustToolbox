@@ -57,10 +57,10 @@ internal sealed class PvsSession(ICommonSession session, PvsSessionMemory memory
     public int PreviousVisibleCount;
 
     /// <summary>
-    /// The <see cref="ToSend"/> list from the previous tick. Also caches the current tick that the PVS leave message
-    /// should belong to, in case the processing is ever run asynchronously with normal system/game ticking.
+    /// Visibility on the previous serialized tick and the tick of the outgoing leave message.
+    /// Transport deferrals may span many ticks and allow old entity slots to be reused.
     /// </summary>
-    public (GameTick ToTick, List<PvsIndex> PreviouslySent)? LastSent;
+    public (GameTick PreviousTick, GameTick ToTick, List<PvsIndex> PreviouslySent)? LastSent;
 
     /// <summary>
     /// Visible chunks, sorted by proximity to the client's viewers.
@@ -268,6 +268,9 @@ internal struct PvsMetadata
     // Shares the final four bytes with NextFree while the slot is unused.
     // A delayed ACK must never establish a baseline for a new occupant.
     public GameTick AssignedAt;
+
+    // Both delayed ACKs and leave messages refer to the occupant at the time of the snapshot.
+    public readonly bool MatchesSnapshot(GameTick tick) => NetEntity != NetEntity.Invalid && AssignedAt <= tick;
 
     [Conditional("DEBUG")]
     public void Validate(MetaDataComponent comp)
