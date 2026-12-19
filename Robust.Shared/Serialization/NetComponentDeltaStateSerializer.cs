@@ -133,9 +133,8 @@ internal sealed class NetComponentDeltaStateSerializer(bool useDirectWriters = t
 
             // Primitive types count as sealed
             // We need this to handle inheritors of abstract types, such as SoundSpecifier
-            var readField = field.FieldType.IsSealed
-                ? ReadFieldMethod.MakeGenericMethod(field.FieldType)
-                : ReadFieldObjectMethod;
+            var readField = (field.FieldType.IsSealed ? ReadFieldMethod : ReadFieldObjectMethod)
+                .MakeGenericMethod(field.FieldType);
             il.Emit(OpCodes.Ldarg_0);
             il.Emit(OpCodes.Ldarg_1);
             il.Emit(OpCodes.Ldarg_2);
@@ -195,8 +194,9 @@ internal sealed class NetComponentDeltaStateSerializer(bool useDirectWriters = t
     }
 
     [UsedImplicitly]
-    private static void ReadFieldObject(Serializer serializer, Stream stream, out object value)
+    private static void ReadFieldObject<T>(Serializer serializer, Stream stream, out T value)
     {
-        serializer.Deserialize(stream, out value);
+        serializer.Deserialize(stream, out var obj);
+        value = (T) obj;
     }
 }

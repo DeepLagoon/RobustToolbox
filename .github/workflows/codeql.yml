@@ -2,9 +2,9 @@
 
 on:
   push:
-    branches: [ "master" ]
+    branches: [ "main" ]
   pull_request:
-    branches: [ "master" ]
+    branches: [ "main" ]
   schedule:
     - cron: '15 14 * * 3' # This is the default time GitHub set when I hit create configuration. Oddly specific, but who am I to question our overlords
 
