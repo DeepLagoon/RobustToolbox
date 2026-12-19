@@ -31,11 +31,13 @@ public sealed class PvsComponentCandidateTests : RobustIntegrationTest
         var sessions = await server.AddDummySessions(2);
         EntityUid target = default;
         EntityUid map = default;
+        EntityUid deferred = default;
         await server.WaitPost(() =>
         {
             server.System<PvsSystem>().ProcessDisconnections();
             map = server.System<SharedMapSystem>().CreateMap();
             target = server.EntMan.SpawnEntity(null, new EntityCoordinates(map, Vector2.Zero));
+            deferred = server.EntMan.CreateEntityUninitialized(null, new EntityCoordinates(map, new Vector2(5, 6)));
             server.EntMan.AddComponent<CandidateOwnerComponent>(target);
             server.PlayerMan.SetAttachedEntity(sessions[0], target);
         });
@@ -50,6 +52,8 @@ public sealed class PvsComponentCandidateTests : RobustIntegrationTest
             var release = typeof(PvsSystem).GetMethod("ReturnEntityState", flags)!.CreateDelegate<Action<EntityState>>(pvs);
             var baseline = server.ResolveDependency<IGameTiming>().CurTick - (PvsSystem.DirtyBufferSize + 1u);
             var existing = em.GetNetEntity(target);
+            em.InitializeAndStartEntity(deferred);
+            var deferredNet = em.GetNetEntity(deferred);
             var created = em.GetNetEntity(em.SpawnEntity(null, new EntityCoordinates(map, Vector2.One)));
             em.Dirty(target, em.GetComponent<CandidateOwnerComponent>(target));
 
@@ -61,6 +65,10 @@ public sealed class PvsComponentCandidateTests : RobustIntegrationTest
                 {
                     scan(data);
                     Assert.That(data.States.Any(s => s.NetEntity == created && !s.Empty), Is.True);
+                    var initial = data.States.Single(s => s.NetEntity == deferredNet);
+                    Assert.That(initial.ComponentChanges!.Value.Select(c => c.State).OfType<TransformComponentState>()
+                        .Any(t => t.LocalPosition == new Vector2(5, 6)), Is.True,
+                        "A deferred map allocation needs its pre-ACK transform when it first becomes visible.");
                     Assert.That(data.States.Any(s => s.NetEntity == existing), Is.EqualTo(expectExisting));
                     Assert.That(data.States.Any(s => s.Empty), Is.False);
                 }

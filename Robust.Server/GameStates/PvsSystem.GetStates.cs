@@ -296,7 +296,8 @@ internal sealed partial class PvsSystem
 
                 // An ACK older than the dirty ring requires a full scan, but known entities
                 // still use deltas. All changes may be private to another recipient.
-                if (fromTick != GameTick.Zero && md.CreationTick <= fromTick && !pvsSession.RequestedFull)
+                if (fromTick != GameTick.Zero && !pvsSession.RequestedFull && md.PvsData != PvsIndex.Invalid &&
+                    _metadataMemory.GetRef(md.PvsData.Index).MatchesSnapshot(fromTick))
                 {
                     var delta = GetChangedEntityState(session, uid, fromTick, md, _detailPvs ? pvsSession : null);
                     if (delta != null)
@@ -304,10 +305,11 @@ internal sealed partial class PvsSystem
                     continue;
                 }
 
-                // Full-state requests must include implicit prototype-backed component data, not just deltas.
+                // First publication must include components populated before initialization,
+                // even if the client acknowledged other entities after this one was allocated.
                 var state = pvsSession.RequestedFull && session != null
                     ? GetFullEntityState(session, uid, md, _detailPvs ? pvsSession : null)
-                    : GetEntityState(session, uid, fromTick, md, _detailPvs ? pvsSession : null);
+                    : GetEntityState(session, uid, GameTick.Zero, md, _detailPvs ? pvsSession : null);
 
                 if (state.Empty)
                 {

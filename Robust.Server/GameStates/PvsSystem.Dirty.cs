@@ -55,6 +55,10 @@ namespace Robust.Server.GameStates
                 return;
             // Incremental map loads can leave an allocation uninitialized across
             // several acknowledged ticks. Publish it as new when it becomes ready.
+            // The add ring expires, so retain the first possible snapshot tick in
+            // the slot too. An earlier ACK cannot cover an uninitialized entity.
+            if (entity.Comp.PvsData != PvsIndex.Invalid)
+                _metadataMemory.GetRef(entity.Comp.PvsData.Index).AssignedAt = _gameTiming.CurTick;
             OnEntityAdd(entity);
             _dirtyEntities[_currentIndex].Remove(entity);
             EntityManager.Dirty(entity.Owner, entity.Comp, entity.Comp);
