@@ -24,6 +24,60 @@ namespace Robust.UnitTesting.Shared.GameState;
 public sealed class PvsComponentCandidateTests : RobustIntegrationTest
 {
     [Test]
+    public async Task OldAckScanOmitsOwnerOnlyChangesForOtherRecipients()
+    {
+        using var server = StartServer(new ServerIntegrationOptions { Pool = false });
+        await server.WaitIdleAsync();
+        var sessions = await server.AddDummySessions(2);
+        EntityUid target = default;
+        EntityUid map = default;
+        await server.WaitPost(() =>
+        {
+            server.System<PvsSystem>().ProcessDisconnections();
+            map = server.System<SharedMapSystem>().CreateMap();
+            target = server.EntMan.SpawnEntity(null, new EntityCoordinates(map, Vector2.Zero));
+            server.EntMan.AddComponent<CandidateOwnerComponent>(target);
+            server.PlayerMan.SetAttachedEntity(sessions[0], target);
+        });
+        await server.WaitRunTicks(PvsSystem.DirtyBufferSize + 12);
+        await server.WaitAssertion(() =>
+        {
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            var em = server.EntMan;
+            var pvs = server.System<PvsSystem>();
+            var seen = (HashSet<ICommonSession>)typeof(PvsSystem).GetField("_seenAllEnts", flags)!.GetValue(pvs)!;
+            var scan = typeof(PvsSystem).GetMethod("GetAllEntityStates", flags)!.CreateDelegate<Action<PvsSession>>(pvs);
+            var release = typeof(PvsSystem).GetMethod("ReturnEntityState", flags)!.CreateDelegate<Action<EntityState>>(pvs);
+            var baseline = server.ResolveDependency<IGameTiming>().CurTick - (PvsSystem.DirtyBufferSize + 1u);
+            var existing = em.GetNetEntity(target);
+            var created = em.GetNetEntity(em.SpawnEntity(null, new EntityCoordinates(map, Vector2.One)));
+            em.Dirty(target, em.GetComponent<CandidateOwnerComponent>(target));
+
+            void Check(ICommonSession recipient, bool full, bool expectExisting)
+            {
+                seen.Add(recipient);
+                var data = new PvsSession(recipient, null!) { FromTick = full ? GameTick.Zero : baseline, RequestedFull = full };
+                try
+                {
+                    scan(data);
+                    Assert.That(data.States.Any(s => s.NetEntity == created && !s.Empty), Is.True);
+                    Assert.That(data.States.Any(s => s.NetEntity == existing), Is.EqualTo(expectExisting));
+                    Assert.That(data.States.Any(s => s.Empty), Is.False);
+                }
+                finally
+                {
+                    foreach (var state in data.States)
+                        release(state);
+                }
+            }
+
+            Check(sessions[0], false, true);
+            Check(sessions[1], false, false);
+            Check(sessions[1], true, true);
+        });
+    }
+
+    [Test]
     public async Task NativeComponentsCreatedAfterAckBuildTheirFullStateOnlyOnce()
     {
         using var server = StartServer(new ServerIntegrationOptions { Pool = false });
