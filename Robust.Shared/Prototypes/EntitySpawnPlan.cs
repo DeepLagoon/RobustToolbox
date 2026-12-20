@@ -30,6 +30,10 @@ internal sealed class EntitySpawnPlan
 
     public readonly bool[] NoNetSync;
 
+    // A lower bound for ordinary spawns. Runtime additions and map overrides
+    // are still handled by the regular component registration path.
+    public readonly int NetworkedCount;
+
     /// <summary>
     /// The archetype changes when spawning this prototype on a new entity.
     /// </summary>
@@ -55,6 +59,8 @@ internal sealed class EntitySpawnPlan
             if (entry.Component is ISerializationGenerated generated && entry.Component.GetType() == Registrations[i].Type)
                 Generated[i] = generated;
             NoNetSync[i] = !entry.Component.NetSyncEnabled;
+            if (!NoNetSync[i] && Registrations[i].NetID != null)
+                NetworkedCount++;
             i++;
         }
     }

@@ -16,6 +16,25 @@ namespace Robust.UnitTesting.Server.GameStates;
 public sealed class PvsSnapshotRetryTest : RobustIntegrationTest
 {
     [Test]
+    public void RecoveryWaitEndsOnFreshAckFullRequestOrDeadline()
+    {
+        var sent = new GameTick(5500000);
+        var data = new PvsSession(Mock.Of<ICommonSession>(), null!)
+        {
+            LastReceivedAck = sent - 100, LastRecoverySend = sent,
+        };
+        Assert.That(data.WaitingForRecovery(sent + 7, 30, 60), Is.True);
+        Assert.That(data.WaitingForRecovery(sent + 8, 30, 60), Is.False);
+        data.RequestedFull = true;
+        Assert.That(data.WaitingForRecovery(sent + 1, 30, 60), Is.False);
+        data.RequestedFull = false;
+        data.LastReceivedAck = sent - 59;
+        Assert.That(data.WaitingForRecovery(sent + 1, 30, 60), Is.False);
+        data.LastReceivedAck = sent;
+        Assert.That(data.WaitingForRecovery(sent + 2, 30, 1), Is.False);
+    }
+
+    [Test]
     public void RefusedStateRetriesAreBoundedByDelayAttemptsAndTime()
     {
         var retry = new PvsAdmissionRetry();

@@ -31,6 +31,20 @@ namespace Robust.UnitTesting.Shared.Serialization;
 public sealed class IncrementalEntityLoadTests
 {
     [Test]
+    public void GridLoadDoesNotAllocateProcessWideSerializerTables()
+    {
+        var em = Simulation().Resolve<IEntityManager>();
+        var context = new EntityDeserializer(em.EntitySysManager.DependencyCollection, new(), DeserializationOptions.Default);
+        var provider = context.SerializerProvider;
+        foreach (var field in new[] { "_typeNodeSerializersArray", "_typeSerializersArray" })
+        {
+            var table = (Array) provider.GetType().GetField(field, BindingFlags.Instance | BindingFlags.NonPublic)!
+                .GetValue(provider)!;
+            Assert.That(table.Length, Is.Zero, field);
+        }
+    }
+
+    [Test]
     public void CoreComponentSerializedFieldContract()
     {
         string[] Fields(Type type)

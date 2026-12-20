@@ -33,7 +33,10 @@ public sealed partial class ServerMemoryDiagnostics
     private int _level, _interval = 60, _traceInterval = 1800, _traceSeconds = 60;
     private string _traceTool = "dotnet-trace", _dumpTool = "dotnet-dump", _gcDumpTool = "dotnet-gcdump";
     private long _nextPoll, _nextSummary, _nextAutomaticTrace, _previousAt, _previousAllocated;
-    private TimeSpan _previousPause;
+    private TimeSpan _previousPause, _lastTickPause;
+    private GcWindow _gcWindow;
+    private long _lastObservedIndex;
+    private string? _gcConfiguration;
     private int _summaryInFlight;
     private long _droppedReports;
     private long _lastWorkerTicks;
@@ -63,6 +66,7 @@ public sealed partial class ServerMemoryDiagnostics
         Volatile.Write(ref _level, level);
         _nextSummary = _nextAutomaticTrace = 0;
         _previousAt = 0;
+        _gcWindow = default;
         if (level < previous) CancelCapture();
     }
 
@@ -70,6 +74,18 @@ public sealed partial class ServerMemoryDiagnostics
     {
         _tick = tick;
         if (_level == 0) return;
+        // GetTotalPauseDuration is a cumulative counter. Only read the more expensive
+        // collection snapshot after a pause. Several GCs can finish between two ticks.
+        var pause = GC.GetTotalPauseDuration();
+        if (_previousAt != 0 && pause > _lastTickPause)
+        {
+            var elapsed = pause - _lastTickPause;
+            var info = GC.GetGCMemoryInfo();
+            _gcWindow.Observe(tick, elapsed, info.Index, info.Generation, info.PromotedBytes,
+                info.Index == _lastObservedIndex ? default : info.PauseDurations);
+            _lastObservedIndex = info.Index;
+        }
+        _lastTickPause = pause;
         var now = Stopwatch.GetTimestamp();
         if (now < _nextPoll) return;
         _nextPoll = now + Stopwatch.Frequency;
@@ -92,7 +108,7 @@ public sealed partial class ServerMemoryDiagnostics
             var counters = new MemoryDiagnosticCounters();
             try { CollectCounters?.Invoke(counters); }
             catch (Exception) { counters.Add("diagnostic.counter_errors", 1); }
-            var sample = CaptureSample(counters, now, allocationStart);
+            var sample = CaptureSample(counters, now, allocationStart, pause);
             _ = Task.Run(() => WriteSample(sample));
         }
         catch (Exception)
@@ -102,16 +118,17 @@ public sealed partial class ServerMemoryDiagnostics
         }
     }
 
-    private MemorySample CaptureSample(MemoryDiagnosticCounters counters, long now, long allocationStart)
+    private MemorySample CaptureSample(MemoryDiagnosticCounters counters, long now, long allocationStart, TimeSpan pause)
     {
         var allocated = GC.GetTotalAllocatedBytes(false);
-        var pause = GC.GetTotalPauseDuration();
         var window = _previousAt == 0 ? 0 : Stopwatch.GetElapsedTime(_previousAt, now).TotalSeconds;
         var sample = new MemorySample(DateTime.UtcNow, _tick, GC.GetGCMemoryInfo(), GC.GetGCMemoryInfo(GCKind.FullBlocking),
             GC.GetGCMemoryInfo(GCKind.Background), GC.GetTotalMemory(false), Environment.WorkingSet,
             window, window == 0 ? 0 : Math.Max(0, allocated - _previousAllocated),
             window == 0 ? 0 : Math.Max(0, (pause - _previousPause).TotalMilliseconds),
-            Stopwatch.GetElapsedTime(now).TotalMilliseconds, GC.GetAllocatedBytesForCurrentThread() - allocationStart, counters);
+            Stopwatch.GetElapsedTime(now).TotalMilliseconds, GC.GetAllocatedBytesForCurrentThread() - allocationStart, counters, _gcWindow);
+        _gcWindow = default;
+        _lastObservedIndex = sample.Last.Index;
         _previousAt = now;
         _previousAllocated = allocated;
         _previousPause = pause;
@@ -127,6 +144,10 @@ public sealed partial class ServerMemoryDiagnostics
             var line = new StringBuilder(2048);
             line.Append(CultureInfo.InvariantCulture,
                 $"Memory diagnostic summary: run={_runId} utc={sample.Utc:O} tick={sample.Tick} pid={Environment.ProcessId} server_gc={GCSettings.IsServerGC} latency={GCSettings.LatencyMode} window_s={sample.Window:F2} allocated_bytes={sample.Allocated} gc_pause_ms={sample.PauseMs:F2} managed_current_bytes={sample.Managed} working_set_bytes={sample.WorkingSet} capture_main_ms={sample.CaptureMs:F3} capture_main_allocated_bytes={sample.CaptureAllocated} previous_worker_ms={Interlocked.Read(ref _lastWorkerTicks) * 1000d / Stopwatch.Frequency:F3} reports_dropped={Interlocked.Read(ref _droppedReports)} counters_dropped={sample.Counters.Dropped}");
+            line.Append(_gcConfiguration ??= ReadGcConfiguration());
+            var peak = sample.Gc;
+            line.Append(CultureInfo.InvariantCulture,
+                $" gc_max_tick_interval_ms={peak.MaxInterval.TotalMilliseconds:F3} gc_observed_peak_ms={peak.Pause.TotalMilliseconds:F3} gc_observed_peak_tick={peak.Tick} gc_observed_peak_index={peak.Index} gc_observed_peak_generation={peak.Generation} gc_observed_peak_promoted_bytes={peak.PromotedBytes}");
             AppendGc(line, "last", sample.Last);
             AppendGc(line, "blocking", sample.Blocking);
             AppendGc(line, "background", sample.Background);
@@ -138,6 +159,44 @@ public sealed partial class ServerMemoryDiagnostics
         {
             Interlocked.Exchange(ref _lastWorkerTicks, Stopwatch.GetTimestamp() - started);
             Volatile.Write(ref _summaryInFlight, 0);
+        }
+    }
+
+    // Runtime settings, not the current number of active heaps under DATAS.
+    private static string ReadGcConfiguration()
+    {
+        var config = GC.GetConfigurationVariables();
+        object Value(string key) => config.TryGetValue(key, out var value) ? value : -1;
+        return FormattableString.Invariant(
+            $" gc_config_heaps={Value("HeapCount")} gc_config_max_heaps={Value("MaxHeapCount")} gc_config_datas={Value("GCDynamicAdaptationMode")} gc_config_gen0_max_bytes={Value("GCGen0MaxBudget")} gc_config_conserve={Value("GCConserveMem")}");
+    }
+
+    internal struct GcWindow
+    {
+        public TimeSpan MaxInterval, Pause;
+        public long Index, PromotedBytes;
+        public uint Tick;
+        public int Generation;
+
+        public void Observe(uint tick, TimeSpan interval, long index, int generation, long promoted,
+            ReadOnlySpan<TimeSpan> durations)
+        {
+            if (interval > MaxInterval)
+                MaxInterval = interval;
+
+            foreach (var duration in durations)
+            {
+                // A background GC can span two windows. Do not report its earlier
+                // suspension when it cannot belong to this interval.
+                if (duration <= Pause || duration > interval)
+                    continue;
+
+                Pause = duration;
+                Index = index;
+                Tick = tick;
+                Generation = generation;
+                PromotedBytes = promoted;
+            }
         }
     }
 
@@ -174,5 +233,5 @@ public sealed partial class ServerMemoryDiagnostics
 
     private sealed record MemorySample(DateTime Utc, uint Tick, GCMemoryInfo Last, GCMemoryInfo Blocking,
         GCMemoryInfo Background, long Managed, long WorkingSet, double Window, long Allocated, double PauseMs,
-        double CaptureMs, long CaptureAllocated, MemoryDiagnosticCounters Counters);
+        double CaptureMs, long CaptureAllocated, MemoryDiagnosticCounters Counters, GcWindow Gc);
 }

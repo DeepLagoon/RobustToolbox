@@ -326,6 +326,7 @@ namespace Robust.Shared.Prototypes
         {
             var (entity, meta) = ent;
             entityManager.EnsureArchetypeChain(plan);
+            meta.NetComponents.EnsureCapacity(plan.NetworkedCount);
 
             var regs = plan.Registrations;
             var archetypeFrom = plan.ArchetypeFrom!;

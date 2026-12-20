@@ -43,6 +43,7 @@ internal sealed partial class PvsSystem : EntitySystem
     [Dependency] private PvsOverrideSystem _pvsOverride = default!;
     [Dependency] private IServerReplayRecordingManager _replay = default!;
     [Dependency] private SharedMapSystem _maps = default!;
+    private readonly SharedMapSystem.TileSnapshotCache _tileSnapshots = new();
 
     // TODO make this a cvar. Make it in terms of seconds and tie it to tick rate?
     // Main issue is that I CBF figuring out the logic for handling it changing mid-game.
@@ -228,10 +229,14 @@ internal sealed partial class PvsSystem : EntitySystem
             ? (int)(_gameTiming.CurTick.Value % (uint)_sessions.Length) : -2;
         try
         {
+            if (_sessions.Length >= 2)
+                _maps.PvsTileSnapshots = _tileSnapshots;
             SerializeStates();
         }
         finally
         {
+            _maps.PvsTileSnapshots = null;
+            _tileSnapshots.Clear();
             ClearComponentCandidates();
         }
         timing?.Mark(ServerTickTiming.Phase.PvsSerialize);

@@ -214,14 +214,23 @@ internal sealed partial class PvsSystem
             return false;
         }
 
-        if (DeferKnownUpdate(session, uid, index, ref data, modified, out var stateBaseline))
+        // Look up a held baseline at most once. A session with no deferred
+        // updates need not probe a dictionary for each changed entity.
+        PendingPvsUpdate pending = default;
+        var heldUpdate = session.PendingUpdates.Count != 0 && session.PendingUpdates.TryGetValue(index, out pending);
+        var stateBaseline = heldUpdate ? pending.Baseline : fromTick;
+        if (_updateLimit != 0 && DeferKnownUpdate(session, uid, index, ref data, modified,
+                stateBaseline, heldUpdate, in pending))
             return true;
-        // A held baseline does not make a continuously visible entity a new entry.
-        // On a genuine re-entry retain the ordinary creation/parent budgets.
-        var heldUpdate = session.PendingUpdates.Count != 0 && session.PendingUpdates.ContainsKey(index);
+        // The global ACK can outlive the visibility history. A continuously visible
+        // entity already acknowledged since its last departure is not a new entry.
+        // Keep sending changes from its last proven baseline until an exact ACK.
+        if (data.EntityLastAcked < fromTick && !heldUpdate &&
+            data.LastSeen == session.LastSerializedTick && data.LastLeftView < data.EntityLastAcked)
+            stateBaseline = data.EntityLastAcked;
+
         var (entered, exceeded) = IsEnteringPvsRange(ref data,
-            heldUpdate && !session.RequestedFull ? stateBaseline : fromTick,
-            session.LastSerializedTick, ref session.Budget);
+            session.RequestedFull ? GameTick.Zero : stateBaseline, session.LastSerializedTick, ref session.Budget);
         if (exceeded)
         {
             if (entered && session.Budget.EntryBytesExhausted)
@@ -235,9 +244,12 @@ internal sealed partial class PvsSystem
             && session.FullResyncTick != GameTick.Zero && meta.CreationTick <= session.FullResyncTick))
             state = GetFullEntityState(session.Session, uid, meta, _detailPvs ? session : null);
         else if (entered)
-            state = GetEntityState(session.Session, uid, data.EntityLastAcked, meta, _detailPvs ? session : null);
+            state = GetEntityStateCore(session.Session, uid, data.EntityLastAcked, meta,
+                _detailPvs ? session : null, omitEmpty: false, reentry: data.EntityLastAcked != GameTick.Zero);
         else if (modified > stateBaseline)
-            state = GetChangedEntityState(session.Session, uid, stateBaseline, meta, _detailPvs ? session : null);
+            state = _positionDeltas.Count != 0 && stateBaseline >= _candidateFromTick
+                ? GetPositionDelta(session, uid, meta, stateBaseline)
+                : GetChangedEntityState(session.Session, uid, stateBaseline, meta, _detailPvs ? session : null);
 
         if (state != null && entered && session.Budget.EntryBytesLimit > 0)
         {
@@ -281,7 +293,7 @@ internal sealed partial class PvsSystem
             // Empty recipient-filtered updates consumed this budget before the
             // allocation optimization too. Preserve scheduling and held ACKs.
             session.Budget.DirtyCount++;
-            if (heldUpdate && session.PendingUpdates[index] is var pending && pending.Sent == GameTick.Zero)
+            if (heldUpdate && pending.Sent == GameTick.Zero)
                 session.PendingUpdates[index] = pending with { Sent = _gameTiming.CurTick };
             if (state != null)
             {

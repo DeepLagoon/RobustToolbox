@@ -107,7 +107,8 @@ internal sealed partial class PvsSystem
             session.Deletions);
 
         session.ForceSendReliably = session.FromTick == GameTick.Zero || session.RequestedFull || session.Grids.Paced
-                                          || _gameTiming.CurTick > session.LastReceivedAck + (uint) ForceAckThreshold;
+            || _gameTiming.CurTick > session.LastReceivedAck + (uint) ForceAckThreshold
+            || session.NeedsEarlyRecovery(_gameTiming.CurTick, _gameTiming.TickRate);
 
         session.LastSerializedTick = _gameTiming.CurTick;
 

@@ -46,10 +46,16 @@ public abstract partial class SharedPhysicsSystem
             if (Bodies == null)
                 return true;
 
-            var touchesScope = Bodies.Contains(contact.EntityA) || Bodies.Contains(contact.EntityB);
-            return touchesScope != Complement &&
-                   IncludesConstraintBody(contact.EntityA, contact.BodyA!) &&
-                   IncludesConstraintBody(contact.EntityB, contact.BodyB!);
+            // In the complement both static and moving bodies use the same
+            // exclusion set. Avoid probing it twice per endpoint on every pair.
+            var a = Bodies.Contains(contact.EntityA);
+            if (Complement)
+                return !a && !Bodies.Contains(contact.EntityB);
+
+            var b = Bodies.Contains(contact.EntityB);
+            return (a || b) &&
+                   (contact.BodyA!.BodyType == BodyType.Static ? AdvancedBodies?.Contains(contact.EntityA) != true : a) &&
+                   (contact.BodyB!.BodyType == BodyType.Static ? AdvancedBodies?.Contains(contact.EntityB) != true : b);
         }
     }
 

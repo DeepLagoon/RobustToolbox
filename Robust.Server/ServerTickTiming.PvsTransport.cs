@@ -14,7 +14,7 @@ internal sealed partial class ServerTickTiming
     }
 
     private readonly PvsSizeBucket[] _pvsSizes = new PvsSizeBucket[6];
-    private long _pvsAdmissionBudget, _pvsReliableSlots, _pvsWaitSnapshot, _pvsWaitAdmission;
+    private long _pvsAdmissionBudget, _pvsReliableSlots, _pvsWaitSnapshot, _pvsWaitAdmission, _pvsWaitRecovery;
     private long _pvsAdmitted, _pvsQueueFull, _pvsTooLarge, _pvsDisconnected, _pvsDropped;
     private long _pvsSnapshotAcks, _pvsSnapshotAckTotal, _pvsSnapshotAckMax;
     private long _pvsAckApply, _pvsPack, _pvsCompress, _pvsAboveMtu, _pvsReliable, _pvsAboveMtuUnreliable;
@@ -36,6 +36,7 @@ internal sealed partial class ServerTickTiming
         }
         if (sample.WaitingForSnapshot) _pvsWaitSnapshot++;
         if (sample.WaitingForAdmission) _pvsWaitAdmission++;
+        if (sample.WaitingForRecovery) _pvsWaitRecovery++;
 
         _pvsPack += sample.Pack;
         _pvsCompress += sample.Compress;
@@ -78,6 +79,7 @@ internal sealed partial class ServerTickTiming
 
     private void AppendPvsTransportSummary(StringBuilder msg)
     {
+        msg.Append(CultureInfo.InvariantCulture, $" pvs_wait_recovery_ack={_pvsWaitRecovery}");
         msg.Append(CultureInfo.InvariantCulture,
             $" pvs_ack_apply_worker_ms={_pvsAckApply * MillisecondsPerTimestamp:F2} pvs_pack_worker_ms={_pvsPack * MillisecondsPerTimestamp:F2} pvs_compress_worker_ms={_pvsCompress * MillisecondsPerTimestamp:F2} pvs_wait_admission_budget={_pvsAdmissionBudget} pvs_wait_reliable_slots={_pvsReliableSlots} pvs_wait_snapshot_ack={_pvsWaitSnapshot} pvs_admitted={_pvsAdmitted} pvs_wait_after_refusal={_pvsWaitAdmission} pvs_refused_budget={_pvsQueueFull} pvs_refused_size={_pvsTooLarge} pvs_send_disconnected={_pvsDisconnected} pvs_send_dropped={_pvsDropped} pvs_reliable={_pvsReliable} pvs_above_mtu={_pvsAboveMtu} pvs_above_mtu_unreliable={_pvsAboveMtuUnreliable} pvs_snapshot_acks={_pvsSnapshotAcks} pvs_snapshot_ack_sum_ms={_pvsSnapshotAckTotal * MillisecondsPerTimestamp:F2} pvs_snapshot_ack_max_ms={_pvsSnapshotAckMax * MillisecondsPerTimestamp:F2}");
     }
@@ -98,7 +100,7 @@ internal sealed partial class ServerTickTiming
 
     private void ResetPvsTransportSummary()
     {
-        _pvsAdmissionBudget = _pvsReliableSlots = _pvsWaitSnapshot = _pvsWaitAdmission = 0;
+        _pvsAdmissionBudget = _pvsReliableSlots = _pvsWaitSnapshot = _pvsWaitAdmission = _pvsWaitRecovery = 0;
         _pvsAdmitted = _pvsQueueFull = _pvsTooLarge = _pvsDisconnected = _pvsDropped = 0;
         _pvsSnapshotAcks = _pvsSnapshotAckTotal = _pvsSnapshotAckMax = 0;
         _pvsAckApply = _pvsPack = _pvsCompress = _pvsAboveMtu = _pvsReliable = _pvsAboveMtuUnreliable = 0;

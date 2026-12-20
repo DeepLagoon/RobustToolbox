@@ -16,7 +16,6 @@ namespace Robust.Server.GameStates;
 internal sealed partial class PvsSystem
 {
     // Bulk creation states can fill the reliable transport window several times.
-    // Ordinary reliable updates remain unpaced; only large snapshots wait for a real ACK.
     private const uint SnapshotRetrySeconds = 5;
     private int _nextSendSession;
 
@@ -118,6 +117,9 @@ internal sealed partial class PvsSystem
             data.AdmissionRetry = default;
             data.LastWireBytes = msg.MsgSize;
             data.LastEnteringSent = data.RequestedFull ? 0 : data.Budget.EnteringSent;
+            // A transport enqueue is not a full-state ACK. Keep RequestedFull
+            // through the retry timeout so the client never receives a delta
+            // against the pre-reset baseline while it is waiting for a full.
             if (msg.ShouldSendReliably())
             {
                 if (data.FromTick == GameTick.Zero || data.Grids.Paced || msg.MsgSize >= MsgState.BulkStateThreshold)
@@ -128,13 +130,8 @@ internal sealed partial class PvsSystem
                     if (Log.IsLogLevelEnabled(LogLevel.Debug))
                         Log.Debug($"Sending bulk PVS state to {data.Session}: {data.FromTick}->{sendTick}, {msg.MsgSize} bytes, ACK {data.LastReceivedAck}.");
                 }
-
-                // Retry a lost explicit reset from zero. Only its real ACK establishes a baseline.
-                if (!data.Grids.Paced)
-                    data.RequestedFull = false;
-                // Reliable transport enqueueing is not a client state acknowledgement. In particular, a
-                // delayed creation state must remain part of subsequent deltas until the client accepts it.
-                // Otherwise PVS marks unseen entities as known and stops sending their metadata.
+                else if (data.ForceSendReliably)
+                    data.LastRecoverySend = sendTick;
             }
         }
         else

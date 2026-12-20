@@ -47,20 +47,16 @@ internal sealed partial class PvsSystem
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private bool DeferKnownUpdate(PvsSession session, EntityUid uid, PvsIndex index,
-        ref PvsData data, GameTick modified, out GameTick baseline)
+        ref PvsData data, GameTick modified, GameTick baseline, bool pending, in PendingPvsUpdate held)
     {
-        baseline = session.FromTick;
-        if (_updateLimit == 0 && session.PendingUpdates.Count == 0) return false;
-        var now = _gameTiming.CurTick;
-        var pending = session.PendingUpdates.TryGetValue(index, out var held);
-        baseline = pending ? held.Baseline : session.FromTick;
         // Flush once due/disabled. After resuming, include the update in EVERY state
         // until its real ACK; otherwise ACKing a later withheld packet loses data.
         if (pending && held.Sent != GameTick.Zero) return false;
-        if (_updateLimit == 0 || session.SuppressUpdateBudget || session.RequestedFull || modified <= baseline
+        if (session.SuppressUpdateBudget || session.RequestedFull || modified <= baseline
             || data.LastSeen != session.LastSerializedTick || data.EntityLastAcked == GameTick.Zero
             || data.LastLeftView >= baseline || !pending && data.EntityLastAcked != session.FromTick)
             return false;
+        var now = _gameTiming.CurTick;
         if (pending && now.Value - held.Since.Value >= _maximumUpdateDelay) return false;
         if (session.Budget.DirtyCount < _updateLimit || PriorityUpdate(session, uid)) return false;
         if (!pending)

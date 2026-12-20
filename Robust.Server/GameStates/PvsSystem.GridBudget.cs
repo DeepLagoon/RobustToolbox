@@ -21,6 +21,7 @@ internal sealed class PvsGridTransfer
         public readonly HashSet<Vector2i> Remaining = new();
         public readonly List<Vector2i> Sent = new();
         public GameTick SentAt;
+        public bool WaitingForViewer;
     }
 
     public readonly Dictionary<EntityUid, Pending> Streams = new();
@@ -32,6 +33,30 @@ internal sealed class PvsGridTransfer
     public int Deferred;
     public bool Paced;
     public bool PrioritizeLocal;
+    public int ByteLimit { get; private set; }
+    private int _startupPages;
+    private bool _slowStartup;
+
+    public void BeginPage(int limit, bool largeFull, GameTick previous, GameTick ack, GameTick receivedAt, uint tickRate)
+    {
+        if (largeFull || !Paced)
+        {
+            _startupPages = largeFull ? 5 : 0;
+            _slowStartup = false;
+        }
+        else if (_startupPages > 0 && ack >= previous)
+        {
+            // Count acknowledged pages, never elapsed ticks, admission failures or retries.
+            _startupPages--;
+            _slowStartup |= receivedAt >= previous + Math.Max(1u, (tickRate + 3) / 4);
+        }
+
+        // Avoid another very large blocking page on a slow link. A fast link
+        // can go straight back to the configured budget after buffer fill.
+        ByteLimit = _startupPages > 0 ? Math.Min(limit, 1024 * 1024)
+            : _slowStartup ? Math.Min(limit, 4 * 1024 * 1024)
+            : limit;
+    }
 
     public void Charge(EntityUid uid, int chunks, long bytes)
     {
@@ -47,6 +72,9 @@ internal sealed class PvsGridTransfer
     public void Reset()
     {
         Streams.Clear();
+        _startupPages = 0;
+        _slowStartup = false;
+        ByteLimit = 0;
         Paced = false;
         Deferred = 0;
         Bytes = 0;
@@ -69,9 +97,31 @@ internal sealed partial class PvsSystem
         return bytes;
     }
 
+    // The client buffers a full state and, by default, four follow-ups
+    // before applying them. On a large world every grid page waits for a
+    // real ACK, so filling that buffer with distant tiles delays local play.
+    // Estimate only the mandatory tile arrays, once at full synchronization.
+    private bool LargeInitialTransfer()
+    {
+        long bytes = 0;
+        foreach (var ent in _cachedForceOverride)
+        {
+            if (!TryComp<MapGridComponent>(ent.Uid, out var grid))
+                continue;
+            bytes += (long) grid.ChunkCount * grid.ChunkSize * grid.ChunkSize * Unsafe.SizeOf<Tile>();
+            if (bytes >= 8 * 1024 * 1024)
+                return true;
+        }
+
+        return false;
+    }
+
     private void BeginGridTransfer(PvsSession session)
     {
         var page = session.Grids;
+        var largeFull = session.FromTick == GameTick.Zero && _gridBytes > 1024 * 1024 && LargeInitialTransfer();
+        page.BeginPage(_gridBytes, largeFull, session.LastSerializedTick, session.LastReceivedAck,
+            session.LastAckProgressTick, _gameTiming.TickRate);
         page.PrioritizeLocal = page.Paced || session.LastSerializedTick == GameTick.Zero;
         page.Paced = false;
         page.Bytes = 0;
@@ -110,7 +160,7 @@ internal sealed partial class PvsSystem
 
             if (full != null)
                 page.Streams.Remove(uid); // A new full state replaces any partial baseline.
-            if (page.Bytes + cost <= _gridBytes && !page.Streams.ContainsKey(uid))
+            if (page.Bytes + cost <= page.ByteLimit && !page.Streams.ContainsKey(uid))
             {
                 page.Charge(uid, chunks.Count, cost);
                 return true;
@@ -131,7 +181,7 @@ internal sealed partial class PvsSystem
             // values when sending, even if a chunk disappeared and was re-created.
             stream.Remaining.UnionWith(chunks.Keys);
             if (full != null)
-                PrioritizeViewerChunks(session, uid, full.ChunkSize, stream);
+                stream.WaitingForViewer = true;
 
             var part = NextGridPage(session, uid, stream, full != null, chunks);
             changes[i] = new(change.NetID, part, _gameTiming.CurTick);
@@ -155,6 +205,7 @@ internal sealed partial class PvsSystem
                 .CompareTo(Vector2.DistanceSquared(b + new Vector2(.5f), local)));
             stream.Remaining.Clear();
             stream.Remaining.UnionWith(keys);
+            stream.WaitingForViewer = false;
             break;
         }
     }
@@ -164,6 +215,10 @@ internal sealed partial class PvsSystem
     {
         var page = session.Grids;
         var grid = Comp<MapGridComponent>(uid);
+        // A lobby can send the first page before the player has an eye.
+        // Reorder only unsent chunks once a viewer on this map is available.
+        if (stream.WaitingForViewer && session.ViewerData.Length != 0)
+            PrioritizeViewerChunks(session, uid, grid.ChunkSize, stream);
         var data = new Dictionary<Vector2i, ChunkDatum>();
         long cost = 0;
         foreach (var key in stream.Remaining)
@@ -175,7 +230,7 @@ internal sealed partial class PvsSystem
                     : ChunkDatum.Empty;
             var bytes = GridChunkBytes(datum);
             // Chunks are the smallest atomic unit in the official wire protocol.
-            if (page.Bytes + cost != 0 && page.Bytes + cost + bytes > _gridBytes)
+            if (page.Bytes + cost != 0 && page.Bytes + cost + bytes > page.ByteLimit)
                 break;
             data.Add(key, datum);
             stream.Sent.Add(key);
@@ -206,7 +261,7 @@ internal sealed partial class PvsSystem
                 session.DataMemory.Read(_metaQuery.GetComponent(uid).PvsData.Index).LastSeen != tick)
                 continue;
             page.Paced = true;
-            if (page.Bytes >= _gridBytes || !ContinueGrid(session, uid, stream))
+            if (page.Bytes >= page.ByteLimit || !ContinueGrid(session, uid, stream))
                 break;
         }
 
@@ -215,7 +270,7 @@ internal sealed partial class PvsSystem
         {
             var prototype = _metaQuery.TryGetComponent(page.LargestGrid, out var meta) ? meta.EntityPrototype?.ID : null;
             Log.Debug($"PVS grid page for {session.Session}: grids={page.GridCount} tile_chunks={page.ChunkCount} " +
-                      $"estimated={page.Bytes} limit={_gridBytes} deferred={page.Deferred} partial={page.Streams.Count} " +
+                      $"estimated={page.Bytes} limit={page.ByteLimit} deferred={page.Deferred} partial={page.Streams.Count} " +
                       $"largest={page.LargestGrid}/{prototype} largest_bytes={page.LargestBytes} ack={session.LastReceivedAck}");
         }
     }

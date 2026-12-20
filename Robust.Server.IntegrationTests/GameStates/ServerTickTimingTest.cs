@@ -74,7 +74,7 @@ public sealed class ServerTickTimingTest
         timing.RecordPvs(new PvsSessionTiming
         {
             Measured = true, Deferred = true, TransportBlock = NetManager.StateSendBlock.ReliableSlots,
-            WaitingForSnapshot = true,
+            WaitingForSnapshot = true, WaitingForRecovery = true,
         });
         timing.CompleteTick(new GameTick(18), budget, Timestamp(100));
         timing.StopTick();
@@ -82,6 +82,8 @@ public sealed class ServerTickTimingTest
         Assert.That(summaries, Is.Empty);
         timing.RecordSystem("OutsideTick", Timestamp(1000));
 
+        timing.RecordPacketDrain(new NetManager.PacketDrainSample(Timestamp(1), 1, 1, 100, 54, 0.105, 0.125, 0, 0, 1, 0, 0),
+            betweenTicks: true);
         timing.BeginTick(Timestamp(15000));
         timing.CompleteTick(new GameTick(19), budget, Timestamp(15001));
         timing.StopTick();
@@ -106,6 +108,8 @@ public sealed class ServerTickTimingTest
             .And.Contain("pvs_wait_reliable_slots=1 pvs_wait_snapshot_ack=1 pvs_admitted=1")
             .And.Contain("pvs_snapshot_acks=1 pvs_snapshot_ack_sum_ms=43.00")
             .And.Contain("peak_input_next_tick=18")
+            .And.Contain("input_window_queued_max=54 input_window_oldest_queued_max_ms=105.000 input_between_ticks_passes=1")
+            .And.Contain("pvs_wait_recovery_ack=1")
             .And.Contain("gc_gen2=").And.Contain("gc_committed_bytes=").And.Not.Contain("OutsideTick"));
         timing.SetEnabled(false);
         Assert.That(timing.Collecting, Is.False);

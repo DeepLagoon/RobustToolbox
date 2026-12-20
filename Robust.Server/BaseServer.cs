@@ -117,6 +117,7 @@ namespace Robust.Server
         private Func<ILogHandler>? _logHandlerFactory;
         private ILogHandler? _logHandler;
         private IGameLoop _mainLoop = default!;
+        private bool _tickedSinceInput;
         private ISawmill _logger = default!;
         private bool _autoPause;
 
@@ -733,28 +734,60 @@ namespace Robust.Server
         private void Input(FrameEventArgs args)
         {
             using var _ = TickUsage.WithLabels("Inputs").NewTimer();
+            _tickedSinceInput = false;
             _systemConsole.UpdateInput();
-
-            if (((ServerEntityManager) _entityManager).EntityNetTiming is { } diagnostics)
-            {
-                var pause = GC.GetTotalPauseDuration();
-                var start = System.Diagnostics.Stopwatch.GetTimestamp();
-                _network.ProcessPackets();
-                diagnostics.RecordTransport(System.Diagnostics.Stopwatch.GetTimestamp() - start,
-                    (GC.GetTotalPauseDuration() - pause).Ticks);
-            }
-            else
-                _network.ProcessPackets();
-
-            if (_tickTiming.Enabled && _network is NetManager netManager)
-                _tickTiming.RecordPacketDrain(netManager.LastPacketDrain);
+            DrainNetwork();
             _taskManager.ProcessPendingTasks();
 
             _modLoader.BroadcastUpdate(ModUpdateLevel.InputPostEngine, args);
         }
 
+        private void DrainNetwork(NetManager? catchUp = null)
+        {
+            var diagnostics = ((ServerEntityManager) _entityManager).EntityNetTiming;
+            var pause = diagnostics != null ? GC.GetTotalPauseDuration() : default;
+            var start = diagnostics != null ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            if (catchUp != null)
+                catchUp.ProcessPackets(betweenTicks: true);
+            else
+                _network.ProcessPackets();
+
+            diagnostics?.RecordTransport(System.Diagnostics.Stopwatch.GetTimestamp() - start,
+                (GC.GetTotalPauseDuration() - pause).Ticks);
+            if (_tickTiming.Enabled && _network is NetManager netManager)
+                _tickTiming.RecordPacketDrain(netManager.LastPacketDrain, catchUp != null);
+        }
+
+        private void DrainBetweenTicks(NetManager network)
+        {
+            using var _ = TickUsage.WithLabels("Inputs").NewTimer();
+            var remainder = _time.TickRemainder;
+            var simulating = _time.InSimulation;
+            try
+            {
+                _time.TickRemainder = TimeSpan.Zero;
+                _time.InSimulation = false;
+                DrainNetwork(network);
+            }
+#if EXCEPTION_TOLERANCE
+            catch (Exception exception)
+            {
+                _runtimeLog.LogException(exception, "Server catch-up network input");
+            }
+#endif
+            finally
+            {
+                _time.InSimulation = simulating;
+                _time.TickRemainder = remainder;
+            }
+        }
+
         private void Update(FrameEventArgs frameEventArgs)
         {
+            if (_tickedSinceInput && _mainLoop.Running && _network is NetManager network && network.CanDrainBetweenTicks())
+                DrainBetweenTicks(network);
+
+            _tickedSinceInput = true;
             _memoryDiagnostics.Update(_time.CurTick.Value);
             if (!_tickTiming.Enabled)
             {

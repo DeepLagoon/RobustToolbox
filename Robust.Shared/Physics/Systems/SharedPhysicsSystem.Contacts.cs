@@ -514,6 +514,7 @@ public abstract partial class SharedPhysicsSystem
                     Results[i] = OverlapResult.Exclude;
                     continue;
                 }
+                Results[i] = OverlapResult.Recheck;
                 if ((contact.Flags & (ContactFlags.Grid | ContactFlags.Filter)) != 0 ||
                     contact.BodyA is not { CanCollide: true } a || contact.BodyB is not { CanCollide: true } b ||
                     (!HasAwakeContactBody(a, b) && (contact.Flags & ContactFlags.ValidateDormant) == 0) ||
@@ -590,9 +591,7 @@ public abstract partial class SharedPhysicsSystem
                 for (var node = nextContact; node != null; node = node.NextActiveContact)
                     contacts[localCount++] = node;
                 if (_overlapResults.Length < localCount)
-                    _overlapResults = new OverlapResult[localCount];
-                else
-                    Array.Clear(_overlapResults, 0, localCount);
+                    _overlapResults = new OverlapResult[Math.Max(localCount, _overlapResults.Length * 2)];
                 _parallel.ProcessNow(new OverlapJob(this, contacts, _overlapResults, scope), localCount);
                 classified = localCount;
             }

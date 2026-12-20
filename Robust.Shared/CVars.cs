@@ -126,6 +126,10 @@ namespace Robust.Shared
         public static readonly CVarDef<bool> NetSendBackpressure =
             CVarDef.Create("net.send_backpressure", false, CVar.SERVERONLY | CVar.ARCHIVE);
 
+        /// <summary>Spread large unordered unreliable updates over several server network passes.</summary>
+        public static readonly CVarDef<bool> NetUnreliableFragmentPacing =
+            CVarDef.Create("net.unreliable_fragment_pacing", false, CVar.SERVERONLY | CVar.ARCHIVE);
+
         /// <summary>Maximum adaptive reliable byte window across all channels of one connection; zero disables the limit.</summary>
         public static readonly CVarDef<int> NetReliableWindowBytes =
             CVarDef.Create("net.reliable_window_bytes", 131072, CVar.SERVERONLY | CVar.ARCHIVE);
@@ -534,6 +538,9 @@ namespace Robust.Shared
             CVarDef.Create("net.drain_bytes", 8 * 1024 * 1024, CVar.SERVERONLY);
         public static readonly CVarDef<int> NetDrainMicros =
             CVarDef.Create("net.drain_microseconds", 4000, CVar.SERVERONLY);
+        public static readonly CVarDef<int> NetDrainCatchUpMicros =
+            CVarDef.Create("net.drain_catchup_microseconds", 16000, CVar.SERVERONLY,
+                "Maximum packet processing time during backlog recovery. Set to 0 to use only net.drain_microseconds.");
 
         // Per-peer memory ceilings, applied on socket creation.
         public static readonly CVarDef<int> NetMaxReassemblyBytes =
@@ -1627,7 +1634,7 @@ namespace Robust.Shared
 
         /// <summary>Reuse the eligible grid set within one server substep estimate.</summary>
         public static readonly CVarDef<bool> ReuseGridSubstepCandidates =
-            CVarDef.Create("physics.reuse_grid_substep_candidates", false, CVar.SERVERONLY);
+            CVarDef.Create("physics.reuse_grid_substep_candidates", true, CVar.SERVERONLY);
 
         public static readonly CVarDef<bool> AutoClearForces =
             CVarDef.Create("physics.autoclearforces", true);

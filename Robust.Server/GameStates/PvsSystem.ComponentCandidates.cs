@@ -60,34 +60,48 @@ internal sealed partial class PvsSystem
 
         var entities = 0;
         var remaining = CandidateComponentLimit;
+        // Grids and maps are forced for every receiver but are not ordinary chunk contents.
+        // Prepare their dirty component lists once, before the spatial scan spends the budget.
+        // The same limits cover both sources. Entry/full states still use the original path.
+        foreach (ref var entity in CollectionsMarshal.AsSpan(_cachedForceOverride))
+        {
+            if (++entities > CandidateEntityScanLimit ||
+                entity.Meta.EntityLastModifiedTick > _candidateFromTick && !PrepareCandidate(in entity, ref remaining))
+                return;
+        }
+
         foreach (var (chunk, viewers) in _candidateViewers)
         {
             if (viewers < CandidateMinimumViewers)
                 continue;
             foreach (ref var entity in CollectionsMarshal.AsSpan(chunk.Contents))
             {
-                if (++entities > CandidateEntityScanLimit)
+                if (++entities > CandidateEntityScanLimit ||
+                    entity.Meta.EntityLastModifiedTick > _candidateFromTick && !PrepareCandidate(in entity, ref remaining))
                     return;
-                var meta = entity.Meta;
-                if (meta.EntityLastModifiedTick <= _candidateFromTick || _candidateRanges.ContainsKey(entity.Uid))
-                    continue;
-                if (_candidateRanges.Count >= CandidateEntityLimit)
-                    return;
-                remaining -= meta.NetComponents.Count;
-                if (remaining < 0)
-                    return;
-                var start = _candidateComponents.Count;
-                foreach (var entry in meta.NetComponents)
-                {
-                    var component = entry.Value;
-                    if (component.LastModifiedTick > _candidateFromTick || component.Deleted || !component.Initialized)
-                        _candidateComponents.Add(entry);
-                }
-                _candidateRanges.Add(entity.Uid, (start, _candidateComponents.Count - start, meta.NetComponents.Count));
-                if (_updateLimit > 0 && _xformQuery.TryGetComponent(entity.Uid, out var transform))
-                    _frameTransforms.TryAdd(entity.Uid, transform);
             }
         }
+    }
+
+    private bool PrepareCandidate(in PvsChunk.ChunkEntity entity, ref int remaining)
+    {
+        var meta = entity.Meta;
+        if (_candidateRanges.ContainsKey(entity.Uid))
+            return true;
+        if (_candidateRanges.Count >= CandidateEntityLimit || meta.NetComponents.Count > remaining)
+            return false;
+        remaining -= meta.NetComponents.Count;
+        var start = _candidateComponents.Count;
+        foreach (var entry in meta.NetComponents)
+        {
+            var component = entry.Value;
+            if (component.LastModifiedTick > _candidateFromTick || component.Deleted || !component.Initialized)
+                _candidateComponents.Add(entry);
+        }
+        _candidateRanges.Add(entity.Uid, (start, _candidateComponents.Count - start, meta.NetComponents.Count));
+        if (_updateLimit > 0 && _xformQuery.TryGetComponent(entity.Uid, out var transform))
+            _frameTransforms.TryAdd(entity.Uid, transform);
+        return true;
     }
 
     private void ClearComponentCandidates()
@@ -110,7 +124,9 @@ internal sealed partial class PvsSystem
     private ComponentCandidates StateComponents(EntityUid uid, MetaDataComponent meta, GameTick fromTick, bool componentList)
     {
         // Full creations, delayed ACKs and component-list updates use the original dictionary.
+        // Metadata can be dirtied again after the frame snapshot without changing the component count.
         if (!componentList && _candidateTick == _gameTiming.CurTick && fromTick >= _candidateFromTick &&
+            meta.LastModifiedTick <= fromTick &&
             _candidateRanges.TryGetValue(uid, out var range) && range.Total == meta.NetComponents.Count)
             return new ComponentCandidates(CollectionsMarshal.AsSpan(_candidateComponents).Slice(range.Start, range.Count));
         return new ComponentCandidates(meta.NetComponents);

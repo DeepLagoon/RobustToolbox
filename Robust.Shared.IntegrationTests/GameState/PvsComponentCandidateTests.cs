@@ -533,7 +533,8 @@ public sealed class PvsComponentCandidateTests : RobustIntegrationTest
                 Assert.That(ranges.Count, Is.Zero);
                 Assert.That(((IList)Field("_candidateComponents")).Count, Is.Zero);
                 Assert.That(shared.Count, Is.Zero);
-                Assert.That(((HashSet<EntityUid>)Field("_commonStateEntities")).Count, Is.Zero);
+                foreach (var slot in (IList)Field("_commonStateSlots"))
+                    Assert.That(slot!.GetType().GetField("Next")!.GetValue(slot), Is.Null);
             }
 
             void Prepare() => Call("BeforeSerializeStates");

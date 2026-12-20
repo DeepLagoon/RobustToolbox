@@ -4,6 +4,8 @@ using System.Runtime.CompilerServices;
 using Robust.Shared.Collections;
 using Robust.Shared.GameObjects;
 using Robust.Shared.GameStates;
+using Robust.Shared.Physics;
+using Robust.Shared.Physics.Components;
 using Robust.Shared.Player;
 using Robust.Shared.Timing;
 using Robust.Shared.Utility;
@@ -32,10 +34,16 @@ internal sealed partial class PvsSystem
         => GetEntityStateCore(player, entityUid, fromTick, meta, diagnostics, true);
 
     private EntityState? GetEntityStateCore(ICommonSession? player, EntityUid entityUid, GameTick fromTick,
-        MetaDataComponent meta, PvsSession? diagnostics, bool omitEmpty)
+        MetaDataComponent meta, PvsSession? diagnostics, bool omitEmpty, bool reentry = false)
     {
         bool sendCompList = meta.LastComponentRemoved > fromTick;
-        var candidates = StateComponents(entityUid, meta, fromTick, sendCompList);
+        // On re-entry 299.1.1 only replays structural, predicted-dirty and explicitly
+        // sent components. An open barrier can have a collidable local body even
+        // though its cached server state still says otherwise. Resend its physics
+        // to this viewer only, without dirtying the object for every other viewer.
+        var restorePhysics = reentry && TryComp<PhysicsComponent>(entityUid, out var body)
+            && body is { BodyType: BodyType.Static, Hard: true, CanCollide: false };
+        var candidates = StateComponents(entityUid, meta, fromTick, sendCompList || restorePhysics);
         if (omitEmpty && !sendCompList && candidates.Count == 0)
             return null;
         // A dirty candidate can still be unchanged for this ACK or invisible to
@@ -45,7 +53,7 @@ internal sealed partial class PvsSystem
         var stateEv = new ComponentGetState(player, fromTick);
         // Keep the disabled/empty cache off the component hot path. The experimental
         // cache must not add another non-inlined call for every component by default.
-        var commonStates = player != null && HasCommonStatesForEntity(entityUid);
+        var commonStates = player == null ? null : CommonStatesForEntity(entityUid);
 
         try
         {
@@ -62,7 +70,8 @@ internal sealed partial class PvsSystem
                 if (component.SendOnlyToOwner && player != null && player.AttachedEntity != entityUid)
                     continue;
 
-                if (component.LastModifiedTick <= fromTick)
+                var restoreBody = restorePhysics && component is PhysicsComponent;
+                if (!restoreBody && component.LastModifiedTick <= fromTick)
                 {
                     if (sendCompList && (!component.SessionSpecific || player == null || EntityManager.CanGetComponentState(component, player)))
                         netComps!.Add(netId);
@@ -72,16 +81,20 @@ internal sealed partial class PvsSystem
                 if (component.SessionSpecific && player != null && !EntityManager.CanGetComponentState(component, player))
                     continue;
 
-                bool excludeReplays;
-                var state = commonStates
-                    ? CommonComponentState(entityUid, component, netId, ref stateEv, out excludeReplays, diagnostics)
-                    : BuildComponentState(entityUid, component, netId, ref stateEv, out excludeReplays, diagnostics);
+                var excludeReplays = false;
+                IComponentState? state = null;
+                if (!restoreBody)
+                {
+                    state = commonStates != null
+                        ? CommonComponentState(commonStates, entityUid, component, netId, ref stateEv, out excludeReplays, diagnostics)
+                        : BuildComponentState(entityUid, component, netId, ref stateEv, out excludeReplays, diagnostics);
+                }
 
-                if (state is IComponentDeltaState && fromTick <= component.CreationTick)
+                if (restoreBody || state is IComponentDeltaState && fromTick <= component.CreationTick)
                 {
                     var fullStateEv = new ComponentGetState(player, GameTick.Zero);
-                    state = commonStates
-                        ? CommonComponentState(entityUid, component, netId, ref fullStateEv, out excludeReplays, diagnostics)
+                    state = commonStates != null
+                        ? CommonComponentState(commonStates, entityUid, component, netId, ref fullStateEv, out excludeReplays, diagnostics)
                         : BuildComponentState(entityUid, component, netId, ref fullStateEv, out excludeReplays, diagnostics);
                 }
 
@@ -210,7 +223,7 @@ internal sealed partial class PvsSystem
         var bus = EntityManager.EventBusInternal;
         var changed = GetComponentChangeList(meta.NetComponents.Count);
         var stateEv = new ComponentGetState(player, GameTick.Zero);
-        var commonStates = HasCommonStatesForEntity(entityUid);
+        var commonStates = CommonStatesForEntity(entityUid);
 
         HashSet<ushort> netComps = GetNetComponentSet();
 
@@ -226,8 +239,8 @@ internal sealed partial class PvsSystem
                 if (component.SessionSpecific && !EntityManager.CanGetComponentState(bus, component, player))
                     continue;
 
-                var state = commonStates
-                    ? CommonComponentState(entityUid, component, netId, ref stateEv, out _, diagnostics)
+                var state = commonStates != null
+                    ? CommonComponentState(commonStates, entityUid, component, netId, ref stateEv, out _, diagnostics)
                     : BuildComponentState(entityUid, component, netId, ref stateEv, out _, diagnostics);
                 DebugTools.Assert(state is not IComponentDeltaState);
                 changed.Add(new ComponentChange(netId, state, component.LastModifiedTick));

@@ -130,7 +130,9 @@ public sealed partial class EntityDeserializer :
         deps.InjectDependencies(this);
         _log = _logMan.GetSawmill("entity_deserializer");
         _log.Level = LogLevel.Info;
-        SerializerProvider = new(_seriMan);
+        // The global type IDs can be very high on a content server. Like the writer,
+        // this per-load context only registers the entity-specific serializers.
+        SerializerProvider = new(_seriMan, useIndexedLookup: false);
         SerializerProvider.RegisterSerializer(this);
         Data = data;
         Options = options;
@@ -311,6 +313,18 @@ public sealed partial class EntityDeserializer :
         return false;
     }
 
+    private SequenceDataNode ReadPrototypeGroups()
+    {
+        var groups = Data.Get<SequenceDataNode>("entities");
+        // Count actual nodes, not the untrusted metadata estimate. Avoid repeatedly
+        // growing and discarding large arrays of EntData for each grid load.
+        var count = 0;
+        foreach (var group in groups.Cast<MappingDataNode>())
+            count = checked(count + ((SequenceDataNode) group["entities"]).Count);
+        YamlEntities.EnsureCapacity(count);
+        return groups;
+    }
+
     /// <summary>
     /// Read entity section and populate <see cref="Prototypes"/> groups. This does not actually create entities, it just
     /// groups them by their prototype.
@@ -332,7 +346,7 @@ public sealed partial class EntityDeserializer :
         }
 
         // entities are grouped by prototype.
-        var prototypeGroups = Data.Get<SequenceDataNode>("entities");
+        var prototypeGroups = ReadPrototypeGroups();
         foreach (var protoGroup in prototypeGroups.Cast<MappingDataNode>())
         {
             EntProtoId? protoId = null;
@@ -356,6 +370,7 @@ public sealed partial class EntityDeserializer :
             _proto.TryIndex(protoId, out var proto);
 
             var protoData = Prototypes.GetOrNew(proto?.ID ?? string.Empty);
+            protoData.EnsureCapacity(protoData.Count + entities.Count);
             foreach (var entityNode in entities.Cast<MappingDataNode>())
             {
                 var yamlId = entityNode.Get<ValueDataNode>("uid").AsInt();
@@ -381,6 +396,7 @@ public sealed partial class EntityDeserializer :
         var preInit = metadata.TryGet<ValueDataNode>("postmapinit", out var mapInitNode) && !mapInitNode.AsBool();
 
         var entities = Data.Get<SequenceDataNode>("entities");
+        YamlEntities.EnsureCapacity(entities.Count);
         foreach (var entityNode in entities.Cast<MappingDataNode>())
         {
             var yamlId = entityNode.Get<ValueDataNode>("uid").AsInt();
@@ -414,7 +430,7 @@ public sealed partial class EntityDeserializer :
         var metadata = Data.Get<MappingDataNode>("meta");
         var preInit = metadata.TryGet<ValueDataNode>("postmapinit", out var mapInitNode) && !mapInitNode.AsBool();
 
-        var prototypeGroups = Data.Get<SequenceDataNode>("entities");
+        var prototypeGroups = ReadPrototypeGroups();
         foreach (var protoGroup in prototypeGroups.Cast<MappingDataNode>())
         {
             EntProtoId? protoId = null;
@@ -438,6 +454,7 @@ public sealed partial class EntityDeserializer :
             _proto.TryIndex(protoId, out var proto);
 
             var protoData = Prototypes.GetOrNew(proto?.ID ?? string.Empty);
+            protoData.EnsureCapacity(protoData.Count + entities.Count);
             foreach (var entityNode in entities.Cast<MappingDataNode>())
             {
                 var yamlId = entityNode.Get<ValueDataNode>("uid").AsInt();
@@ -512,6 +529,11 @@ public sealed partial class EntityDeserializer :
     {
         _stopwatch.Restart();
 
+        var count = YamlEntities.Count;
+        Entities.EnsureCapacity(count);
+        UidMap.EnsureCapacity(count);
+        Result.Entities.EnsureCapacity(count);
+        SortedEntities.EnsureCapacity(count);
         foreach (var (protoId, ents) in Prototypes)
         {
             var proto = protoId == string.Empty
@@ -655,6 +677,8 @@ public sealed partial class EntityDeserializer :
         if (proto != null)
         {
             var plan = proto.GetLoadPlan(_factory);
+            if (missingComps is not { Count: > 0 })
+                meta.NetComponents.EnsureCapacity(plan.NetworkedCount);
             for (var i = 0; i < plan.Registrations.Length; i++)
             {
                 var compReg = plan.Registrations[i];

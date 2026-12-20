@@ -24,8 +24,9 @@ internal static class PvsCommonStateCVars
 internal sealed partial class PvsSystem
 {
     private const int CommonStateLimit = 8192;
-    private readonly Dictionary<(EntityUid Entity, ushort Component, ulong Shape), CommonStateSlot> _commonStates = new();
-    private readonly HashSet<EntityUid> _commonStateEntities = new();
+    // One lookup per entity and recipient. Each chain holds only the native
+    // transform and physics shapes present in this frame, usually one of each.
+    private readonly Dictionary<EntityUid, CommonStateSlot> _commonStates = new();
     private readonly Dictionary<GameTick, int> _commonStateViewers = new();
     private readonly List<GameTick> _commonStateBaselines = new();
     private readonly List<CommonStateSlot> _commonStateSlots = new();
@@ -38,7 +39,20 @@ internal sealed partial class PvsSystem
         public IComponent? Component;
         public GameTick Modified;
         public GameTick Created;
+        public CommonStateSlot? Next;
         private ulong _shape;
+        // DirtyField can widen a delta within a tick without changing its value.
+        // Match both the exact component instance and the current set of fields.
+        public CommonStateSlot? Find(IComponent component, ulong shape)
+        {
+            for (CommonStateSlot? slot = this; slot != null; slot = slot.Next)
+            {
+                if (slot._shape == shape && ReferenceEquals(slot.Component, component))
+                    return slot;
+            }
+            return null;
+        }
+
         public IComponentState? State;
         public bool ExcludeReplays;
         public int Ready;
@@ -58,18 +72,15 @@ internal sealed partial class PvsSystem
                     p.AngularVelocity, p.BodyType, p.Friction, p.LinearDamping, p.AngularDamping, p.Force, p.Torque);
         }
 
-        public bool Matches(IComponent component, ulong shape) => ReferenceEquals(Component, component)
-            && Modified == component.LastModifiedTick && Created == component.CreationTick
+        public bool Matches(Component component, ulong shape) =>
+            Modified == component.LastModifiedTick && Created == component.CreationTick
             && !component.Deleted && component.Initialized
             && !component.SendOnlyToOwner && !component.SessionSpecific
             // Dirty ticks have tick precision: a second mutation in the same tick must
             // invalidate the snapshot as well. Compare exact native inputs, not a hash.
-            && NativeValuesMatch(component, shape)
-            // DirtyField can widen a delta within this tick without changing a value.
-            // Matching values alone would reuse a state that omits that forced field.
-            && _shape == shape;
+            && NativeValuesMatch(component, shape);
 
-        private bool NativeValuesMatch(IComponent component, ulong shape)
+        private bool NativeValuesMatch(Component component, ulong shape)
         {
             // Movement deltas are the common case. Unsent fields cannot change
             // their payload; dirtying another field changes the shape separately.
@@ -96,6 +107,7 @@ internal sealed partial class PvsSystem
         public void Clear()
         {
             Ready = 0;
+            Next = null;
             Component = null;
             State = null;
             ExcludeReplays = false;
@@ -145,7 +157,7 @@ internal sealed partial class PvsSystem
         {
             for (var i = range.Start; i < range.Start + range.Count; i++)
             {
-                var (netId, component) = _candidateComponents[i];
+                var component = _candidateComponents[i].Value;
                 // These two engine handlers are recipient-independent and construct read-only
                 // snapshots. Do not extend this whitelist to content-defined states by default.
                 var type = component.GetType();
@@ -159,7 +171,8 @@ internal sealed partial class PvsSystem
                     if (component.LastModifiedTick <= from)
                         continue;
                     var shape = NativeStateShape(component, from);
-                    if (_commonStates.ContainsKey((uid, netId, shape)))
+                    _commonStates.TryGetValue(uid, out var head);
+                    if (head?.Find(component, shape) != null)
                         continue;
                     if (_commonSlotsUsed == CommonStateLimit)
                         return;
@@ -167,8 +180,8 @@ internal sealed partial class PvsSystem
                         _commonStateSlots.Add(new CommonStateSlot());
                     var slot = _commonStateSlots[_commonSlotsUsed++];
                     slot.Capture(component, shape);
-                    _commonStates.Add((uid, netId, shape), slot);
-                    _commonStateEntities.Add(uid);
+                    slot.Next = head;
+                    _commonStates[uid] = slot;
                 }
             }
         }
@@ -197,7 +210,6 @@ internal sealed partial class PvsSystem
         // slot releases references, without mutating states still owned by recipients.
         _commonStateTick = default;
         _commonStates.Clear();
-        _commonStateEntities.Clear();
         _commonStateViewers.Clear();
         _commonStateBaselines.Clear();
         _commonPreparationTicks = 0;
@@ -208,9 +220,10 @@ internal sealed partial class PvsSystem
 
     private bool HasCommonComponentStates => _commonSlotsUsed != 0 && _commonStateTick == _gameTiming.CurTick;
 
-    private bool HasCommonStatesForEntity(EntityUid uid) => HasCommonComponentStates && _commonStateEntities.Contains(uid);
+    private CommonStateSlot? CommonStatesForEntity(EntityUid uid)
+        => HasCommonComponentStates ? _commonStates.GetValueOrDefault(uid) : null;
 
-    private IComponentState? CommonComponentState(EntityUid uid, IComponent comp, ushort netId,
+    private IComponentState? CommonComponentState(CommonStateSlot head, EntityUid uid, IComponent comp, ushort netId,
         ref ComponentGetState stateEv, out bool excludeReplays, PvsSession? diagnostics = null)
     {
         // Replay, authorization and component-list filtering retain their original paths.
@@ -220,12 +233,12 @@ internal sealed partial class PvsSystem
         var detailed = diagnostics?.Timing.Detailed == true;
         if (detailed) diagnostics!.Timing.CommonLookups++;
         var shape = NativeStateShape(comp, stateEv.FromTick);
-        if (!_commonStates.TryGetValue((uid, netId, shape), out var slot))
+        if (head.Find(comp, shape) is not { } slot)
         {
             if (detailed) diagnostics!.Timing.CommonMisses++;
             return BuildComponentState(uid, comp, netId, ref stateEv, out excludeReplays, diagnostics);
         }
-        if (!slot.Matches(comp, shape))
+        if (!slot.Matches((Component)comp, shape))
         {
             if (detailed) diagnostics!.Timing.CommonInvalidated++;
             return BuildComponentState(uid, comp, netId, ref stateEv, out excludeReplays, diagnostics);

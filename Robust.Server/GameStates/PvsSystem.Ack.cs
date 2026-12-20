@@ -33,6 +33,7 @@ internal sealed partial class PvsSystem
                 return;
 
             sessionData.LastReceivedAck = ackedTick;
+            sessionData.LastAckProgressTick = _gameTiming.CurTick;
             if (_tickTiming.Enabled)
                 sessionData.LastGameStateAckTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
             PendingAcks.Add(session);
@@ -71,6 +72,9 @@ internal sealed partial class PvsSystem
         if (!data.QueuedAck)
             return;
         data.QueuedAck = false;
+        // The previous send worker has finished publishing its recovery tick.
+        if (data.LastReceivedAck >= data.LastRecoverySend)
+            data.LastRecoverySend = GameTick.Zero;
         try
         {
             ProcessQueuedAck(data);
@@ -109,6 +113,7 @@ internal sealed partial class PvsSystem
     /// <summary>
     ///     Process a given client's queued ack.
     /// </summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     private void ProcessQueuedAck(PvsSession session)
     {
         var ackedTick = session.LastReceivedAck;
@@ -128,13 +133,14 @@ internal sealed partial class PvsSystem
             session.Overflow = null;
             ackedEnts = overflowEnts;
 
-            // Even though the acked tick might be newer, we have no guarantee that the client received the cached tick,
-            // so discard it unless they happen to be equal.
+            // A newer ACK cannot acknowledge the evicted list. It can still have an
+            // exact entry in the ring, even when several ACKs arrived in one tick.
             if (overflowTick != ackedTick)
             {
                 _entDataListPool.Return(overflowEnts);
                 DebugTools.Assert(!session.PreviouslySent.Values.Contains(overflowEnts));
-                return;
+                if (!session.PreviouslySent.TryGetValue(ackedTick, out ackedEnts))
+                    return;
             }
         }
         else if (!session.PreviouslySent.TryGetValue(ackedTick, out ackedEnts))
@@ -142,6 +148,9 @@ internal sealed partial class PvsSystem
 
         var sessionData = session.DataMemory;
         var metadata = _metadataMemory.GetSpan();
+        // Only this worker owns the session. ACKs can remove pending updates,
+        // but no new ones can be added until state generation below.
+        var hasPending = session.PendingUpdates.Count != 0;
         foreach (ref var intPtr in CollectionsMarshal.AsSpan(ackedEnts))
         {
             ref var slot = ref metadata[intPtr.Index];
@@ -150,7 +159,10 @@ internal sealed partial class PvsSystem
             ref var data = ref sessionData.GetRef(intPtr.Index);
             DebugTools.AssertNotEqual(data.LastSeen, GameTick.Zero);
             DebugTools.Assert(data.LastSeen >= ackedTick); // LastSent may equal ackedTick if the packet was sent reliably.
-            AcknowledgeEntityUpdate(session, intPtr, ref data, ackedTick);
+            if (hasPending)
+                AcknowledgeEntityUpdate(session, intPtr, ref data, ackedTick);
+            else
+                data.EntityLastAcked = ackedTick;
         }
 
         // The client acked a tick. If they requested a full state, this ack happened some time after that, so we can safely set this to false

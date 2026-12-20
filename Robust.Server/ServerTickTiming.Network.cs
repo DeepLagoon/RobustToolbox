@@ -10,13 +10,15 @@ internal sealed partial class ServerTickTiming
 {
     private InputTiming _pendingInput, _tickInput, _slowInput, _peakInput;
     private GameTick _peakInputTick;
+    private long _maxQueued, _betweenTicksPasses;
+    private double _maxQueueAge;
     private EntityNetTiming _tickEntityNet, _slowEntityNet;
 
-    // Input runs once per frame outside the simulation scope. There may be several
-    // input passes before a tick, or several catch-up ticks after one input pass.
-    internal void RecordPacketDrain(in NetManager.PacketDrainSample pass)
+    internal void RecordPacketDrain(in NetManager.PacketDrainSample pass, bool betweenTicks = false)
     {
         _pendingInput.Passes++;
+        if (betweenTicks)
+            _pendingInput.BetweenTicksPasses++;
         _pendingInput.Duration += pass.Duration;
         _pendingInput.Messages += pass.Messages;
         _pendingInput.Data += pass.DataMessages;
@@ -61,6 +63,9 @@ internal sealed partial class ServerTickTiming
 
     private void CapturePeakInput(GameTick tick)
     {
+        _maxQueued = Math.Max(_maxQueued, _tickInput.Waiting);
+        _maxQueueAge = Math.Max(_maxQueueAge, _tickInput.Oldest);
+        _betweenTicksPasses += _tickInput.BetweenTicksPasses;
         if (_tickInput.Duration <= _peakInput.Duration)
             return;
 
@@ -75,17 +80,21 @@ internal sealed partial class ServerTickTiming
 
         msg.Append(CultureInfo.InvariantCulture, $" peak_input_next_tick={_peakInputTick.Value}");
         _peakInput.Append(msg, "peak_input");
+        msg.Append(CultureInfo.InvariantCulture,
+            $" input_window_queued_max={_maxQueued} input_window_oldest_queued_max_ms={_maxQueueAge * 1000:F3} input_between_ticks_passes={_betweenTicksPasses}");
     }
 
     private void ResetNetworkDiagnostics()
     {
         _peakInput = default;
         _peakInputTick = default;
+        _maxQueued = _betweenTicksPasses = 0;
+        _maxQueueAge = 0;
     }
 
     private struct InputTiming
     {
-        public long Passes, Duration, Messages, Data, Payload, Waiting, CountLimited, BytesLimited, TimeLimited;
+        public long Passes, BetweenTicksPasses, Duration, Messages, Data, Payload, Waiting, CountLimited, BytesLimited, TimeLimited;
         public long SocketPending, OutgoingReserved;
         public double Oldest, OldestDataAtStart;
 

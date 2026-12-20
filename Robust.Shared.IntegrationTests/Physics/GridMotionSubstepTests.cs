@@ -40,6 +40,60 @@ public sealed class GridMotionSubstepTests(bool reuseCandidates)
         });
     }
 
+    [Test, Explicit("Manual Release sweep profile at long-round grid counts.")]
+    public void LongRoundGridSweepProfile()
+    {
+        // Exercise both a sparse and a busy map, comparing both modes on each.
+        var stride = reuseCandidates ? 16 : 4;
+        var sim = NewSimulation().InitializeInstance();
+        var e = sim.Resolve<IEntityManager>();
+        var cfg = sim.Resolve<IConfigurationManager>();
+        var maps = e.System<SharedMapSystem>();
+        var transforms = e.System<SharedTransformSystem>();
+        var physics = e.System<SharedPhysicsSystem>();
+        var map = sim.CreateMap();
+        for (var i = 0; i < 1648; i++)
+        {
+            var grid = maps.CreateGridEntity(map.MapId);
+            maps.SetTile(grid, Vector2i.Zero, new Tile(1));
+            transforms.SetLocalPosition(grid, new Vector2(i / stride * 60 + i % stride * 3, 0));
+            if (i % stride != 0)
+            {
+                physics.SetBodyType(grid, BodyType.Static);
+                continue;
+            }
+
+            physics.SetBodyType(grid, BodyType.Dynamic);
+            physics.SetLinearVelocity(grid, new Vector2(100, 0));
+        }
+
+        var estimate = typeof(SharedPhysicsSystem).GetMethod("EstimateGridMotionSubsteps", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .CreateDelegate<Func<float, bool, int, HashSet<EntityUid>?, int>>(physics);
+        var seeds = new HashSet<EntityUid>();
+        var expected = estimate(1f / 30, false, 1, seeds);
+        var order = seeds.ToArray();
+        Assert.That(expected, Is.GreaterThan(1));
+        Assert.That(order, Is.Not.Empty);
+        for (var pass = 0; pass < 12; pass++)
+        {
+            var reuse = (pass & 3) is 1 or 2;
+            cfg.SetCVar(CVars.ReuseGridSubstepCandidates, reuse);
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            var start = System.Diagnostics.Stopwatch.GetTimestamp();
+            var steps = 0;
+            for (var tick = 0; tick < 200; tick++)
+            {
+                seeds.Clear();
+                steps += estimate(1f / 30, false, 1, seeds);
+            }
+            var ms = System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            var bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+            Assert.That(steps, Is.EqualTo(expected * 200));
+            Assert.That(seeds.ToArray(), Is.EqualTo(order));
+            TestContext.Out.WriteLine($"GRID_SWEEP stride={stride} pass={pass} reuse={reuse} ms={ms:F3} bytes={bytes}");
+        }
+    }
+
     [Test]
     public void ParallelSweepsPreserveSeedOrderAcrossMapsAndBodyChanges()
     {

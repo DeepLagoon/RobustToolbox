@@ -82,6 +82,26 @@ internal sealed class MapChunkSnapshotTests : OurRobustUnitTest
     }
 
     [Test]
+    public void ConcurrentReadersShareOnlyIdenticalTilesWithinOneBatch()
+    {
+        var cache = new SharedMapSystem.TileSnapshotCache();
+        var chunk = Chunk(16);
+        var results = new Tile[64][];
+        System.Threading.Tasks.Parallel.For(0, results.Length, i => results[i] = cache.Snapshot(chunk, 16));
+        foreach (var result in results)
+            Assert.That(result, Is.SameAs(results[0]));
+        Assert.That(results[0], Is.EqualTo(Reference(chunk, 16)));
+
+        chunk.Tiles[0, 0] = new Tile(1, rotationMirroring: 4);
+        var changed = cache.Snapshot(chunk, 16);
+        Assert.That(changed[0].RotationMirroring, Is.EqualTo(4));
+        Assert.That(results[0][0].RotationMirroring, Is.Zero);
+        chunk.Tiles[0, 0] = results[0][0];
+        cache.Clear();
+        Assert.That(cache.Snapshot(chunk, 16), Is.Not.SameAs(results[0]));
+    }
+
+    [Test]
     public void InconsistentSizesKeepTheOriginalSubsetAndBoundsBehavior()
     {
         var chunk = Chunk(7);

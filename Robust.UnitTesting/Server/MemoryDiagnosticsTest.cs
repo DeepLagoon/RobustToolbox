@@ -56,6 +56,27 @@ public sealed class MemoryDiagnosticsTest
     }
 
     [Test]
+    public void ObservedPauseIsSeparateFromIntervalAndAssociatedWithOneCollection()
+    {
+        var window = new ServerMemoryDiagnostics.GcWindow();
+        window.Observe(10, TimeSpan.FromMilliseconds(90), 3, 2, 1024,
+            [TimeSpan.FromMilliseconds(35), TimeSpan.FromMilliseconds(55)]);
+        window.Observe(11, TimeSpan.FromMilliseconds(62), 4, 1, 2000, [TimeSpan.FromMilliseconds(62)]);
+        window.Observe(12, TimeSpan.FromMilliseconds(12), 5, 2, 123,
+            [TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(12)]);
+        window.Observe(13, TimeSpan.FromMilliseconds(115), 5, 2, 123, default);
+        Assert.Multiple(() =>
+        {
+            Assert.That(window.MaxInterval.TotalMilliseconds, Is.EqualTo(115));
+            Assert.That(window.Pause.TotalMilliseconds, Is.EqualTo(62));
+            Assert.That(window.Generation, Is.EqualTo(1));
+            Assert.That(window.Tick, Is.EqualTo(11));
+            Assert.That(window.Index, Is.EqualTo(4));
+            Assert.That(window.PromotedBytes, Is.EqualTo(2000));
+        });
+    }
+
+    [Test]
     public async Task DisabledDoesNoCounterWorkAndSummaryUsesWorkerLog()
     {
         var settings = new Settings();
@@ -81,6 +102,8 @@ public sealed class MemoryDiagnosticsTest
         Assert.Multiple(() =>
         {
             Assert.That(log.Thread, Is.Not.EqualTo(thread));
+            Assert.That(log.Line, Does.Contain("gc_config_datas=").And.Contain("gc_config_gen0_max_bytes="));
+            Assert.That(log.Line, Does.Contain("gc_observed_peak_ms=0.000").And.Contain("gc_max_tick_interval_ms=0.000"));
             Assert.That(log.Line, Does.Contain("test.queue=42").And.Contain("tick=6").And.Contain("loh_after_bytes="));
         });
         memory.Shutdown();

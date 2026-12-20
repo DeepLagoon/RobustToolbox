@@ -1,11 +1,14 @@
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Diagnostics.Contracts;
 using System.Linq;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Threading;
 using Robust.Shared.Collections;
 using Robust.Shared.GameStates;
 using Robust.Shared.Map;
@@ -13,6 +16,7 @@ using Robust.Shared.Map.Components;
 using Robust.Shared.Map.Enumerators;
 using Robust.Shared.Map.Events;
 using Robust.Shared.Maths;
+using Robust.Shared.Player;
 using Robust.Shared.Physics;
 using Robust.Shared.Physics.Components;
 using Robust.Shared.Physics.Dynamics;
@@ -424,6 +428,50 @@ public abstract partial class SharedMapSystem
         chunk.SuppressCollisionRegeneration = false;
     }
 
+    // Only installed while the server builds a single batch of states. All
+    // workers finish before the cache is detached, including on failure.
+    internal TileSnapshotCache? PvsTileSnapshots;
+
+    internal sealed class TileSnapshotCache
+    {
+        private readonly ConcurrentDictionary<MapChunk, Tile[]> _tiles = new(concurrencyLevel: 8, capacity: 31);
+        private int _reservations;
+
+        public Tile[] Snapshot(MapChunk chunk, ushort size)
+        {
+            if (size != chunk.ChunkSize || size is 0 or > 32)
+                return chunk.CopyTileData(size);
+
+            if (_tiles.TryGetValue(chunk, out var saved))
+            {
+                // A tick alone does not distinguish two writes in the same frame.
+                // Compare all fields, including rotation, before sharing immutable data.
+                var live = MemoryMarshal.CreateReadOnlySpan(ref chunk.Tiles[0, 0], saved.Length);
+                if (MemoryMarshal.AsBytes(live).SequenceEqual(MemoryMarshal.AsBytes(saved.AsSpan())))
+                    return saved;
+                return chunk.CopyTileData(size);
+            }
+
+            // Bound temporary storage even for a mass resync across many grids.
+            if (Interlocked.Increment(ref _reservations) > 4096)
+                return chunk.CopyTileData(size);
+            return _tiles.GetOrAdd(chunk, static c => c.CopyTileData(c.ChunkSize));
+        }
+
+        public void Clear()
+        {
+            if (_reservations == 0)
+                return;
+            _tiles.Clear();
+            _reservations = 0;
+        }
+    }
+
+    private Tile[] SnapshotTiles(MapChunk chunk, ushort size, ICommonSession? player)
+        => player != null && PvsTileSnapshots is { } cache
+            ? cache.Snapshot(chunk, size)
+            : chunk.CopyTileData(size);
+
     private void OnGridGetState(EntityUid uid, MapGridComponent component, ref ComponentGetState args)
     {
         if (args.FromTick <= component.CreationTick)
@@ -465,7 +513,7 @@ public abstract partial class SharedMapSystem
                 if (chunk.LastTileModifiedTick < fromTick)
                     continue;
 
-                var tileBuffer = chunk.CopyTileData(component.ChunkSize);
+                var tileBuffer = SnapshotTiles(chunk, component.ChunkSize, args.Player);
 
                 // The client needs to clone the fixture set instead of storing a reference.
                 // TODO Game State
@@ -502,7 +550,7 @@ public abstract partial class SharedMapSystem
 
         foreach (var (index, chunk) in GetMapChunks(uid, component))
         {
-            var tileBuffer = chunk.CopyTileData(component.ChunkSize);
+            var tileBuffer = SnapshotTiles(chunk, component.ChunkSize, args.Player);
 
             // The client needs to clone the fixture set instead of storing a reference.
             // TODO Game State

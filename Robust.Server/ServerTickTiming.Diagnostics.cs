@@ -260,7 +260,7 @@ internal struct PvsSessionTiming
     public NetManager.StateSendBlock TransportBlock;
     public NetSendResult Admission;
     public int Mtu, EncryptedBytes;
-    public bool AdmissionMeasured, ExceedsMtu, Reliable, Forced, WaitingForSnapshot, WaitingForAdmission, SnapshotAcknowledged;
+    public bool AdmissionMeasured, ExceedsMtu, Reliable, Forced, WaitingForSnapshot, WaitingForAdmission, WaitingForRecovery, SnapshotAcknowledged;
     public int Entities;
     public int Viewers;
     public int Chunks;

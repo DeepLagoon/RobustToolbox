@@ -155,6 +155,33 @@ internal sealed class PvsSession(ICommonSession session, PvsSessionMemory memory
     /// </summary>
     public GameTick SnapshotRetryTick;
 
+    // Arrival time is distinct from the tick being acknowledged. A high-latency
+    // recipient can still be making steady progress through every sent state.
+    public GameTick LastAckProgressTick;
+    public GameTick LastRecoverySend;
+
+    // A large unreliable delta needs every fragment before it can be acknowledged.
+    // Give a stalled recipient one reliable copy before the visibility ring rolls
+    // over. Keep sending ordinary deltas in the meantime, and never stack early
+    // copies while the previous one is unacknowledged. The normal force threshold
+    // and paced retries still cover lost game-state ACKs and small updates.
+    public bool NeedsEarlyRecovery(GameTick now, uint tickRate)
+    {
+        const int largeDelta = 12 * 1024;
+        const uint lag = 12;
+        return LastWireBytes >= largeDelta && LastWireBytes < MsgState.BulkStateThreshold &&
+               LastReceivedAck != GameTick.Zero && LastReceivedAck >= LastRecoverySend &&
+               LastReceivedAck >= PendingSnapshotTick && LastAckProgressTick != GameTick.Zero &&
+               now >= LastReceivedAck + lag && now >= LastAckProgressTick + Math.Max(1u, (tickRate + 3) / 4);
+    }
+
+    public bool WaitingForRecovery(GameTick now, uint tickRate, int forceAckThreshold)
+    {
+        return LastReceivedAck < LastRecoverySend && !RequestedFull &&
+               now > LastReceivedAck + (uint) forceAckThreshold &&
+               now < LastRecoverySend + Math.Max(1u, (tickRate + 3) / 4);
+    }
+
     /// <summary>
     /// Start tick for the time window of data that has to be sent to this player.
     /// </summary>

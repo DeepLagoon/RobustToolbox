@@ -325,6 +325,7 @@ namespace Robust.Shared.Network
                 _config.OnValueChanged(CVars.NetRelayMaxRapidConnections, RelayConnectionLimitsChanged);
                 _config.OnValueChanged(CVars.NetRelayRapidConnectionWindow, RelayConnectionLimitsChanged);
                 _config.OnValueChanged(CVars.NetRelayRapidConnectionDecay, RelayConnectionLimitsChanged);
+                _config.OnValueChanged(CVars.NetUnreliableFragmentPacing, UnreliableFragmentPacingChanged);
             }
 
             _config.OnValueChanged(CVars.NetFakeLoss, _fakeLossChanged);
@@ -460,6 +461,12 @@ namespace Robust.Shared.Network
             {
                 netPeer.Peer.Configuration.FragmentGroupTimeout = timeout;
             }
+        }
+
+        private void UnreliableFragmentPacingChanged(bool enabled)
+        {
+            foreach (var netPeer in _netPeers)
+                netPeer.Peer.Configuration.EnableUnreliableFragmentPacing = enabled;
         }
 
         private void OnAuthModeChanged(int mode)
@@ -632,6 +639,7 @@ namespace Robust.Shared.Network
                 _config.UnsubValueChanged(CVars.NetRelayMaxRapidConnections, RelayConnectionLimitsChanged);
                 _config.UnsubValueChanged(CVars.NetRelayRapidConnectionWindow, RelayConnectionLimitsChanged);
                 _config.UnsubValueChanged(CVars.NetRelayRapidConnectionDecay, RelayConnectionLimitsChanged);
+                _config.UnsubValueChanged(CVars.NetUnreliableFragmentPacing, UnreliableFragmentPacingChanged);
             }
 
             _config.UnsubValueChanged(CVars.NetFakeLoss, _fakeLossChanged);
@@ -665,6 +673,9 @@ namespace Robust.Shared.Network
         }
 
         private int _nextDrainPeer;
+        private int _frameMessagesLeft;
+        private long _frameBytesLeft;
+        private long _frameDrainTimeLeft;
 
         internal readonly record struct PacketDrainSample(
             long Duration, int Messages, int DataMessages, long PayloadBytes, long Remaining,
@@ -673,7 +684,63 @@ namespace Robust.Shared.Network
 
         internal PacketDrainSample LastPacketDrain { get; private set; }
 
-        public void ProcessPackets()
+        private static int MaximumDrainMicros(int normal, int catchUp)
+        {
+            return Math.Clamp(catchUp, normal, Math.Min(100000, normal * 4));
+        }
+
+        internal static int DrainBudgetMicros(int baseMicros, int catchUpMicros, double oldestSeconds, long queued = 0)
+        {
+            var normal = Math.Clamp(baseMicros, 100, 100000);
+            var multiplier = (oldestSeconds, queued) switch
+            {
+                (>= 0.100, _) or (_, >= 512) => 4,
+                (>= 0.050, _) or (_, >= 256) => 2,
+                _ => 1,
+            };
+            return Math.Min(normal * multiplier, MaximumDrainMicros(normal, catchUpMicros));
+        }
+
+        internal bool CanDrainBetweenTicks()
+        {
+            if (!IsServer || _frameMessagesLeft <= 0 || _frameBytesLeft <= 0 || _frameDrainTimeLeft <= 0)
+                return false;
+
+            foreach (var socket in _netPeers)
+            {
+                if (socket.Peer.IncomingQueueCount > 0)
+                    return true;
+            }
+
+            return false;
+        }
+
+        public void ProcessPackets() => ProcessPackets(false);
+
+        internal void ProcessPackets(bool betweenTicks)
+        {
+            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+            var normal = IsServer ? Math.Clamp(_config.GetCVar(CVars.NetDrainMicros), 100, 100000) : 0;
+            var catchUp = IsServer ? _config.GetCVar(CVars.NetDrainCatchUpMicros) : 0;
+            if (!betweenTicks)
+            {
+                _frameMessagesLeft = IsServer ? Math.Max(1, _config.GetCVar(CVars.NetDrainMessages)) : int.MaxValue;
+                _frameBytesLeft = IsServer ? Math.Max(1, _config.GetCVar(CVars.NetDrainBytes)) : long.MaxValue;
+                _frameDrainTimeLeft = MaximumDrainMicros(normal, catchUp)
+                    * System.Diagnostics.Stopwatch.Frequency / 1000000L;
+            }
+
+            try
+            {
+                DrainPackets(started, normal, catchUp, betweenTicks);
+            }
+            finally
+            {
+                _frameDrainTimeLeft -= System.Diagnostics.Stopwatch.GetTimestamp() - started;
+            }
+        }
+
+        private void DrainPackets(long started, int normal, int catchUp, bool betweenTicks)
         {
             var sentMessages = 0L;
             var recvMessages = 0L;
@@ -701,42 +768,51 @@ namespace Robust.Shared.Network
             long waiting = 0, bytes = 0, reserved = 0, assembly = 0, groups = 0;
             long refused = 0, sendRefused = 0, expired = 0, partsRefused = 0, reservedParts = 0;
             var oldest = 0d;
-            var started = System.Diagnostics.Stopwatch.GetTimestamp();
             var peerCount = _netPeers.Count;
-            var divisor = Math.Max(1, peerCount);
             var server = IsServer;
             var networkTime = server ? NetTime.Now : 0;
             var oldestDataReceiveTime = networkTime;
-            var remainingMessages = server ? Math.Max(1, _config.GetCVar(CVars.NetDrainMessages)) : int.MaxValue;
-            var remainingPayload = server ? Math.Max(1, _config.GetCVar(CVars.NetDrainBytes)) : long.MaxValue;
-            var maxMessages = Math.Max(1, remainingMessages / divisor);
-            var maxBytes = Math.Max(1, remainingPayload / divisor);
-            var timeBudget = server
-                ? (long) Math.Clamp(_config.GetCVar(CVars.NetDrainMicros), 100, 100000) * System.Diagnostics.Stopwatch.Frequency / 1000000L
-                : 0L;
-            var frameDeadline = started + timeBudget;
-            var firstPeer = server ? _nextDrainPeer % divisor : 0;
-            _nextDrainPeer = (firstPeer + 1) % divisor;
-
-            for (var i = 0; i < peerCount; i++)
+            var activePeers = 0;
+            var queued = 0L;
+            var oldestWaiting = 0d;
+            if (server)
             {
-                // Rotate the first listening socket so a long dispatch cannot starve the same socket
-                // on every pass. Lidgren preserves the order of data and status within each connection.
-                var peer = _netPeers[(firstPeer + i) % peerCount];
-                var deadline = server
-                    ? Math.Min(frameDeadline, System.Diagnostics.Stopwatch.GetTimestamp() + timeBudget / divisor)
-                    : 0;
-                var remaining = Math.Min(remainingMessages, maxMessages);
-                var remainingBytes = Math.Min(remainingPayload, maxBytes);
+                foreach (var socket in _netPeers)
+                {
+                    var pending = socket.Peer.IncomingQueueCount;
+                    if (pending == 0)
+                        continue;
+
+                    activePeers++;
+                    queued += pending;
+                    oldestWaiting = Math.Max(oldestWaiting, socket.Peer.OldestIncomingSeconds);
+                }
+            }
+
+            var divisor = Math.Max(1, activePeers);
+            var maxMessages = Math.Max(1, _frameMessagesLeft / divisor);
+            var maxBytes = Math.Max(1, _frameBytesLeft / divisor);
+            var micros = DrainBudgetMicros(normal, catchUp, oldestWaiting, queued);
+            var timeBudget = Math.Min(_frameDrainTimeLeft, micros * System.Diagnostics.Stopwatch.Frequency / 1000000L);
+            var frameDeadline = started + timeBudget;
+            var firstPeer = server && peerCount > 0 ? _nextDrainPeer % peerCount : 0;
+
+            void DrainPeer(int index, int remaining, long remainingBytes, long deadline)
+            {
+                var peer = _netPeers[index];
                 while ((!server || (remaining > 0 && remainingBytes > 0 &&
-                                    (countProcessed == 0 || System.Diagnostics.Stopwatch.GetTimestamp() < deadline))) &&
+                                    ((!betweenTicks && countProcessed == 0) || System.Diagnostics.Stopwatch.GetTimestamp() < deadline))) &&
                        peer.Peer.ReadMessage() is { } msg)
                 {
+                    // Idle listeners must not give their successor extra turns at the front.
+                    if (server && countProcessed == 0)
+                        _nextDrainPeer = (index + 1) % peerCount;
+
                     var length = msg.LengthBytes;
                     remaining--;
-                    remainingMessages--;
+                    _frameMessagesLeft--;
                     remainingBytes -= length;
-                    remainingPayload -= length;
+                    _frameBytesLeft -= length;
                     payloadProcessed += length;
                     countProcessed++;
                     var recycle = true;
@@ -793,14 +869,32 @@ namespace Robust.Shared.Network
                             peer.Peer.Recycle(msg);
                     }
                 }
+            }
 
+            // Give each listener a fair share first, then reuse any unspent budget.
+            // Both passes and all catch-up ticks draw from the same frame limits.
+            if (activePeers > 1)
+            {
+                for (var i = 0; i < peerCount; i++)
+                {
+                    var deadline = Math.Min(frameDeadline, System.Diagnostics.Stopwatch.GetTimestamp() + timeBudget / divisor);
+                    DrainPeer((firstPeer + i) % peerCount, Math.Min(_frameMessagesLeft, maxMessages),
+                        Math.Min(_frameBytesLeft, maxBytes), deadline);
+                }
+            }
+
+            for (var i = 0; i < peerCount; i++)
+            {
+                var index = (firstPeer + i) % peerCount;
+                var peer = _netPeers[index];
+                DrainPeer(index, _frameMessagesLeft, _frameBytesLeft, frameDeadline);
                 var pending = peer.Peer.IncomingQueueCount;
                 if (pending > 0 && server)
                 {
                     oldest = Math.Max(oldest, peer.Peer.OldestIncomingSeconds);
-                    var countExhausted = remaining <= 0;
-                    var bytesExhausted = remainingBytes <= 0;
-                    var timeExhausted = System.Diagnostics.Stopwatch.GetTimestamp() >= deadline;
+                    var countExhausted = _frameMessagesLeft <= 0;
+                    var bytesExhausted = _frameBytesLeft <= 0;
+                    var timeExhausted = System.Diagnostics.Stopwatch.GetTimestamp() >= frameDeadline;
                     if (countExhausted || bytesExhausted || timeExhausted)
                         LimitedPasses.Inc();
                     if (countExhausted) countLimited++;
@@ -959,6 +1053,7 @@ namespace Robust.Shared.Network
                 TryGetRelayConnectionLimits(out var relayLimits);
                 netConfig.RelayConnectionLimits = relayLimits;
                 netConfig.EnableSendBackpressure = _config.GetCVar(CVars.NetSendBackpressure);
+                netConfig.EnableUnreliableFragmentPacing = _config.GetCVar(CVars.NetUnreliableFragmentPacing);
                 netConfig.ReliableSendWindowBytes = Math.Max(0, _config.GetCVar(CVars.NetReliableWindowBytes));
                 netConfig.SetMessageTypeEnabled(NetIncomingMessageType.ConnectionApproval, true);
                 netConfig.MaximumConnections = _config.GetEffectiveMaxConnections();

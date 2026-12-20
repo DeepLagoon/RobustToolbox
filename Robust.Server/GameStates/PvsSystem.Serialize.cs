@@ -45,13 +45,22 @@ internal sealed partial class PvsSystem
         }
         try
         {
+            if (HasLargeDeltas(_sessions))
+                PreparePositionDeltas();
             for (var i = 0; i < _serializeTasks.Length; i++)
                 _serializeTasks[i] = Task.Run(job.RunWorker);
             job.Execute();
         }
         finally
         {
-            Task.WaitAll(_serializeTasks);
+            try
+            {
+                Task.WaitAll(_serializeTasks);
+            }
+            finally
+            {
+                _positionDeltas.Clear();
+            }
         }
         if (job.Error != null)
             throw new AggregateException(job.Error);
@@ -190,12 +199,14 @@ internal sealed partial class PvsSystem
         if (data.AdmissionRetry.Expired(_gameTiming.CurTick))
             DisconnectAfterPvsBackpressure(data);
         var waitingForAdmission = data.AdmissionRetry.Waiting(_gameTiming.CurTick);
-        if (transportBlocked || waitingForRetry || waitingForAdmission)
+        var waitingForRecovery = data.WaitingForRecovery(_gameTiming.CurTick, _gameTiming.TickRate, ForceAckThreshold);
+        if (transportBlocked || waitingForRetry || waitingForAdmission || waitingForRecovery)
         {
             data.Timing.Deferred = true;
             data.Timing.TransportBlock = transportBlock;
             data.Timing.WaitingForSnapshot = waitingForRetry;
             data.Timing.WaitingForAdmission = waitingForAdmission;
+            data.Timing.WaitingForRecovery = waitingForRecovery;
             // A deferred receiver must retain its unacknowledged deletion history.
             InterlockedHelper.Min(ref _oldestAck, data.LastReceivedAck.Value);
             data.ClearState();
@@ -232,7 +243,7 @@ internal sealed partial class PvsSystem
                 {
                     // Coalesce the codec's varint/field writes into worker-local blocks.
                     // Flush before publishing, and discard buffered bytes on failure.
-                    using (var buffer = PvsWriteBuffer.Rent(stream))
+                    using (var buffer = PvsWriteBuffer.Rent(stream, data.States.Count >= LargeStateEntityCount))
                     {
                         _serializer.SerializeDirect(buffer, state);
                         buffer.Flush();

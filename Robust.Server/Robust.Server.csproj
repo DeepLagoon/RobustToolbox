@@ -12,10 +12,17 @@
     <RobustILLink>true</RobustILLink>
     <NoWarn>CA1416</NoWarn>
   </PropertyGroup>
+  <!-- Opt in as a pair. Setting HeapCount disables DATAS. The 24 MiB Gen0
+       budget was profiled with eight server heaps during repeated grid loads. -->
+  <ItemGroup Condition="'$(DeepLagoonFixedServerGC)' == 'true'">
+    <RuntimeHostConfigurationOption Include="System.GC.HeapCount" Value="8" />
+    <RuntimeHostConfigurationOption Include="System.GC.Gen0MaxBudget" Value="25165824" />
+  </ItemGroup>
   <ItemGroup>
     <PackageReference Include="JetBrains.Annotations" PrivateAssets="All" />
     <PackageReference Include="SpaceWizards.HttpListener" PrivateAssets="compile" />
     <PackageReference Include="Microsoft.Data.Sqlite.Core" />
+    <PackageReference Include="Microsoft.IO.RecyclableMemoryStream" PrivateAssets="compile" />
     <PackageReference Include="SQLitePCLRaw.provider.sqlite3" Condition="'$(UseSystemSqlite)' == 'True'" /> <!-- Cannot be private since Content.Server/Database/ServerDbManager.cs depends on SQLitePCL.raw -->
     <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Condition="'$(UseSystemSqlite)' != 'True'" PrivateAssets="compile" />
     <PackageReference Include="prometheus-net" />

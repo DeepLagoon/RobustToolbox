@@ -5,6 +5,7 @@ using System.Linq;
 using System.Numerics;
 using System.Security.Cryptography;
 using System.Threading.Tasks;
+using Microsoft.IO;
 using NUnit.Framework;
 using Robust.Server.GameStates;
 using Robust.Shared.GameObjects;
@@ -188,8 +189,9 @@ internal sealed class PvsWriteBufferTests : OurRobustUnitTest
         Assert.That(target.Length, Is.EqualTo(stats.BytesSerialized - bytes));
     }
 
-    [Test]
-    public void ParallelRecipientsKeepTheirOwnPayloads()
+    [TestCase(false)]
+    [TestCase(true)]
+    public void ParallelRecipientsKeepTheirOwnPayloads(bool pooled)
     {
         var states = Enumerable.Range(1, 16).Select(i => Packet(i, (i & 1) != 0)).ToArray();
         var expected = states.Select(state =>
@@ -202,13 +204,16 @@ internal sealed class PvsWriteBufferTests : OurRobustUnitTest
         {
             for (var repeat = 0; repeat < 4; repeat++)
             {
-                using var target = new MemoryStream();
+                using var target = pooled ? RobustMemoryManager.GetMemoryStream() : new MemoryStream();
                 using (var buffer = PvsWriteBuffer.Rent(target))
                 {
                     _serializer.SerializeDirect(buffer, states[i]);
                     buffer.Flush();
                 }
-                Assert.That(target.ToArray(), Is.EqualTo(expected[i]));
+                var actual = new byte[checked((int)target.Length)];
+                target.Position = 0;
+                target.ReadExactly(actual);
+                Assert.That(actual, Is.EqualTo(expected[i]));
             }
         });
     }
@@ -239,5 +244,108 @@ internal sealed class PvsWriteBufferTests : OurRobustUnitTest
         Assert.That(discarded.Length, Is.Zero);
         using (var retry = PvsWriteBuffer.Rent(discarded)) { retry.WriteByte(5); retry.Flush(); }
         Assert.That(discarded.ToArray(), Is.EqualTo(new byte[] { 5 }));
+    }
+
+    [Test]
+    public void SmallStatesStillUseTheStagingBuffer()
+    {
+        using var stream = RobustMemoryManager.GetMemoryStream();
+        using var writer = PvsWriteBuffer.Rent(stream, direct: false);
+        writer.WriteByte(9);
+        writer.Write(new byte[64]);
+        Assert.That(stream.Length, Is.Zero);
+        writer.Flush();
+        Assert.That(stream.Length, Is.EqualTo(65));
+        Assert.That(stream.AsSpan()[0], Is.EqualTo(9));
+    }
+
+    [TestCase(0)]
+    [TestCase(131071)]
+    [TestCase(131072)]
+    [TestCase(131073)]
+    public void RecyclableWriterMatchesAcrossBlocksAndBackpatches(int prefill)
+    {
+        using var expected = RobustMemoryManager.GetMemoryStream();
+        using var target = RobustMemoryManager.GetMemoryStream();
+        var prefix = new byte[prefill];
+        new Random(241).NextBytes(prefix);
+        expected.Write(prefix);
+        target.Write(prefix);
+        void Write(Stream stream)
+        {
+            stream.WriteByte(11);
+            stream.Write(new byte[8221]);
+            stream.WriteByte(47);
+            stream.Flush();
+            stream.Write(prefix);
+            stream.WriteByte(253);
+            stream.Seek(0, SeekOrigin.Begin);
+            stream.WriteByte(4);
+            stream.Position = stream.Length;
+            stream.WriteByte(99);
+            stream.SetLength(stream.Length - 1);
+        }
+
+        Write(expected);
+        using (var buffer = PvsWriteBuffer.Rent(target))
+        {
+            Write(buffer);
+            Assert.That(buffer.Position, Is.EqualTo(expected.Position));
+            Assert.That(buffer.Length, Is.EqualTo(expected.Length));
+            buffer.Flush();
+        }
+
+        Assert.That(target.Position, Is.EqualTo(expected.Position));
+        Assert.That(target.AsSpan().SequenceEqual(expected.AsSpan()), Is.True);
+    }
+
+    [Test]
+    public void RecyclableWriterValidatesCapacityBeforeAdvanceAndClearsOnRetry()
+    {
+        const int block = 128 * 1024;
+        var manager = new RecyclableMemoryStreamManager(new RecyclableMemoryStreamManager.Options
+        {
+            MaximumStreamCapacity = block + 8,
+        });
+        using var stream = manager.GetStream();
+        using (var writer = PvsWriteBuffer.Rent(stream))
+        {
+            writer.Write(new byte[block + 9]);
+            Assert.Throws<OutOfMemoryException>(writer.Flush);
+        }
+
+        Assert.That(stream.Length, Is.EqualTo(block));
+        using var retry = PvsWriteBuffer.Rent(stream);
+        retry.Write(new byte[8]);
+        retry.Flush();
+        Assert.That(stream.Length, Is.EqualTo(block + 8));
+    }
+
+    [Test]
+    public void RecyclableWriterDoesNotPublishUnflushedAppendsOrBackpatches()
+    {
+        using var target = RobustMemoryManager.GetMemoryStream();
+        using (var writer = PvsWriteBuffer.Rent(target))
+        {
+            writer.WriteByte(244);
+            Assert.That(writer.Position, Is.EqualTo(1));
+            Assert.That(writer.Length, Is.EqualTo(1));
+            Assert.That(target.Length, Is.Zero);
+        }
+
+        Assert.That(target.Length, Is.Zero);
+        using (var writer = PvsWriteBuffer.Rent(target))
+        {
+            writer.WriteByte(17);
+            writer.Flush();
+        }
+
+        using (var writer = PvsWriteBuffer.Rent(target))
+        {
+            writer.Seek(0, SeekOrigin.Begin);
+            writer.WriteByte(18);
+        }
+
+        Assert.That(target.AsSpan()[0], Is.EqualTo(17));
     }
 }

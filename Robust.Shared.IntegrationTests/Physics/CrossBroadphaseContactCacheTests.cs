@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.Reflection;
 using System.Numerics;
 using System.Text.Json;
 using NUnit.Framework;
@@ -103,7 +105,12 @@ public sealed class CrossBroadphaseContactCacheTests
     }
 
     [TestCase(false), TestCase(true), Explicit("Isolated aged-world contact benchmark")]
-    public void AgedWorldContactProfile(bool crossGrid)
+    public void AgedWorldContactProfile(bool crossGrid) => ProfileContacts(crossGrid, false);
+
+    [Test, Explicit("Run in Release with 9000 contacts outside a local substep.")]
+    public void ComplementContactProfile() => ProfileContacts(true, true);
+
+    private static void ProfileContacts(bool crossGrid, bool complement)
     {
         var sim = RobustServerSimulation.NewSimulation().InitializeInstance();
         var e = sim.Resolve<IEntityManager>();
@@ -114,7 +121,8 @@ public sealed class CrossBroadphaseContactCacheTests
         var first = maps.CreateGridEntity(map.MapId);
         var second = maps.CreateGridEntity(map.MapId);
         var xforms = e.System<SharedTransformSystem>();
-        for (var i = 0; i < 1600; i++)
+        var pairs = complement ? 9000 : 1600;
+        for (var i = 0; i < pairs; i++)
         {
             maps.SetTile(first, new Robust.Shared.Maths.Vector2i(i, 0), new Tile(1));
             maps.SetTile(second, new Robust.Shared.Maths.Vector2i(i, 0), new Tile(1));
@@ -131,13 +139,13 @@ public sealed class CrossBroadphaseContactCacheTests
             if (active) physics.WakeBody(uid, body: body);
             return (uid, body, e.GetComponent<TransformComponent>(uid), e.GetComponent<FixturesComponent>(uid).Fixtures["body"]);
         }
-        // A large dormant registry and 1600 active contacts, without deleting gameplay objects.
+        // A large dormant registry and active contacts, without deleting gameplay objects.
         for (var i = 0; i < 100_000; i++)
         {
             var item = e.SpawnEntity(null, new EntityCoordinates(first, new Vector2(i % 1000, 1000 + i / 1000)));
             e.AddComponent<PhysicsComponent>(item);
         }
-        for (var i = 0; i < 400; i++)
+        for (var i = 0; i < pairs / 4; i++)
         {
             var a = Body(first, new Vector2(i * 4 + .5f, .5f), true);
             for (var j = 0; j < 4; j++)
@@ -148,17 +156,32 @@ public sealed class CrossBroadphaseContactCacheTests
             }
         }
         xforms.SetLocalPosition(second, Vector2.Zero);
+        Action collide = physics.CollideContacts;
+        if (complement)
+        {
+            // Call the same coarse pass as SimulateLocalGridSubsteps, excluding
+            // bodies on a distant grid. Bind once outside all measurements.
+            var type = typeof(SharedPhysicsSystem).GetNestedType("SubstepScope", BindingFlags.NonPublic)!;
+            var excluded = new HashSet<EntityUid>();
+            for (var i = 1; i <= 3500; i++)
+                excluded.Add(new EntityUid(i + 200000));
+            var scope = Activator.CreateInstance(type, excluded, true, null);
+            var method = typeof(SharedPhysicsSystem).GetMethod("CollideContacts",
+                BindingFlags.NonPublic | BindingFlags.Instance, null, new[] { type }, null)!;
+            var args = new[] { scope };
+            collide = () => method.Invoke(physics, args);
+        }
         for (var pass = 0; pass < 12; pass++)
         {
-            var cached = (pass & 1) != 0;
+            var cached = complement || (pass & 1) != 0;
             physics.CacheContactBroadphaseTransforms = cached;
             var pause = GC.GetTotalPauseDuration();
             var allocated = GC.GetAllocatedBytesForCurrentThread();
             var watch = Stopwatch.StartNew();
-            for (var i = 0; i < 100; i++) physics.CollideContacts();
+            for (var i = 0; i < 100; i++) collide();
             TestContext.Progress.WriteLine("PHYSICS_CONTACT_PROFILE " + JsonSerializer.Serialize(new
             {
-                crossGrid, cached, pass, entities = e.EntityCount, calls = 100,
+                crossGrid, complement, pairs, cached, pass, entities = e.EntityCount, calls = 100,
                 elapsed_ms = watch.Elapsed.TotalMilliseconds,
                 allocated_main_bytes = GC.GetAllocatedBytesForCurrentThread() - allocated,
                 gc_pause_ms = (GC.GetTotalPauseDuration() - pause).TotalMilliseconds,
