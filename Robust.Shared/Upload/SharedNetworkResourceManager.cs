@@ -20,7 +20,7 @@ namespace Robust.Shared.Upload;
 
 /// <summary>
 ///     Manager that allows resources to be added at runtime by admins.
-///     They will be sent to all clients automatically.
+///     Only resources needed by clients are distributed and included in replays.
 /// </summary>
 public abstract partial class SharedNetworkResourceManager : IDisposable, IPostInjectInit
 {
@@ -63,19 +63,34 @@ public abstract partial class SharedNetworkResourceManager : IDisposable, IPostI
         _replay.RecordingStarted += OnStartReplayRecording;
     }
 
+    internal virtual bool IsClientResource(byte[] data) => true;
+
+    protected IEnumerable<(ResPath Relative, byte[] Data)> ClientResources()
+    {
+        foreach (var (path, data) in ContentRoot.GetAllFiles())
+        {
+            if (IsClientResource(data))
+                yield return (path, data);
+        }
+    }
+
     private void OnStartReplayRecording(MappingDataNode metadata, List<object> events)
     {
         // replays will need information about currently loaded extra resources
-        foreach (var (path, data) in ContentRoot.GetAllFiles())
+        foreach (var (path, data) in ClientResources())
         {
             events.Add(new ReplayResourceUploadMsg { RelativePath = path, Data = data });
         }
     }
 
     protected internal void StoreFile(ResPath path, byte[] data)
+        => StoreFile(path, data, IsClientResource(data));
+
+    private void StoreFile(ResPath path, byte[] data, bool includeInReplay)
     {
         ContentRoot.AddOrUpdateFile(path, data);
-        _replay.RecordReplayMessage(new ReplayResourceUploadMsg { RelativePath = path, Data = data });
+        if (includeInReplay)
+            _replay.RecordReplayMessage(new ReplayResourceUploadMsg { RelativePath = path, Data = data });
     }
 
     private async IAsyncEnumerable<(ResPath Relative, byte[] Data)> ReadTransferStream(Stream stream)
@@ -122,9 +137,10 @@ public abstract partial class SharedNetworkResourceManager : IDisposable, IPostI
                 anyLoc = true;
 
             Sawmill.Verbose($"Storing uploaded file: {relative} ({ByteHelpers.FormatBytes(data.Length)})");
+            var includeInReplay = IsClientResource(data);
             _taskManager.RunOnMainThread(() =>
             {
-                StoreFile(relative, data);
+                StoreFile(relative, data, includeInReplay);
             });
             list.Add((relative, data));
         }

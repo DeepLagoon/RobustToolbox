@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
+using System.Threading.Tasks;
 using Robust.Server.Console;
 using Robust.Server.Player;
 using Robust.Shared;
@@ -92,14 +93,20 @@ public sealed partial class NetworkResourceManager : SharedNetworkResourceManage
         List<(ResPath Relative, byte[] Data)> ingested;
         await using (var stream = transfer.DataStream)
         {
-            ingested = await IngestFileStream(stream);
+            // Buffered transfers can complete synchronously. Keep YAML scanning
+            // off the simulation thread even for fully buffered legacy maps.
+            ingested = await Task.Run(() => IngestFileStream(stream));
         }
 
         Sawmill.Verbose("Ingesting file uploads complete, distributing...");
 
-        foreach (var channel in _serverNetManager.Channels)
+        // Keep all uploads in /Uploaded and the audit events below. Clients receive
+        // spawned maps as entity states and do not need the source YAML.
+        var clientFiles = ingested.Where(f => IsClientResource(f.Data)).ToList();
+        if (clientFiles.Count != 0)
         {
-            SendToPlayer(channel, ingested);
+            foreach (var channel in _serverNetManager.Channels)
+                SendToPlayer(channel, clientFiles);
         }
 
 #pragma warning disable CS0618 // Type or member is obsolete
@@ -126,13 +133,15 @@ public sealed partial class NetworkResourceManager : SharedNetworkResourceManage
             throw new Exception("File upload too large!");
     }
 
+    internal override bool IsClientResource(byte[] data) => !UploadedMap.IsMap(data);
+
     internal bool SendToNewUser(INetChannel channel)
     {
-        var allFiles = ContentRoot.GetAllFiles().ToList();
-        if (allFiles.Count == 0)
+        var clientFiles = ClientResources().ToList();
+        if (clientFiles.Count == 0)
             return false;
 
-        SendToPlayer(channel, allFiles, AckInitial);
+        SendToPlayer(channel, clientFiles, AckInitial);
         return true;
     }
 
