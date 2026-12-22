@@ -8,6 +8,14 @@ namespace Robust.Server.Console
     {
         public IConGroupControllerImplementation? Implementation { get; set; }
 
+        public bool AllowRemoteCommand(ICommonSession session, string command)
+        {
+            return Implementation?.AllowRemoteCommand(session, command) ?? true;
+        }
+
+        public string? GetCompletionWarningCode(string command) =>
+            Implementation?.GetCompletionWarningCode(command);
+
         public bool CanCommand(ICommonSession session, string cmdName)
         {
             return Implementation?.CanCommand(session, cmdName) ?? false;

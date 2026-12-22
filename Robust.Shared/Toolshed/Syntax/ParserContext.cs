@@ -17,6 +17,12 @@ namespace Robust.Shared.Toolshed.Syntax;
 
 public sealed partial class ParserContext
 {
+    // Count active command parses, not tokens or sequential pipeline stages. Backtracking
+    // rewinds the input, but must never rewind the call stack's depth.
+    internal const int MaxCommandDepth = 32;
+    internal int CommandDepth;
+    internal bool CommandDepthExceeded;
+
     public readonly ToolshedManager Toolshed;
     public readonly ToolshedEnvironment Environment;
 
@@ -89,6 +95,7 @@ public sealed partial class ParserContext
 
     private ParserContext(ParserContext parserContext, int sliceSize, int? index)
     {
+        CommandDepth = parserContext.CommandDepth;
         Toolshed = parserContext.Toolshed;
         Environment = parserContext.Environment;
         DebugTools.Assert(sliceSize > 0);

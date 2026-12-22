@@ -78,6 +78,38 @@ public sealed class CommandRun
         Type? targetOutput,
         [NotNullWhen(true)] out CommandRun? expr)
     {
+        if (ctx.CommandDepth >= ParserContext.MaxCommandDepth)
+        {
+            expr = null;
+            ctx.CommandDepthExceeded = true;
+            if (ctx.GenerateCompletions)
+            {
+                // A definite empty result prevents another attempt via the argument's
+                // autocomplete fallback. Hints can be mutated, so don't share Empty.
+                ctx.Completions = new([], null);
+            }
+            else
+                ctx.Error = new CommandDepthError();
+            return false;
+        }
+
+        ctx.CommandDepth++;
+        try
+        {
+            return TryParseCore(ctx, pipedType, targetOutput, out expr);
+        }
+        finally
+        {
+            ctx.CommandDepth--;
+        }
+    }
+
+    private static bool TryParseCore(
+        ParserContext ctx,
+        Type? pipedType,
+        Type? targetOutput,
+        [NotNullWhen(true)] out CommandRun? expr)
+    {
         expr = null;
         var cmds = new List<(ParsedCommand, Vector2i)>();
         ctx.ConsumeWhitespace();
@@ -302,6 +334,12 @@ public sealed class CommandRun<TRes>
     {
         return InnerCommandRun.ToString();
     }
+}
+
+internal sealed class CommandDepthError : ConError
+{
+    public override FormattedMessage DescribeInner() =>
+        FormattedMessage.FromUnformatted("Command nesting limit exceeded.");
 }
 
 public record struct WrongCommandReturn(Type Expected, Type Got) : IConError

@@ -178,7 +178,10 @@ public sealed partial class ToolshedManager
         return true;
     }
 
-    public CompletionResult? GetCompletions(ConsoleShell shell, string command)
+    public CompletionResult? GetCompletions(ConsoleShell shell, string command) =>
+        GetCompletions(shell, command, out _);
+
+    internal CompletionResult? GetCompletions(ConsoleShell shell, string command, out bool depthExceeded)
     {
         var idx = shell.Player?.UserId ?? new NetUserId();
         if (!_contexts.TryGetValue(idx, out var ourCtx))
@@ -186,11 +189,15 @@ public sealed partial class ToolshedManager
         else if (shell.Player != null && ourCtx.Shell?.Player != shell.Player)
             ourCtx.Shell = shell;
 
-        return GetCompletions(ourCtx, command);
+        return GetCompletions(ourCtx, command, out depthExceeded);
     }
 
-    public CompletionResult? GetCompletions(IInvocationContext ctx, string command)
+    public CompletionResult? GetCompletions(IInvocationContext ctx, string command) =>
+        GetCompletions(ctx, command, out _);
+
+    private CompletionResult? GetCompletions(IInvocationContext ctx, string command, out bool depthExceeded)
     {
+        depthExceeded = false;
         ctx.ClearErrors();
         if (ctx.User != null && ctx.Session == null)
             return null;
@@ -198,6 +205,7 @@ public sealed partial class ToolshedManager
         var parser = new ParserContext(command, this, ctx);
         parser.GenerateCompletions = true;
         CommandRun.TryParse(parser, null, null, out _);
+        depthExceeded = parser.CommandDepthExceeded;
         return parser.Completions;
     }
 }

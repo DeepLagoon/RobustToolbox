@@ -25,6 +25,11 @@ namespace Robust.Server.Console
         [Dependency] private ToolshedManager _toolshed = default!;
         [Dependency] private ProfManager _prof = default!;
 
+        // Only allocate state for connections that trigger a warning. A new connection
+        // gets an immediate warning even if the same account has recently disconnected.
+        private readonly System.Runtime.CompilerServices.ConditionalWeakTable<INetChannel, Dictionary<string, long>>
+            _completionWarnings = new();
+
         public ServerConsoleHost() : base(isServer: true) { }
 
         public override event ConAnyCommandCallback? AnyCommandExecuted;
@@ -216,9 +221,18 @@ namespace Robust.Server.Console
 
         private void ProcessCommand(MsgConCmd message)
         {
-            string? text = message.Text;
+            var text = message.Text;
             var sender = message.MsgChannel;
             var session = _players.GetSessionByChannel(sender);
+
+            if (!_groupController.AllowRemoteCommand(session, text))
+                return;
+
+            if (message.OverLimit)
+            {
+                WriteError(session, $"Command exceeds the limit of {MsgConCmd.MaxCommandLength} characters.");
+                return;
+            }
 
             LogManager.GetSawmill(SawmillName).Info($"{FormatPlayerString(session)}:{text}");
 
@@ -245,34 +259,9 @@ namespace Robust.Server.Console
 
         private async void HandleConCompletions(MsgConCompletion message)
         {
-            var session = _players.GetSessionByChannel(message.MsgChannel);
-
-            var shell = new ConsoleShell(this, session, false);
-
-            var result = await CalcCompletions(shell, message.Args, message.ArgString);
-
-            if ((result == null) || message.Args.Length <= 1)
-            {
-                var shedRes = _toolshed.GetCompletions(shell, message.ArgString);
-                if (shedRes == null)
-                    goto done;
-
-                IEnumerable<CompletionOption> options = result?.Options ?? Array.Empty<CompletionOption>();
-
-                options = options.Concat(shedRes.Options);
-
-                var hints = result?.Hint ?? shedRes.Hint;
-
-                result = new CompletionResult(options.ToArray(), hints);
-            }
-
-        done:
-
-            result ??= CompletionResult.Empty;
-
             var msg = new MsgConCompletionResp
             {
-                Result = result,
+                Result = await GetRemoteCompletions(message),
                 Seq = message.Seq
             };
 
@@ -280,6 +269,49 @@ namespace Robust.Server.Console
                 return;
 
             NetManager.ServerSendMessage(msg, message.MsgChannel);
+        }
+
+        private async ValueTask<CompletionResult> GetRemoteCompletions(MsgConCompletion message)
+        {
+            if (message.OverLimit)
+            {
+                WarnCompletion(message.MsgChannel, "size_limit");
+                return CompletionResult.Empty;
+            }
+
+            var warning = _groupController.GetCompletionWarningCode(message.ArgString);
+            if (warning != null)
+                WarnCompletion(message.MsgChannel, warning);
+
+            var session = _players.GetSessionByChannel(message.MsgChannel);
+            var shell = new ConsoleShell(this, session, false);
+            var result = await CalcCompletions(shell, message.Args, message.ArgString);
+            if (result != null && message.Args.Length > 1)
+                return result;
+
+            var shedRes = _toolshed.GetCompletions(shell, message.ArgString, out var depthExceeded);
+            if (depthExceeded && warning == null)
+                WarnCompletion(message.MsgChannel, "toolshed_depth");
+
+            if (shedRes == null)
+                return result ?? CompletionResult.Empty;
+            if (result == null)
+                return shedRes;
+
+            return new CompletionResult([.. result.Options, .. shedRes.Options], result.Hint ?? shedRes.Hint);
+        }
+
+        private void WarnCompletion(INetChannel channel, string reason)
+        {
+            var lastWarnings = _completionWarnings.GetOrCreateValue(channel);
+            var now = Environment.TickCount64;
+            if (lastWarnings.TryGetValue(reason, out var last) && now - last < 5000)
+                return;
+
+            lastWarnings[reason] = now;
+            // Use the authenticated channel identity. The line can contain private text.
+            Sawmill.Warning("Suspicious autocomplete (MsgConCompletion) player={Player} UUID={UserId} reason={Reason}",
+                channel.UserName, channel.UserId.UserId, reason);
         }
 
         private async ValueTask<CompletionResult> CalcCompletionsOrEmpty(IConsoleShell shell, string[] args, string argStr)
