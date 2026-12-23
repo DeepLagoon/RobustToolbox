@@ -55,6 +55,7 @@ namespace Robust.Shared.Network
             [ViewVariables] public int CurrentMtu => _connection.CurrentMTU;
 
             public ChannelWriter<EncryptChannelItem>? EncryptionChannel;
+            public EncryptionQueueDiagnostics? EncryptionDiagnostics;
             public Task? EncryptionChannelTask;
             public long PendingEncryptionBytes;
 

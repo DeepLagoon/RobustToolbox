@@ -1261,7 +1261,7 @@ namespace Robust.Shared.Network
 
             _channels.Remove(connection);
             peer.RemoveChannel(channel);
-            channel.EncryptionChannel?.Complete();
+            CompleteEncryptionChannel(channel);
 
 #if EXCEPTION_TOLERANCE
             try

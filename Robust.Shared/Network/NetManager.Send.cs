@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Threading;
 using System.Threading.Channels;
@@ -15,6 +16,9 @@ public sealed partial class NetManager
     // For this reason, we create an "encryption channel" per player and use that to do encryption of ordered messages.
 
     private long _encryptionBytes;
+    private const long EncryptionConnectionByteLimit = 32L * 1024 * 1024;
+    private const long EncryptionServerByteLimit = 256L * 1024 * 1024;
+    private readonly ConcurrentDictionary<EncryptionQueueDiagnostics, byte> _encryptionQueues = new();
 
     internal enum StateSendBlock : byte
     {
@@ -85,8 +89,9 @@ public sealed partial class NetManager
         // We create the encryption channel even if the channel isn't encrypted.
         // This is to ensure consistency of behavior between local testing and production scenarios.
 
+        var capacity = Math.Clamp(_config.GetCVar(CVars.NetEncryptionThreadChannelSize), 1, 65536);
         var channel = Channel.CreateBounded<EncryptChannelItem>(
-            new BoundedChannelOptions(Math.Clamp(_config.GetCVar(CVars.NetEncryptionThreadChannelSize), 1, 65536))
+            new BoundedChannelOptions(capacity)
             {
                 FullMode = BoundedChannelFullMode.Wait,
                 SingleReader = true,
@@ -95,10 +100,38 @@ public sealed partial class NetManager
             });
 
         netChannel.EncryptionChannel = channel.Writer;
+        var diagnostics = IsServer ? new EncryptionQueueDiagnostics(channel.Reader, capacity) : null;
+        netChannel.EncryptionDiagnostics = diagnostics;
+        if (diagnostics != null)
+            _encryptionQueues.TryAdd(diagnostics, 0);
+
         netChannel.EncryptionChannelTask = Task.Run(async () =>
         {
-            await EncryptionThread(channel.Reader, netChannel);
+            try
+            {
+                await EncryptionThread(channel.Reader, netChannel);
+            }
+            finally
+            {
+                if (diagnostics != null)
+                    _encryptionQueues.TryRemove(diagnostics, out _);
+            }
         });
+    }
+
+    private static void CompleteEncryptionChannel(NetChannel channel)
+    {
+        if (channel.EncryptionDiagnostics is not { } diagnostics)
+        {
+            channel.EncryptionChannel?.Complete();
+            return;
+        }
+
+        lock (diagnostics)
+        {
+            diagnostics.Closed = true;
+            channel.EncryptionChannel!.Complete();
+        }
     }
 
     private async Task EncryptionThread(ChannelReader<EncryptChannelItem> itemChannel, NetChannel netChannel)
@@ -125,7 +158,18 @@ public sealed partial class NetManager
             }
             finally
             {
-                ReleaseEncryptionBudget(netChannel, item.Capacity);
+                if (netChannel.EncryptionDiagnostics is { } diagnostics)
+                {
+                    lock (diagnostics)
+                    {
+                        diagnostics.Remove(item.DiagnosticType!, item.Capacity);
+                        ReleaseEncryptionBudget(netChannel, item.Capacity);
+                    }
+                }
+                else
+                {
+                    ReleaseEncryptionBudget(netChannel, item.Capacity);
+                }
             }
         }
     }
@@ -165,15 +209,75 @@ public sealed partial class NetManager
             return;
         }
 
+        EncryptionRejection rejection = default;
+        EncryptionQueueSnapshot? snapshot = null;
+        if (channel.EncryptionDiagnostics is { } diagnostics)
+        {
+            item.DiagnosticType = message is MsgEntity { SystemMessage: { } ev }
+                ? ev.GetType()
+                : message.GetType();
+
+            lock (diagnostics)
+            {
+                if (TryQueueEncryption(channel, writer, item, out rejection))
+                {
+                    diagnostics.Add(item.DiagnosticType, item.Capacity);
+                    return;
+                }
+
+                if (item.Reliable || diagnostics.ShouldLogUnreliableRejection())
+                    snapshot = diagnostics.Snapshot();
+            }
+        }
+        else if (TryQueueEncryption(channel, writer, item, out _))
+        {
+            return;
+        }
+
+        var payloadBytes = packet.LengthBytes;
+        channel.Connection.Peer.RecycleUnsentMessage(packet);
+        try
+        {
+            if (snapshot is { } queue)
+                LogEncryptionRejection(channel, message.GetType(), item, payloadBytes, rejection, queue);
+        }
+        finally
+        {
+            if (item.Reliable)
+                channel.Disconnect("Reliable game data queue is full. Please reconnect.");
+        }
+    }
+
+    private bool TryQueueEncryption(
+        NetChannel channel,
+        ChannelWriter<EncryptChannelItem> writer,
+        EncryptChannelItem item,
+        out EncryptionRejection rejection)
+    {
         var local = Interlocked.Add(ref channel.PendingEncryptionBytes, item.Capacity);
         var total = Interlocked.Add(ref _encryptionBytes, item.Capacity);
-        if (local <= 32L * 1024 * 1024 && total <= 256L * 1024 * 1024 && writer.TryWrite(item))
-            return;
+        var limit = EncryptionQueueLimit.None;
+        if (local > EncryptionConnectionByteLimit)
+            limit |= EncryptionQueueLimit.ConnectionBytes;
+        if (total > EncryptionServerByteLimit)
+            limit |= EncryptionQueueLimit.ServerBytes;
 
+        if (limit == EncryptionQueueLimit.None)
+        {
+            if (writer.TryWrite(item))
+            {
+                rejection = default;
+                return true;
+            }
+
+            limit = channel.EncryptionDiagnostics?.Closed == true
+                ? EncryptionQueueLimit.Closed
+                : EncryptionQueueLimit.MessageSlots;
+        }
+
+        rejection = new EncryptionRejection(limit, local, total);
         ReleaseEncryptionBudget(channel, item.Capacity);
-        channel.Connection.Peer.RecycleUnsentMessage(packet);
-        if (item.Reliable)
-            channel.Disconnect("Reliable game data queue is full. Please reconnect.");
+        return false;
     }
 
     private void ReleaseEncryptionBudget(NetChannel channel, int capacity)
@@ -218,6 +322,7 @@ public sealed partial class NetManager
         public required NetDeliveryMethod Method;
         public required int SequenceChannel;
         public required int Capacity;
+        public Type? DiagnosticType;
         public readonly bool Reliable => Method >= NetDeliveryMethod.ReliableUnordered;
     }
 }
