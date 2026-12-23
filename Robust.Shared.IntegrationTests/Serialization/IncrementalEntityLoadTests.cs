@@ -30,6 +30,39 @@ namespace Robust.UnitTesting.Shared.Serialization;
 [TestFixture]
 public sealed class IncrementalEntityLoadTests
 {
+    [TestCase(false)]
+    [TestCase(true)]
+    public void MapInitReachesNewDescendantsOfInitializedEntities(bool incremental)
+    {
+        var entities = Simulation().Resolve<IEntityManager>();
+        var maps = entities.System<SharedMapSystem>();
+        var map = maps.CreateMap(out var id, runMapInit: false);
+        var grid = maps.CreateGridEntity(id).Owner;
+        var parent = entities.SpawnEntity(null, new EntityCoordinates(grid, 0, 0));
+        // A saved grid and its contents can already have received MapInit before editing.
+        foreach (var uid in new[] { grid, parent })
+            entities.RunMapInit(uid, entities.GetComponent<MetaDataComponent>(uid));
+
+        var child = entities.SpawnEntity(null, new EntityCoordinates(parent, 0, 0));
+        var meta = entities.GetComponent<MetaDataComponent>(child);
+        Assert.That(meta.EntityLifeStage, Is.EqualTo(EntityLifeStage.Initialized));
+
+        if (incremental)
+        {
+            var steps = maps.InitializeMapSteps(map).ToArray();
+            Assert.That(steps, Is.EqualTo(new[] { map, grid, parent, child }),
+                "Restored entities must also give the incremental loader a chance to yield.");
+            Assert.That(meta.EntityPaused, Is.True);
+        }
+        else
+        {
+            maps.InitializeMap(id);
+            Assert.That(meta.EntityPaused, Is.False);
+        }
+
+        Assert.That(meta.EntityLifeStage, Is.EqualTo(EntityLifeStage.MapInitialized));
+    }
+
     [Test]
     public void GridLoadDoesNotAllocateProcessWideSerializerTables()
     {

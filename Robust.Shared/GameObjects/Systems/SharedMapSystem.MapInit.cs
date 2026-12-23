@@ -61,7 +61,7 @@ public abstract partial class SharedMapSystem
         foreach (var _ in MapInitSteps(entity, false)) { }
     }
 
-    /// <summary>Map-init a private paused staging map one complete entity callback at a time.</summary>
+    /// <summary>Map-init a private paused staging map, yielding after each visited entity.</summary>
     public IEnumerable<EntityUid> InitializeMapSteps(EntityUid map)
     {
         if (!_mapQuery.TryComp(map, out var component) || component.MapInitialized || !IsPaused(map))
@@ -79,10 +79,16 @@ public abstract partial class SharedMapSystem
             if(!_metaQuery.TryComp(uid, out var meta))
                 continue;
 
-            if (meta.EntityLifeStage == EntityLifeStage.MapInitialized)
-                continue;
-
+            // A saved grid can have newly placed children awaiting their first MapInit.
+            // Snapshot children before callbacks can move them or spawn more entities.
             toInitialize.AddRange(Transform(uid)._children);
+            if (meta.EntityLifeStage == EntityLifeStage.MapInitialized)
+            {
+                // Keep traversal of large restored subtrees within the incremental loader's budget.
+                yield return uid;
+                continue;
+            }
+
             // Startup and map-init can happen on different ticks in the opt-in loader.
             // Bring already initialized paused clocks forward before map-init sets fresh ones.
             if (normalizePause && meta.EntityPaused)
