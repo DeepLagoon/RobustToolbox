@@ -349,6 +349,38 @@ namespace Robust.UnitTesting.Shared.GameObjects
             Assert.That(list[0], Is.EqualTo(component));
         }
 
+        [Test]
+        public void DenseComponentLookupsRejectMissingSlotsAndReleasedBuckets()
+        {
+            var (sim, coords) = SimulationFactory();
+            var entities = sim.Resolve<IEntityManager>();
+            var query = entities.GetEntityQuery<TransformComponent>();
+            var survivor = entities.SpawnAttachedTo(null, coords);
+            var expected = entities.GetComponent<TransformComponent>(survivor);
+
+            void AssertMissing(EntityUid uid)
+            {
+                Assert.That(entities.TryGetComponent<TransformComponent>(uid, out _), Is.False);
+                Assert.That(query.TryGetComponent(uid, out _), Is.False);
+                Assert.Throws<KeyNotFoundException>(() => entities.GetComponent<TransformComponent>(uid));
+                Assert.Throws<KeyNotFoundException>(() => query.GetComponent(uid));
+                Assert.Throws<KeyNotFoundException>(() => query.Get(uid));
+            }
+
+            // Cross a 256-entry boundary, then empty the last bucket while keeping
+            // the first bucket and the cached query alive.
+            var group = Enumerable.Range(0, 257).Select(_ => entities.SpawnAttachedTo(null, coords)).ToArray();
+            foreach (var uid in group)
+                entities.DeleteEntity(uid);
+
+            AssertMissing(group[0]);
+            AssertMissing(group[^1]);
+            AssertMissing(new EntityUid(int.MaxValue));
+            Assert.That(entities.GetComponent<TransformComponent>(survivor), Is.SameAs(expected));
+            Assert.That(query.GetComponent(survivor), Is.SameAs(expected));
+            Assert.That(query.Get(survivor).Comp, Is.SameAs(expected));
+        }
+
         private static (ISimulation, EntityCoordinates) SimulationFactory()
         {
             var sim = RobustServerSimulation
