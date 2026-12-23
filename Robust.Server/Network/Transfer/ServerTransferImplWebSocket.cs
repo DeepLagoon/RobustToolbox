@@ -14,8 +14,13 @@ using Robust.Shared.Utility;
 
 namespace Robust.Server.Network.Transfer;
 
+[CVarDefs]
 internal sealed class ServerTransferImplWebSocket : TransferImplWebSocket
 {
+    public static readonly CVarDef<string> RelayAddress = CVarDef.Create(
+        "transfer.relay_address", "", CVar.SERVERONLY,
+        "Canonical IP of the trusted UDP relay serving the same HTTPS transfer path and port. Empty disables routing.");
+
     private readonly IConfigurationManager _cfg;
     private readonly INetManager _netManager;
     private readonly SemaphoreSlim _apiLock = new(1, 1);
@@ -37,13 +42,22 @@ internal sealed class ServerTransferImplWebSocket : TransferImplWebSocket
         _netManager = netManager;
     }
 
-    public override Task ServerInit()
+    internal static string GetTransferUrl(string endpoint, string relayAddress, IPAddress peer)
     {
-        Key = RandomNumberGenerator.GetBytes(RandomKeyBytes);
-
         var uriBuilder = new UriBuilder(string.Concat(
-            _cfg.GetCVar(CVars.TransferHttpEndpoint).TrimEnd("/"),
+            endpoint.TrimEnd("/"),
             ServerTransferManager.TransferApiUrl));
+
+        // Only the server-observed UDP peer selects the relay. Never redirect a
+        // transfer key using a client-provided hostname or a forwarded header.
+        if (peer.IsIPv4MappedToIPv6)
+            peer = peer.MapToIPv4();
+
+        if (uriBuilder.Scheme == "https" && relayAddress.Length != 0 &&
+            peer.ToString().Equals(relayAddress, StringComparison.OrdinalIgnoreCase))
+        {
+            uriBuilder.Host = relayAddress;
+        }
 
         uriBuilder.Scheme = uriBuilder.Scheme switch
         {
@@ -52,7 +66,17 @@ internal sealed class ServerTransferImplWebSocket : TransferImplWebSocket
             _ => throw new InvalidOperationException($"Invalid API endpoint scheme: {uriBuilder.Scheme}")
         };
 
-        var url = uriBuilder.ToString();
+        return uriBuilder.ToString();
+    }
+
+    public override Task ServerInit()
+    {
+        Key = RandomNumberGenerator.GetBytes(RandomKeyBytes);
+
+        var url = GetTransferUrl(
+            _cfg.GetCVar(CVars.TransferHttpEndpoint),
+            _cfg.GetCVar(RelayAddress),
+            Channel.RemoteEndPoint.Address);
 
         Sawmill.Verbose($"Transfer API URL is '{url}'");
 
