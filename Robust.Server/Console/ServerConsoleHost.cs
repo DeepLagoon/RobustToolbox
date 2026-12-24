@@ -293,7 +293,20 @@ namespace Robust.Server.Console
             if (result != null && message.Args.Length > 1)
                 return result;
 
-            var shedRes = _toolshed.GetCompletions(shell, message.ArgString, out var depthExceeded);
+            CompletionResult? shedRes;
+            bool depthExceeded;
+            try
+            {
+                shedRes = _toolshed.GetCompletions(shell, message.ArgString, out depthExceeded);
+            }
+            catch (Exception e)
+            {
+                // Keep private command text out of logs, including parser exception messages.
+                Sawmill.Error("Toolshed completion failed for {Player} ({ErrorType})",
+                    FormatPlayerString(session), e.GetType().Name);
+                return result ?? CompletionResult.Empty;
+            }
+
             if (depthExceeded && warning == null)
                 WarnCompletion(message.MsgChannel, "toolshed_depth");
 
