@@ -238,7 +238,7 @@ internal sealed partial class PvsSystem
                 start = _measurePvs ? Stopwatch.GetTimestamp() : 0;
                 // Publish only a complete payload. A throwing writer must not hand a
                 // partially serialized stream to the asynchronous send job.
-                var stream = RobustMemoryManager.GetMemoryStream();
+                var stream = data.RentPayload();
                 try
                 {
                     // Coalesce the codec's varint/field writes into worker-local blocks.

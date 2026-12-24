@@ -137,6 +137,37 @@ namespace Robust.Shared.IntegrationTests.Configuration
             Assert.That(mgr.GetCVar<int>("foo.bar"), Is.EqualTo(7));
         }
 
+        [TestCase(true, false)]
+        [TestCase(true, true)]
+        [TestCase(false, false)]
+        public void TransferAndPhysicsDefaultsAreServerOnlyAndOverridable(bool server, bool explicitlyDisabled)
+        {
+            var cfg = (ConfigurationManager) MakeCfg();
+            cfg.Initialize(server);
+            cfg.LoadCVarsFromType(typeof(CVars));
+            CVarDef<bool>[] flags = [CVars.NetSendBackpressure, CVars.NetUnreliableFragmentPacing, CVars.PrepareFixtureMoves];
+            if (explicitlyDisabled)
+            {
+                cfg.SetCVar(CVars.NetReceiveBufferSize, 262144);
+                foreach (var flag in flags)
+                    cfg.SetCVar(flag, false);
+            }
+
+            if (server)
+                CVarDefaultOverrides.OverrideServer(cfg);
+            else
+                CVarDefaultOverrides.OverrideClient(cfg);
+
+            Assert.That(cfg.GetCVar(CVars.NetReceiveBufferSize),
+                Is.EqualTo(explicitlyDisabled ? 262144 : server ? 4194304 : 131071));
+            foreach (var flag in flags)
+            {
+                Assert.That(cfg.IsCVarRegistered(flag.Name), Is.EqualTo(server));
+                if (server)
+                    Assert.That(cfg.GetCVar(flag), Is.EqualTo(!explicitlyDisabled));
+            }
+        }
+
         private IConfigurationManager MakeCfg()
         {
             var collection = new DependencyCollection();

@@ -40,6 +40,56 @@ public sealed class GridMotionSubstepTests(bool reuseCandidates)
         });
     }
 
+    [Test, Explicit("Run in Release without concurrent benchmarks.")]
+    public void DenseCarrierScopeProfile()
+    {
+        var sim = NewSimulation().InitializeInstance();
+        var e = sim.Resolve<IEntityManager>();
+        var physics = e.System<SharedPhysicsSystem>();
+        var maps = e.System<SharedMapSystem>();
+        var fixtures = e.System<FixtureSystem>();
+        var map = sim.CreateMap();
+        var grid = maps.CreateGridEntity(map.MapId);
+        var tiles = new List<(Vector2i, Tile)>();
+        for (var i = 0; i < 4800; i++)
+            tiles.Add((new Vector2i(i % 80, i / 80), new Tile(1)));
+        maps.SetTiles(grid, tiles);
+        physics.SetBodyType(grid, BodyType.Dynamic);
+        physics.SetLinearVelocity(grid, new Vector2(0, 24));
+        var expected = new HashSet<EntityUid> { grid.Owner };
+        for (var i = 0; i < 4800; i++)
+        {
+            var uid = e.SpawnEntity(null, new EntityCoordinates(grid, new Vector2(i % 80 + .5f, i / 80 + .5f)));
+            var body = e.AddComponent<PhysicsComponent>(uid);
+            fixtures.CreateFixture(uid, "fixture", new Fixture(new PhysShapeCircle(.1f), 1, 1, false), body: body);
+            physics.SetCanCollide(uid, true, body: body);
+            expected.Add(uid);
+        }
+
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var type = typeof(SharedPhysicsSystem);
+        var seeds = (HashSet<EntityUid>) type.GetField("_fastCollisionSeeds", flags)!.GetValue(physics)!;
+        var scope = (HashSet<EntityUid>) type.GetField("_localStepBodies", flags)!.GetValue(physics)!;
+        var build = type.GetMethod("BuildLocalStepScope", flags)!.CreateDelegate<Action<float>>(physics);
+        seeds.Add(grid.Owner);
+        var samples = new double[240];
+        for (var i = 0; i < 100; i++)
+            build(1f / 30);
+        Assert.That(scope.SetEquals(expected), Is.True, $"members={scope.Count} grid={scope.Contains(grid.Owner)}");
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < samples.Length; i++)
+        {
+            var start = System.Diagnostics.Stopwatch.GetTimestamp();
+            build(1f / 30);
+            samples[i] = System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        }
+
+        var bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.That(scope.SetEquals(expected), Is.True);
+        Array.Sort(samples);
+        TestContext.Out.WriteLine($"DENSE_SCOPE bodies={scope.Count} median={samples[120]:F4} p95={samples[228]:F4} bytes={bytes}");
+    }
+
     [Test, Explicit("Manual Release sweep profile at long-round grid counts.")]
     public void LongRoundGridSweepProfile()
     {

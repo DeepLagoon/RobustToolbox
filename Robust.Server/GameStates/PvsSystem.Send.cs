@@ -44,9 +44,18 @@ internal sealed partial class PvsSystem
         try
         {
             SendSessionStateCore(data, ctx, sendTick);
+            // Only NetManager synchronously copies the bytes into an outgoing message.
+            // Other transports can keep the message and must never see a reused stream.
+            if (_netMan is NetManager && data.StateStream is { } sent)
+            {
+                data.StateStream = null;
+                data.ReturnPayload(sent);
+            }
         }
         finally
         {
+            data.StateStream?.Dispose();
+            data.StateStream = null;
             if (data.Timing.Measured)
                 data.Timing.Send = Stopwatch.GetTimestamp() - start;
         }
@@ -54,9 +63,7 @@ internal sealed partial class PvsSystem
 
     private void SendSessionStateCore(PvsSession data, ZStdCompressionContext ctx, GameTick sendTick)
     {
-        // Ensure it gets disposed if any exceptions happen.
-        using var stateStream = data.StateStream;
-        data.StateStream = null;
+        var stateStream = data.StateStream;
 
         // Snapshot pacing can intentionally skip serialization for this tick.
         if (stateStream == null && data.Session.Channel is not DummyChannel)

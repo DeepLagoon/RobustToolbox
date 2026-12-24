@@ -809,9 +809,7 @@ internal interface IPrototypeManagerInternal : IPrototypeManager
 {
     event Action<DataNodeDocument>? LoadedData;
 
-    void ReloadPrototypesOrThrow(
-        Dictionary<Type, HashSet<string>> modified,
-        Dictionary<Type, HashSet<string>>? removed = null);
+    void LoadUpload(string data, bool validate);
 }
 
 /// <summary>

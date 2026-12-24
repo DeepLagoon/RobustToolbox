@@ -390,7 +390,16 @@ public abstract partial class SharedPhysicsSystem
             if (!XformQuery.TryComp(child, out var xform))
                 continue;
 
-            AddStepBody(scope, child, carried: true, xform: xform);
+            // The carrier itself is already queued. A static fixture directly on that grid
+            // with no contacts or joints contributes membership but no further connections.
+            // Still traverse its transform children below, including non-physics intermediates.
+            if (PhysicsQuery.TryComp(child, out var body) && body.CanCollide &&
+                (scope == _localStepBodies || !_localStepBodies.Contains(child)) && scope.Add(child))
+            {
+                if (body.BodyType != BodyType.Static || xform.ParentUid != uid || xform.GridUid != uid ||
+                    body.ContactCount != 0 || JointQuery.HasComp(child) || RelayTargetQuery.HasComp(child))
+                    _localStepQueue.Add((child, body, xform));
+            }
             // Only branching nodes can repeat a subtree traversal. Leaves are already
             // deduplicated by AddStepBody and have no descendant work to remember.
             if (xform.ChildCount == 0 || !_localStepHierarchy.Add(child))

@@ -22,6 +22,17 @@ namespace Robust.UnitTesting.Server.GameStates;
 [TestFixture, NonParallelizable]
 public sealed class PvsGridBudgetTest : RobustIntegrationTest
 {
+    [TestCase(1)]
+    [TestCase(16)]
+    [TestCase(128)]
+    public void ContinuationEstimateMatchesMaterializedTiles(int size)
+    {
+        var fixtures = new HashSet<string> { "section-42", "обломок" };
+        var datum = ChunkDatum.CreateModified(new Tile[size * size], fixtures, default);
+        Assert.That(PvsSystem.GridChunkBytes((long) size * size, fixtures), Is.EqualTo(PvsSystem.GridChunkBytes(datum)));
+        Assert.That(PvsSystem.GridChunkBytes(0, null), Is.EqualTo(PvsSystem.GridChunkBytes(ChunkDatum.Empty)));
+    }
+
     [TestCase(3u, 12)]
     [TestCase(8u, 4)]
     public void HeavyStartupCountsConfirmedPagesAndRespectsServerLimit(uint delay, int tailMiB)

@@ -22,6 +22,12 @@ internal static class CVarDefaultOverrides
     {
         OverrideShared(cfg);
 
+        // These are server defaults. Explicit configuration and command-line values win.
+        cfg.OverrideDefault(CVars.NetReceiveBufferSize, 4 * 1024 * 1024);
+        cfg.OverrideDefault(CVars.NetSendBackpressure, true);
+        cfg.OverrideDefault(CVars.NetUnreliableFragmentPacing, true);
+        cfg.OverrideDefault(CVars.PrepareFixtureMoves, true);
+
 #if TOOLS
         // Set auth to optional in case you're doing any funny development shenanigans.
         cfg.OverrideDefault(CVars.AuthMode, (int) AuthMode.Optional);

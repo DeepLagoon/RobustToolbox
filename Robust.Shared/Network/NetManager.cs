@@ -41,6 +41,16 @@ namespace Robust.Shared.Network
     /// </summary>
     public sealed partial class NetManager : IClientNetManager, IServerNetManager, IPostInjectInit
     {
+        // Server diagnostics only. Never pass the packet, message object, text or remote address.
+        internal interface IInboundObserver
+        {
+            long Begin(Guid user, Type type, int bytes);
+            void End(long ticket, byte result);
+            void Alert(Guid user, string reason);
+        }
+
+        internal IInboundObserver? InboundObserver { get; set; }
+
         internal const int SharedKeyLength = CryptoAeadXChaCha20Poly1305Ietf.KeyBytes; // 32 bytes
 
         private static readonly Counter SentPacketsMetrics = Metrics.CreateCounter(
@@ -1245,6 +1255,10 @@ namespace Robust.Shared.Network
                 return;
             }
 
+            // The final handshake continuation can run after a disconnect was processed.
+            if (!channel.IsConnected || !_channels.TryGetValue(sender, out var current) || current != channel)
+                return;
+
             _logger.Info("{ConnectionEndpoint}: Connected", channel.RemoteEndPoint);
 
             OnConnected(channel);
@@ -1348,6 +1362,7 @@ namespace Robust.Shared.Network
             // Attempt to decrypt the message, only logging if we fail to decrypt and we actually have encryption.
             if ((!channel.Encryption?.TryDecrypt(msg)) ?? false)
             {
+                InboundObserver?.Alert(channel.UserId.UserId, "decrypt_failed");
                 if (_logPacketIssues)
                     _logger.Debug($"{msg.SenderConnection.RemoteEndPoint}: Got a packet that fails to decrypt.");
 
@@ -1362,6 +1377,7 @@ namespace Robust.Shared.Network
 
             if (entry == null)
             {
+                InboundObserver?.Alert(channel.UserId.UserId, "invalid_message_id");
                 if (_logPacketIssues)
                     _logger.Warning($"{msg.SenderConnection.RemoteEndPoint}: Got net message with invalid ID {id}.");
 
@@ -1373,6 +1389,7 @@ namespace Robust.Shared.Network
 
             if (!channel.IsHandshakeComplete && !entry.IsHandshake)
             {
+                InboundObserver?.Alert(channel.UserId.UserId, "premature_message");
                 if (_logPacketIssues)
                     _logger.Warning($"{msg.SenderConnection.RemoteEndPoint}: Got non-handshake message {entry.Type.Name} before handshake completion.");
 
@@ -1381,6 +1398,8 @@ namespace Robust.Shared.Network
             }
 
             var type = entry.Type;
+            var observer = InboundObserver;
+            var ticket = observer?.Begin(channel.UserId.UserId, type, msg.LengthBytes) ?? 0;
 
             var instance = (NetMessage) Activator.CreateInstance(type)!;
             instance.MsgChannel = channel;
@@ -1394,6 +1413,8 @@ namespace Robust.Shared.Network
             }
             catch (InvalidCastException ice)
             {
+                if (ticket != 0)
+                    observer!.End(ticket, 2);
                 if (_logPacketIssues)
                     _logger.Error($"{msg.SenderConnection.RemoteEndPoint}: Wrong deserialization of {type.Name} packet:\n{ice}");
                 channel.Disconnect("Failed to deserialize packet.", false);
@@ -1401,6 +1422,8 @@ namespace Robust.Shared.Network
             }
             catch (Exception e) // yes, we want to catch ALL exeptions for security
             {
+                if (ticket != 0)
+                    observer!.End(ticket, 2);
                 if (_logPacketIssues)
                     _logger.Error($"{msg.SenderConnection.RemoteEndPoint}: Failed to deserialize {type.Name} packet:\n{e}");
                 channel.Disconnect("Failed to deserialize packet.", false);
@@ -1413,9 +1436,13 @@ namespace Robust.Shared.Network
             try
             {
                 entry.Callback!.Invoke(instance);
+                if (ticket != 0)
+                    observer!.End(ticket, 1);
             }
             catch (Exception e)
             {
+                if (ticket != 0)
+                    observer!.End(ticket, 3);
                 _logger.Error($"{msg.SenderConnection.RemoteEndPoint}: exception in message handler for {type.Name}:\n{e}");
             }
 

@@ -91,11 +91,16 @@ public sealed partial class NetworkResourceManager : SharedNetworkResourceManage
         Sawmill.Verbose("Ingesting file uploads from {Session}", session);
 
         List<(ResPath Relative, byte[] Data)> ingested;
-        await using (var stream = transfer.DataStream)
+        try
         {
-            // Buffered transfers can complete synchronously. Keep YAML scanning
-            // off the simulation thread even for fully buffered legacy maps.
+            await using var stream = transfer.DataStream;
+            // Keep YAML scanning off the simulation thread even for buffered maps.
             ingested = await Task.Run(() => IngestFileStream(stream));
+        }
+        catch (Exception e)
+        {
+            Sawmill.Warning($"Resource upload interrupted for {transfer.Channel.UserId}: {e.Message}");
+            return;
         }
 
         Sawmill.Verbose("Ingesting file uploads complete, distributing...");
@@ -106,7 +111,11 @@ public sealed partial class NetworkResourceManager : SharedNetworkResourceManage
         if (clientFiles.Count != 0)
         {
             foreach (var channel in _serverNetManager.Channels)
-                SendToPlayer(channel, clientFiles);
+            {
+                // Joining players receive the full snapshot from SendToNewUser after handshake.
+                if (channel.IsConnected && channel.IsHandshakeComplete)
+                    SendToPlayer(channel, clientFiles);
+            }
         }
 
 #pragma warning disable CS0618 // Type or member is obsolete
@@ -146,6 +155,27 @@ public sealed partial class NetworkResourceManager : SharedNetworkResourceManage
     }
 
     private async void SendToPlayer(INetChannel channel, List<(ResPath Relative, byte[] Data)> files, int ack = 0)
+    {
+        try
+        {
+            await SendFiles(channel, files, ack);
+        }
+        catch (Exception e)
+        {
+            if (!channel.IsConnected)
+            {
+                Sawmill.Debug($"Resource transfer cancelled for {channel.UserId}");
+                return;
+            }
+
+            Sawmill.Warning($"Resource transfer failed for {channel.UserId} (ack={ack}): {e.Message}");
+            // An initial transfer that failed can never be acknowledged.
+            if (ack == AckInitial)
+                channel.Disconnect("Не удалось передать ресурсы. Повторите вход на сервер.");
+        }
+    }
+
+    private async Task SendFiles(INetChannel channel, List<(ResPath Relative, byte[] Data)> files, int ack)
     {
         await using var stream = TransferManager.StartTransfer(channel,
             new TransferStartInfo

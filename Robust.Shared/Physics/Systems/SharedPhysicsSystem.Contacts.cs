@@ -262,7 +262,7 @@ public abstract partial class SharedPhysicsSystem
         Fixture fixtureA, int indexA,
         Fixture fixtureB, int indexB,
         PhysicsComponent bodyA, PhysicsComponent bodyB,
-        ContactFlags flags = ContactFlags.None)
+        ContactFlags flags = ContactFlags.None, FixtureProxy? proxyA = null, FixtureProxy? proxyB = null)
     {
         // Broadphase has already done the faster check for collision mask / layers
         // so no point duplicating
@@ -273,8 +273,8 @@ public abstract partial class SharedPhysicsSystem
         // The broadphase buffers proxy pairs before registering contacts. Several child proxies, or
         // callbacks while processing an earlier pair, can therefore produce an already registered pair.
         if (fixtureA.Contacts.ContainsKey(fixtureB) || fixtureB.Contacts.ContainsKey(fixtureA) ||
-            !IsCurrentContactFixture(entA, fixtureAId, fixtureA, indexA) ||
-            !IsCurrentContactFixture(entB, fixtureBId, fixtureB, indexB) ||
+            !IsCurrentContactFixture(entA, fixtureAId, fixtureA, indexA, proxyA) ||
+            !IsCurrentContactFixture(entB, fixtureBId, fixtureB, indexB, proxyB) ||
             xformA.MapUid == null || xformA.MapUid != xformB.MapUid || entA.Owner == entB.Owner)
             return;
 
@@ -285,8 +285,8 @@ public abstract partial class SharedPhysicsSystem
         // PreventCollideEvent can create this contact, remove a fixture, or move a body to another map.
         // Revalidate before taking a pooled contact or linking anything into the world/body lists.
         if (fixtureA.Contacts.ContainsKey(fixtureB) || fixtureB.Contacts.ContainsKey(fixtureA) ||
-            !IsCurrentContactFixture(entA, fixtureAId, fixtureA, indexA) ||
-            !IsCurrentContactFixture(entB, fixtureBId, fixtureB, indexB) ||
+            !IsCurrentContactFixture(entA, fixtureAId, fixtureA, indexA, proxyA) ||
+            !IsCurrentContactFixture(entB, fixtureBId, fixtureB, indexB, proxyB) ||
             xformA.MapUid == null || xformA.MapUid != xformB.MapUid)
             return;
 
@@ -325,10 +325,13 @@ public abstract partial class SharedPhysicsSystem
     }
 
     private bool IsCurrentContactFixture(Entity<PhysicsComponent, TransformComponent> ent,
-        string fixtureId, Fixture fixture, int childIndex)
+        string fixtureId, Fixture fixture, int childIndex, FixtureProxy? proxy)
     {
         return !ent.Comp1.Deleted && ent.Comp1.CanCollide && !ent.Comp2.Deleted &&
                childIndex >= 0 && childIndex < fixture.Shape.ChildCount &&
+               // Grid contacts use shapes directly. Buffered pairs must still own the exact proxies
+               // from the query, even if a callback rebuilt them on the same fixture.
+               (proxy == null || childIndex < fixture.ProxyCount && ReferenceEquals(fixture.Proxies[childIndex], proxy)) &&
                _fixturesQuery.TryComp(ent.Owner, out var fixtures) &&
                fixtures.Fixtures.TryGetValue(fixtureId, out var current) && ReferenceEquals(current, fixture);
     }
@@ -343,7 +346,7 @@ public abstract partial class SharedPhysicsSystem
             fixtureAId, fixtureBId,
             proxyA.Fixture, proxyA.ChildIndex,
             proxyB.Fixture, proxyB.ChildIndex,
-            proxyA.Body, proxyB.Body, flags: flags);
+            proxyA.Body, proxyB.Body, flags, proxyA, proxyB);
     }
 
     internal static bool ShouldCollide(Fixture fixtureA, Fixture fixtureB)
@@ -750,8 +753,18 @@ public abstract partial class SharedPhysicsSystem
                     continue;
                 }
 
+                // A fixture may have been detached from its broadphase since the last pass.
+                // Its contacts must end normally, including EndCollide events and world list cleanup.
+                if (fixtureA.ProxyCount == 0 || fixtureB.ProxyCount == 0)
+                {
+                    callbacksRan = true;
+                    broadphasePoses.Clear();
+                    DestroyContact(contact);
+                    continue;
+                }
+
                 var proxiesA = fixtureA.Proxies;
-                if (indexA >= proxiesA.Length)
+                if ((uint) indexA >= proxiesA.Length)
                 {
                     Log.Error($"Found invalid contact index of {indexA} on {contact.FixtureAId} / {ToPrettyString(uidA)}, expected {proxiesA.Length}");
                     callbacksRan = true;
@@ -761,7 +774,7 @@ public abstract partial class SharedPhysicsSystem
                 }
 
                 var proxiesB = fixtureB.Proxies;
-                if (indexB >= proxiesB.Length)
+                if ((uint) indexB >= proxiesB.Length)
                 {
                     Log.Error($"Found invalid contact index of {indexB} on {contact.FixtureBId} / {ToPrettyString(uidB)}, expected {proxiesB.Length}");
                     callbacksRan = true;

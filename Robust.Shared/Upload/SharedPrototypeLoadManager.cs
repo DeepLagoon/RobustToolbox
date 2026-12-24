@@ -41,50 +41,32 @@ public abstract partial class SharedPrototypeLoadManager : IGamePrototypeLoadMan
         TryLoadPrototypeData(message.PrototypeData);
     }
 
-    protected bool TryLoadPrototypeData(string data)
+    protected bool TryLoadPrototypeData(string data) => TryLoadPrototypeData(data, out _);
+
+    private protected bool TryLoadPrototypeData(string data, out string error)
     {
         try
         {
-            LoadPrototypeData(data);
+            _prototypeManager.LoadUpload(data, _cfg.GetCVar(CVars.ResValidatePrototypeUpload));
         }
         catch (Exception e)
         {
-            _sawmill.Error($"Failed to load prototype data. Dropping upload.\n{e}");
-            // LoadString can leave partial prototype data behind before failing.
-            TryReloadLoadedPrototypeData();
+            var reason = e.GetBaseException().Message;
+            if (e.InnerException != null)
+                reason = $"{e.Message}: {reason}";
+            error = reason[..Math.Min(reason.Length, 512)].ReplaceLineEndings(" ");
+            _sawmill.Warning($"Rejected prototype upload: {error}");
             return false;
         }
+
+        error = string.Empty;
+        _localizationManager.ReloadLocalizations();
 
         // Add to replay recording after we have loaded the file, in case it contains bad yaml that throws exceptions.
         LoadedPrototypes.Add(data);
         _replay.RecordReplayMessage(new ReplayPrototypeUploadMsg { PrototypeData = data });
         _sawmill.Info("Loaded adminbus prototype data.");
         return true;
-    }
-
-    private void LoadPrototypeData(string data)
-    {
-        var changed = new Dictionary<Type, HashSet<string>>();
-        _prototypeManager.LoadString(data, true, changed);
-        if (_cfg.GetCVar(CVars.ResValidatePrototypeUpload))
-            _prototypeManager.ReloadPrototypesOrThrow(changed);
-        else
-            _prototypeManager.ReloadPrototypes(changed);
-        _localizationManager.ReloadLocalizations();
-    }
-
-    private void TryReloadLoadedPrototypeData()
-    {
-        try
-        {
-            _prototypeManager.Reset();
-            if (LoadedPrototypes.Count != 0)
-                LoadPrototypeData(string.Join("\n\n", LoadedPrototypes));
-        }
-        catch (Exception e)
-        {
-            _sawmill.Error($"Failed to reload accepted prototype data.\n{e}");
-        }
     }
 
     private void OnStartReplayRecording(MappingDataNode metadata, List<object> events)

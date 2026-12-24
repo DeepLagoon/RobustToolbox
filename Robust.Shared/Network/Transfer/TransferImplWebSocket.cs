@@ -20,7 +20,7 @@ internal abstract class TransferImplWebSocket : BaseTransferImpl
 
     internal const int RandomKeyBytes = 32;
 
-    private readonly byte[] _headerBuffer = ArrayPool<byte>.Shared.Rent(MaxHeaderSize);
+    private readonly Lock _receiveLock = new();
 
     private readonly CancellationTokenSource _readCancel = new();
 
@@ -47,16 +47,28 @@ internal abstract class TransferImplWebSocket : BaseTransferImpl
     {
         DebugTools.Assert(WebSocket != null);
 
+        var cancel = _readCancel.Token;
+        var headerBuffer = ArrayPool<byte>.Shared.Rent(MaxHeaderSize);
         try
         {
-            var cancel = _readCancel.Token;
             while (!cancel.IsCancellationRequested)
             {
                 var receiveResult = await WebSocket
-                    .ReceiveAsync(_headerBuffer.AsMemory(), cancel)
+                    .ReceiveAsync(headerBuffer.AsMemory(), cancel)
                     .ConfigureAwait(false);
 
                 BaseTransferManager.ReceivedDataMetrics.Inc(receiveResult.Count);
+
+                cancel.ThrowIfCancellationRequested();
+                if (receiveResult.MessageType == WebSocketMessageType.Close)
+                {
+                    if (Channel.IsConnected)
+                    {
+                        Sawmill.Info($"Transfer WebSocket closed for {Channel.UserId}: {WebSocket.CloseStatus}");
+                        Channel.Disconnect("WebSocket closed. Please reconnect.");
+                    }
+                    return;
+                }
 
                 if (!receiveResult.EndOfMessage)
                     throw new ProtocolViolationException("Header did not fit in one receive");
@@ -65,19 +77,38 @@ internal abstract class TransferImplWebSocket : BaseTransferImpl
                     throw new ProtocolViolationException("Data must be binary!");
 
                 // Parse received data.
-                var receivedData = _headerBuffer.AsMemory(0, receiveResult.Count);
-                HandleHeaderReceived(receivedData, out var flags, out var transferId, out var channel);
+                var receivedData = headerBuffer.AsMemory(0, receiveResult.Count);
+                TransferFlags flags;
+                long transferId;
+                ChannelWriter<ArraySegment<byte>> channel;
+                lock (_receiveLock)
+                {
+                    cancel.ThrowIfCancellationRequested();
+                    HandleHeaderReceived(receivedData, out flags, out transferId, out channel);
+                }
 
                 if ((flags & TransferFlags.HasData) != 0)
                     await ReceiveTransferData(WebSocket, channel, cancel).ConfigureAwait(false);
 
-                HandlePostData(flags, transferId, channel);
+                lock (_receiveLock)
+                {
+                    cancel.ThrowIfCancellationRequested();
+                    HandlePostData(flags, transferId, channel);
+                }
             }
+        }
+        catch (Exception e) when (cancel.IsCancellationRequested || !Channel.IsConnected)
+        {
+            Sawmill.Debug($"Transfer stopped for {Channel.UserId}: {e.GetType().Name}");
         }
         catch (Exception e)
         {
-            Sawmill.Error($"Error reading transfer socket: {e}");
-            Channel.Disconnect("Error in transfer socket");
+            Sawmill.Warning($"Transfer read failed for {Channel.UserId}: {e.GetType().Name}: {e.Message}");
+            Channel.Disconnect("Transfer socket failed. Please reconnect.");
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(headerBuffer);
         }
     }
 
@@ -110,14 +141,22 @@ internal abstract class TransferImplWebSocket : BaseTransferImpl
         while (!cancel.IsCancellationRequested)
         {
             var buf = ArrayPool<byte>.Shared.Rent(BufferSize);
-            var result = await ws.ReceiveAsync(buf.AsMemory(), cancel).ConfigureAwait(false);
+            ValueWebSocketReceiveResult result;
+            try
+            {
+                result = await ws.ReceiveAsync(buf.AsMemory(), cancel).ConfigureAwait(false);
+                BaseTransferManager.ReceivedDataMetrics.Inc(result.Count);
+                if (result.MessageType != WebSocketMessageType.Binary)
+                    throw new ProtocolViolationException("Data must be binary!");
 
-            BaseTransferManager.ReceivedDataMetrics.Inc(result.Count);
-
-            if (result.MessageType != WebSocketMessageType.Binary)
-                throw new ProtocolViolationException("Data must be binary!");
-
-            await channel.WriteAsync(new ArraySegment<byte>(buf, 0, result.Count), cancel).ConfigureAwait(false);
+                await channel.WriteAsync(new ArraySegment<byte>(buf, 0, result.Count), cancel).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Ownership transfers to the reader only after WriteAsync succeeds.
+                ArrayPool<byte>.Shared.Return(buf);
+                throw;
+            }
 
             if (result.EndOfMessage)
                 break;
@@ -126,11 +165,15 @@ internal abstract class TransferImplWebSocket : BaseTransferImpl
 
     public override void Dispose()
     {
-        base.Dispose();
+        lock (_receiveLock)
+        {
+            if (_readCancel.IsCancellationRequested)
+                return;
+
+            _readCancel.Cancel();
+            base.Dispose();
+        }
 
         WebSocket?.Dispose();
-        _readCancel.Cancel();
-
-        ArrayPool<byte>.Shared.Return(_headerBuffer);
     }
 }

@@ -89,10 +89,13 @@ internal sealed partial class PvsSystem
     // before compression. Include space for dictionaries, fixture sets and strings.
     // Leave most of the client's 64 MiB allowance for non-grid components.
     internal static long GridChunkBytes(in ChunkDatum chunk)
+        => GridChunkBytes(chunk.TileData?.Length ?? 0, chunk.Fixtures);
+
+    internal static long GridChunkBytes(long tileCount, HashSet<string>? fixtures)
     {
-        long bytes = 256 + (long) (chunk.TileData?.Length ?? 0) * Unsafe.SizeOf<Tile>();
-        if (chunk.Fixtures != null)
-            foreach (var id in chunk.Fixtures)
+        long bytes = 256 + tileCount * Unsafe.SizeOf<Tile>();
+        if (fixtures != null)
+            foreach (var id in fixtures)
                 bytes += 64 + sizeof(char) * (long) id.Length;
         return bytes;
     }
@@ -223,15 +226,26 @@ internal sealed partial class PvsSystem
         long cost = 0;
         foreach (var key in stream.Remaining)
         {
-            // Reuse a native state only inside its own serialization frame.
-            if (current == null || !current.TryGetValue(key, out var datum))
-                datum = grid.Chunks.TryGetValue(key, out var chunk)
-                    ? ChunkDatum.CreateModified(chunk.CopyTileData(grid.ChunkSize), chunk.Fixtures, chunk.CachedBounds)
-                    : ChunkDatum.Empty;
-            var bytes = GridChunkBytes(datum);
-            // Chunks are the smallest atomic unit in the official wire protocol.
+            // Only reuse native data from this frame. For continuation pages, price
+            // the next chunk before allocating the tile array: it may not fit.
+            MapChunk? source = null;
+            long bytes;
+            if (current != null && current.TryGetValue(key, out var datum))
+                bytes = GridChunkBytes(datum);
+            else
+            {
+                datum = ChunkDatum.Empty;
+                bytes = grid.Chunks.TryGetValue(key, out source)
+                    ? GridChunkBytes((long) grid.ChunkSize * grid.ChunkSize, source.Fixtures)
+                    : GridChunkBytes(datum);
+            }
+
+            // Always allow the first atomic chunk, including an oversized one.
             if (page.Bytes + cost != 0 && page.Bytes + cost + bytes > page.ByteLimit)
                 break;
+
+            if (source != null)
+                datum = ChunkDatum.CreateModified(source.CopyTileData(grid.ChunkSize), source.Fixtures, source.CachedBounds);
             data.Add(key, datum);
             stream.Sent.Add(key);
             cost += bytes;

@@ -359,17 +359,37 @@ namespace Robust.Shared.Prototypes
             ReloadPrototypes(modified, removed, false);
         }
 
-        void IPrototypeManagerInternal.ReloadPrototypesOrThrow(
-            Dictionary<Type, HashSet<string>> modified,
-            Dictionary<Type, HashSet<string>>? removed)
+        void IPrototypeManagerInternal.LoadUpload(string data, bool validate)
         {
-            ReloadPrototypes(modified, removed, true);
+            // Stage only the kinds in this batch. Keep the published instances, raw mappings
+            // and inheritance of the last successful upload intact until validation succeeds.
+            var original = _kinds;
+            var wasLoaded = _hasEverBeenReloaded;
+            var changed = new Dictionary<Type, HashSet<string>>();
+            var staged = new Dictionary<Type, KindData>();
+            try
+            {
+                LoadFromStreamCore(new System.IO.StringReader(data), true, changed, false, staged);
+                var kinds = original.ToDictionary();
+                foreach (var (type, kind) in staged)
+                    kinds[type] = kind;
+                _kinds = kinds.ToFrozenDictionary();
+                ReloadPrototypes(changed, null, true, validate);
+            }
+            catch
+            {
+                _kinds = original;
+                _hasEverBeenReloaded = wasLoaded;
+                InvalidateMappingCaches();
+                throw;
+            }
         }
 
         private void ReloadPrototypes(
             Dictionary<Type, HashSet<string>> modified,
             Dictionary<Type, HashSet<string>>? removed,
-            bool throwOnFailure)
+            bool throwOnFailure,
+            bool validate = false)
         {
             using var loadScope = BeginPrototypeLoadScope();
             var prototypeTypeOrder = modified.Keys.ToList();
@@ -377,7 +397,7 @@ namespace Robust.Shared.Prototypes
 
             var byType = new Dictionary<Type, PrototypesReloadedEventArgs.PrototypeChangeSet>();
             var modifiedKinds = new HashSet<KindData>();
-            var validationContext = throwOnFailure ? new YamlValidationContext(_serializationManager) : null;
+            var validationContext = validate ? new YamlValidationContext(_serializationManager) : null;
 
             var toValidate = new List<(KindData KindData, string Id)>();
             var toProcess = new HashSet<string>();
@@ -1220,7 +1240,20 @@ namespace Robust.Shared.Prototypes
             /// Variant of <see cref="Results"/> prior to inheritance pushing. If the kind does not have inheritance,
             /// then this is just the same dictionary.
             /// </summary>
-            public readonly Dictionary<string, MappingDataNode> RawResults = new();
+            public Dictionary<string, MappingDataNode> RawResults = new();
+
+            public KindData StageUpload()
+            {
+                var copy = (KindData) MemberwiseClone();
+                copy.RawResults = new(RawResults);
+                copy.Results = Inheritance == null ? copy.RawResults : new(Results);
+                copy.Inheritance = Inheritance?.Copy();
+                copy.PartialOriginals = new(PartialOriginals);
+                copy.Partials = new(Partials);
+                copy.UnfrozenInstances = UnfrozenInstances?.ToDictionary();
+                copy.UnfrozenVariants = UnfrozenVariants?.ToDictionary();
+                return copy;
+            }
 
             /// <summary>
             /// The original mapping before it was modified by a partial prototype.

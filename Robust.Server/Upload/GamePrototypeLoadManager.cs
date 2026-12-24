@@ -15,6 +15,7 @@ public sealed partial class GamePrototypeLoadManager : SharedPrototypeLoadManage
     [Dependency] private IServerNetManager _netManager = default!;
     [Dependency] private IPlayerManager _playerManager = default!;
     [Dependency] private IConGroupController _controller = default!;
+    [Dependency] private IServerConsoleHost _console = default!;
     [Dependency] private ILogManager _logManager = default!;
 
     private ISawmill _sawmill = default!;
@@ -38,10 +39,14 @@ public sealed partial class GamePrototypeLoadManager : SharedPrototypeLoadManage
         var player = _playerManager.GetSessionByChannel(message.MsgChannel);
         if (_controller.CanCommand(player, "loadprototype"))
         {
-            if (TryLoadPrototypeData(message.PrototypeData))
+            if (TryLoadPrototypeData(message.PrototypeData, out var error))
             {
                 _netManager.ServerSendToAll(message); // everyone load it up!
                 _sawmill.Info($"Loaded adminbus prototype data from {player.Name}.");
+            }
+            else
+            {
+                _console.WriteError(player, $"Пакет прототипов отклонён. {error}");
             }
         }
         else

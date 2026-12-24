@@ -226,10 +226,14 @@ namespace Robust.Server.Console
             var session = _players.GetSessionByChannel(sender);
 
             if (!_groupController.AllowRemoteCommand(session, text))
+            {
+                (sender.NetPeer as NetManager)?.InboundObserver?.Alert(sender.UserId.UserId, "command_guard");
                 return;
+            }
 
             if (message.OverLimit)
             {
+                (sender.NetPeer as NetManager)?.InboundObserver?.Alert(sender.UserId.UserId, "command_size");
                 WriteError(session, $"Command exceeds the limit of {MsgConCmd.MaxCommandLength} characters.");
                 return;
             }
@@ -309,6 +313,7 @@ namespace Robust.Server.Console
                 return;
 
             lastWarnings[reason] = now;
+            (channel.NetPeer as NetManager)?.InboundObserver?.Alert(channel.UserId.UserId, reason);
             // Use the authenticated channel identity. The line can contain private text.
             Sawmill.Warning("Suspicious autocomplete (MsgConCompletion) player={Player} UUID={UserId} reason={Reason}",
                 channel.UserName, channel.UserId.UserId, reason);

@@ -192,8 +192,7 @@ internal sealed partial class PvsSystem
     private void ClearSendHistory(PvsSession session)
     {
         session.QueuedAck = false;
-        session.StateStream?.Dispose();
-        session.StateStream = null;
+        session.ClearPayloads();
 
         if (session.Overflow != null)
             _entDataListPool.Return(session.Overflow.Value.SentEnts);

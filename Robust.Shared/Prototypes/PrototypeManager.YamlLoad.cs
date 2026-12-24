@@ -336,7 +336,7 @@ public partial class PrototypeManager
         }
     }
 
-    private ExtractedMappingData? ExtractMapping(MappingDataNode dataNode)
+    private ExtractedMappingData? ExtractMapping(MappingDataNode dataNode, Dictionary<Type, KindData>? staged = null)
     {
         var typeNode = dataNode.Get<ValueDataNode>("type");
         var type = typeNode.Value;
@@ -349,6 +349,9 @@ public partial class PrototypeManager
         }
 
         var kindData = _kinds[kind];
+        if (staged != null && !staged.TryGetValue(kind, out kindData))
+            staged.Add(kind, kindData = _kinds[kind].StageUpload());
+
         Dictionary<string, ExtractedMappingData>? variantData = null;
 
         var partialOnly = IsTagWithParam(typeNode, PartialOnlyTag, out var partialIndexStr);
@@ -457,12 +460,24 @@ public partial class PrototypeManager
         bool overwrite,
         Dictionary<Type, HashSet<string>>? changed,
         bool partial,
-        ResPath? file)
+        ResPath? file,
+        Dictionary<Type, KindData>? staged = null)
     {
         partial |= mapping.PartialIndex != null;
         var (kind, id, _, _, _, _, _) = mapping;
 
-        var kindData = _kinds[kind];
+        var kindData = staged != null ? staged[kind] : _kinds[kind];
+
+        // Combining a partial mutates the mapping and its bookkeeping in place.
+        if (staged != null && partial)
+        {
+            if (kindData.RawResults.TryGetValue(id, out var raw))
+                kindData.RawResults[id] = raw.Copy();
+            if (kindData.PartialOriginals.TryGetValue(id, out var original))
+                kindData.PartialOriginals[id] = original.Copy();
+            if (kindData.Partials.TryGetValue(id, out var partials))
+                kindData.Partials[id] = new(partials);
+        }
 
         if (kindData.RawResults.TryGetValue(id, out var existing) &&
             !overwrite &&
@@ -493,7 +508,7 @@ public partial class PrototypeManager
                 if (changed != null &&
                     kindData.Partials.TryGetValue(id, out var partialsToProcess))
                 {
-                    existing = original;
+                    existing = original.Copy();
 
                     for (var i = 0; i < partialsToProcess.Count; i++)
                     {
@@ -504,7 +519,8 @@ public partial class PrototypeManager
                             continue;
                         }
 
-                        existing = MergeMappingExisting(partialData.Data, null, true, kindData, original, file);
+                        // Replaying a partial must not append to the list being iterated.
+                        CombineMapNode(kind, existing, partialData.Data.Data, out _);
                     }
                 }
             }
@@ -583,6 +599,12 @@ public partial class PrototypeManager
         Dictionary<Type, HashSet<string>>? changed = null,
         bool partial = false)
     {
+        LoadFromStreamCore(stream, overwrite, changed, partial, null);
+    }
+
+    private void LoadFromStreamCore(TextReader stream, bool overwrite, Dictionary<Type, HashSet<string>>? changed,
+        bool partial, Dictionary<Type, KindData>? staged)
+    {
         InvalidateMappingCaches();
         _hasEverBeenReloaded = true;
 
@@ -596,11 +618,11 @@ public partial class PrototypeManager
                 var rootNode = (SequenceDataNode)document.Root;
                 foreach (var node in rootNode.Cast<MappingDataNode>())
                 {
-                    var extracted = ExtractMapping(node);
+                    var extracted = ExtractMapping(node, staged);
                     if (extracted == null)
                         continue;
 
-                    MergeMapping(extracted, overwrite, changed, partial, null);
+                    MergeMapping(extracted, overwrite, changed, partial, null, staged);
 
                     // If the prototype has variants, we need to add each of these to the extracted list as well
                     if (extracted.VariantData is null)
@@ -611,7 +633,7 @@ public partial class PrototypeManager
                         if (variantExtracted is null)
                             continue;
 
-                        MergeMapping(variantExtracted, overwrite, changed, partial, null);
+                        MergeMapping(variantExtracted, overwrite, changed, partial, null, staged);
                     }
                 }
 

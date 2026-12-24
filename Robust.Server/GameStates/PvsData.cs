@@ -211,6 +211,38 @@ internal sealed class PvsSession(ICommonSession session, PvsSessionMemory memory
     /// </summary>
     public MemoryStream? StateStream;
 
+    // Serialization and sending never overlap for the same session. Retain at most
+    // one ordinary RMS block; multi-block snapshots go back to the shared pool.
+    private MemoryStream? _idlePayload;
+
+    internal MemoryStream RentPayload()
+    {
+        var stream = _idlePayload;
+        _idlePayload = null;
+        return stream ?? RobustMemoryManager.GetMemoryStream();
+    }
+
+    internal void ReturnPayload(MemoryStream stream)
+    {
+        if (stream.Capacity > 128 * 1024 || _idlePayload != null)
+        {
+            stream.Dispose();
+            return;
+        }
+
+        stream.SetLength(0);
+        stream.Position = 0;
+        _idlePayload = stream;
+    }
+
+    internal void ClearPayloads()
+    {
+        StateStream?.Dispose();
+        StateStream = null;
+        _idlePayload?.Dispose();
+        _idlePayload = null;
+    }
+
     /// <summary>
     /// Whether we should force reliable sending of the <see cref="MsgState"/>.
     /// </summary>

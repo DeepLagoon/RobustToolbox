@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
@@ -22,7 +23,7 @@ internal sealed class ServerTransferManager : BaseTransferManager, ITransferMana
     private readonly IStatusHost _statusHost;
     private readonly IServerNetManager _netManager;
 
-    private readonly Dictionary<NetUserId, Player> _onlinePlayers = new();
+    private readonly ConcurrentDictionary<NetUserId, Player> _onlinePlayers = new();
 
     internal ServerTransferManager(IConfigurationManager cfg, IStatusHost statusHost, IServerNetManager netManager, ILogManager logManager, ITaskManager taskManager)
         : base(logManager, NetMessageAccept.Server, taskManager)
@@ -69,7 +70,7 @@ internal sealed class ServerTransferManager : BaseTransferManager, ITransferMana
 
     public Stream StartTransfer(INetChannel channel, TransferStartInfo startInfo)
     {
-        if (!_onlinePlayers.TryGetValue(channel.UserId, out var player))
+        if (!_onlinePlayers.TryGetValue(channel.UserId, out var player) || !ReferenceEquals(channel, player.Channel))
             throw new InvalidOperationException("Player is not connected yet!");
 
         return player.Impl.StartTransfer(startInfo);
@@ -122,9 +123,6 @@ internal sealed class ServerTransferManager : BaseTransferManager, ITransferMana
 
     public async Task ServerHandshake(INetChannel channel)
     {
-        if (_onlinePlayers.ContainsKey(channel.UserId))
-            throw new InvalidOperationException("We already have data for this user??");
-
         var transferHttpEnabled = _cfg.GetCVar(CVars.TransferHttp);
 
         BaseTransferImpl impl;
@@ -139,12 +137,13 @@ internal sealed class ServerTransferManager : BaseTransferManager, ITransferMana
 
         impl.MaxChannelCount = _cfg.GetCVar(CVars.TransferStreamLimit);
 
-        var datum = new Player
+        if (!_onlinePlayers.TryAdd(channel.UserId, new Player(channel, impl)))
         {
-            Impl = impl,
-        };
-
-        _onlinePlayers.Add(channel.UserId, datum);
+            impl.Dispose();
+            Sawmill.Warning($"Duplicate transfer session for {channel.UserId}");
+            channel.Disconnect("Предыдущее подключение ещё закрывается. Повторите вход на сервер.");
+            throw new TaskCanceledException();
+        }
 
         await impl.ServerInit();
     }
@@ -157,15 +156,14 @@ internal sealed class ServerTransferManager : BaseTransferManager, ITransferMana
 
     private void NetManagerOnDisconnect(object? sender, NetDisconnectedArgs e)
     {
-        if (!_onlinePlayers.Remove(e.Channel.UserId, out var player))
+        if (!_onlinePlayers.TryGetValue(e.Channel.UserId, out var player)
+            || !ReferenceEquals(e.Channel, player.Channel)
+            || !_onlinePlayers.TryRemove(new KeyValuePair<NetUserId, Player>(e.Channel.UserId, player)))
             return;
 
         Sawmill.Debug("Cleaning up connection for channel {Player} that disconnected", e.Channel);
         player.Impl.Dispose();
     }
 
-    private sealed class Player
-    {
-        public required BaseTransferImpl Impl;
-    }
+    private sealed record Player(INetChannel Channel, BaseTransferImpl Impl);
 }

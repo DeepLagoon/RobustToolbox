@@ -255,6 +255,7 @@ internal abstract class BaseTransferImpl(ISawmill sawmill, BaseTransferManager p
     {
         protected readonly BaseTransferImpl Parent;
         private readonly long _id;
+        private int _disposed;
         private readonly string _key;
 
         private readonly byte[] _headerBuffer;
@@ -388,15 +389,32 @@ internal abstract class BaseTransferImpl(ISawmill sawmill, BaseTransferManager p
 
         protected override void Dispose(bool disposing)
         {
-            FlushAsync(finish: true).AsTask().Wait();
-            DisposeCore();
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
+            GC.SuppressFinalize(this);
+            try
+            {
+                FlushAsync(finish: true).AsTask().Wait();
+            }
+            finally
+            {
+                DisposeCore();
+            }
         }
 
         public override async ValueTask DisposeAsync()
         {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
             GC.SuppressFinalize(this);
-            await FlushAsync(finish: true).ConfigureAwait(false);
-            DisposeCore();
+            try
+            {
+                await FlushAsync(finish: true).ConfigureAwait(false);
+            }
+            finally
+            {
+                DisposeCore();
+            }
         }
 
         private void DisposeCore()

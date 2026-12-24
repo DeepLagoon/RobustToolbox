@@ -413,6 +413,66 @@ internal sealed class GridSplit_Tests
         mapSystem.DeleteMap(mapId);
     }
 
+    [Test]
+    public void DeferredSplitSurvivesDeletingAnotherAnchorDuringTransfer()
+    {
+        var sim = RobustServerSimulation.NewSimulation()
+            .RegisterEntitySystems(factory => factory.LoadExtraSystemType<RemoveAdjacentAnchorSystem>())
+            .InitializeInstance();
+        sim.Resolve<IConfigurationManager>().SetCVar(CVars.GridSplitting, true);
+        var entities = sim.Resolve<IEntityManager>();
+        var maps = entities.System<SharedMapSystem>();
+        var transform = entities.System<SharedTransformSystem>();
+        var mapId = sim.CreateMap().MapId;
+        var grid = maps.CreateGridEntity(mapId);
+        for (var x = 0; x < 4; x++)
+            maps.SetTile(grid, new Vector2i(x, 0), new Tile(1));
+
+        var anchors = new EntityUid[3];
+        for (var i = 0; i < anchors.Length; i++)
+        {
+            var uid = entities.SpawnEntity(null, new EntityCoordinates(grid, new Vector2(3.5f, .5f)));
+            anchors[i] = uid;
+            transform.AnchorEntity((uid, entities.GetComponent<TransformComponent>(uid)), grid);
+        }
+
+        var callback = entities.System<RemoveAdjacentAnchorSystem>();
+        callback.Trigger = anchors[2];
+        callback.Remove = anchors[1];
+        using (entities.System<GridFixtureSystem>().DeferSplitting(grid.Owner))
+            maps.SetTile(grid, new Vector2i(2, 0), Tile.Empty);
+
+        Assert.That(entities.EntityExists(anchors[1]), Is.False);
+        var fragment = maps.GetAllGrids(mapId).Single(g => g.Owner != grid.Owner);
+        foreach (var uid in new[] { anchors[0], anchors[2] })
+        {
+            var xform = entities.GetComponent<TransformComponent>(uid);
+            Assert.That(xform.Anchored, Is.True);
+            Assert.That(xform.ParentUid, Is.EqualTo(fragment.Owner));
+            Assert.That(transform.GetWorldPosition(uid), Is.EqualTo(new Vector2(3.5f, .5f)));
+        }
+        Assert.That(maps.GetAllTiles(grid.Owner, grid.Comp).Count(), Is.EqualTo(2));
+        Assert.That(maps.GetAllTiles(fragment.Owner, fragment.Comp).Count(), Is.EqualTo(1));
+        maps.DeleteMap(mapId);
+    }
+
+    private sealed partial class RemoveAdjacentAnchorSystem : EntitySystem
+    {
+        public EntityUid Trigger;
+        public EntityUid Remove;
+
+        public override void Initialize()
+        {
+            SubscribeLocalEvent<TransformComponent, AnchorStateChangedEvent>(OnAnchor);
+        }
+
+        private void OnAnchor(EntityUid uid, TransformComponent transform, ref AnchorStateChangedEvent args)
+        {
+            if (uid == Trigger && args.Reanchoring)
+                EntityManager.DeleteEntity(Remove);
+        }
+    }
+
     /// <summary>
     /// Checks GridId and Parents update correctly for re-parented entities.
     /// </summary>

@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Net;
+using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
@@ -24,11 +25,13 @@ internal sealed class ServerTransferImplWebSocket : TransferImplWebSocket
     private readonly IConfigurationManager _cfg;
     private readonly INetManager _netManager;
     private readonly SemaphoreSlim _apiLock = new(1, 1);
-    private readonly TaskCompletionSource _connectTcs = new();
+    private readonly TaskCompletionSource _connectTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly Lock _stateLock = new();
+    internal static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(45);
 
     // To authenticate the client doing the HTTP request,
     // we ask that they provide a key we gave them via Lidgren traffic.
-    public byte[]? Key;
+    internal byte[]? Key { get; private set; }
 
     public ServerTransferImplWebSocket(
         ISawmill sawmill,
@@ -69,9 +72,13 @@ internal sealed class ServerTransferImplWebSocket : TransferImplWebSocket
         return uriBuilder.ToString();
     }
 
-    public override Task ServerInit()
+    public override Task ServerInit() => ServerInit(ConnectTimeout);
+
+    internal async Task ServerInit(TimeSpan timeout)
     {
-        Key = RandomNumberGenerator.GetBytes(RandomKeyBytes);
+        var key = RandomNumberGenerator.GetBytes(RandomKeyBytes);
+        lock (_stateLock)
+            Key = key;
 
         var url = GetTransferUrl(
             _cfg.GetCVar(CVars.TransferHttpEndpoint),
@@ -81,11 +88,35 @@ internal sealed class ServerTransferImplWebSocket : TransferImplWebSocket
         Sawmill.Verbose($"Transfer API URL is '{url}'");
 
         var initMsg = new MsgTransferInit();
-        initMsg.HttpInfo = (url, Key);
+        initMsg.HttpInfo = (url, key);
 
         _netManager.ServerSendMessage(initMsg, Channel);
 
-        return _connectTcs.Task;
+        try
+        {
+            await _connectTcs.Task.WaitAsync(timeout);
+        }
+        catch (TimeoutException)
+        {
+            // Accept and disconnect run on different threads. Only the winner may close the channel.
+            if (CancelHandshake() && Channel.IsConnected)
+            {
+                Sawmill.Warning($"Transfer WebSocket timed out after {timeout.TotalSeconds}s for {Channel.UserId}");
+                Channel.Disconnect("Не удалось открыть WebSocket за 45 секунд. Повторите вход на сервер.");
+            }
+
+            // Preserve a racing successful accept or propagate cancellation to NetManager.
+            await _connectTcs.Task;
+        }
+    }
+
+    private bool CancelHandshake()
+    {
+        lock (_stateLock)
+        {
+            Key = null;
+            return _connectTcs.TrySetCanceled();
+        }
     }
 
     public override Task ClientInit(CancellationToken cancel)
@@ -97,9 +128,13 @@ internal sealed class ServerTransferImplWebSocket : TransferImplWebSocket
     {
         using var _ = await _apiLock.WaitGuardAsync();
 
-        if (Key == null)
+        byte[]? key;
+        lock (_stateLock)
+            key = Key;
+
+        if (key == null)
         {
-            Sawmill.Warning($"HTTP request failed: UserID '{userId}' tried to connect twice");
+            Sawmill.Warning($"HTTP request failed: UserID '{userId}' has no pending handshake");
             await context.RespondErrorAsync(HttpStatusCode.BadRequest);
             return;
         }
@@ -119,7 +154,7 @@ internal sealed class ServerTransferImplWebSocket : TransferImplWebSocket
             return;
         }
 
-        if (!CryptographicOperations.FixedTimeEquals(buf, Key))
+        if (!CryptographicOperations.FixedTimeEquals(buf, key))
         {
             Sawmill.Warning("HTTP request failed: key is wrong");
             await context.RespondErrorAsync(HttpStatusCode.Unauthorized);
@@ -128,21 +163,44 @@ internal sealed class ServerTransferImplWebSocket : TransferImplWebSocket
 
         Sawmill.Debug("Client connect to transfer WS channel: {UserId}", userId);
 
-        WebSocket = await context.AcceptWebSocketAsync();
+        WebSocket socket;
+        try
+        {
+            socket = await context.AcceptWebSocketAsync();
+        }
+        catch (Exception e) when (e is WebSocketException or HttpListenerException or System.IO.IOException
+                                  or OperationCanceledException or ObjectDisposedException)
+        {
+            if (CancelHandshake() && Channel.IsConnected)
+            {
+                Sawmill.Warning($"Transfer WebSocket accept failed for {userId}: {e.Message}");
+                Channel.Disconnect("Не удалось открыть WebSocket. Повторите вход на сервер.");
+            }
+            return;
+        }
 
-        // We've connected.
-        // Clear key so this can't be reconnected to.
-        Key = null;
+        lock (_stateLock)
+        {
+            // HttpListener cannot cancel an in-flight upgrade. Never attach a late socket.
+            if (Key == null || !Channel.IsConnected)
+            {
+                socket.Dispose();
+                _connectTcs.TrySetCanceled();
+                Key = null;
+                return;
+            }
 
-        _connectTcs.TrySetResult();
+            WebSocket = socket;
+            Key = null;
+            _connectTcs.TrySetResult();
+        }
 
         ReadThread();
     }
 
     public override void Dispose()
     {
-        _connectTcs.TrySetCanceled();
-
+        CancelHandshake();
         base.Dispose();
     }
 }

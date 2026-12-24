@@ -48,6 +48,7 @@ namespace Robust.Server.Physics
         private readonly List<HashSet<ChunkSplitNode>> _splitGrids = new(1);
         private readonly Dictionary<HashSet<ChunkSplitNode>, int> _splitGridSizes = new();
         private readonly HashSet<Vector2i> _splitTilePositions = new();
+        private readonly List<EntityUid> _splitAnchors = new();
         private Comparison<HashSet<ChunkSplitNode>> _splitGridSizeComparison = default!;
 
         /// <summary>
@@ -302,6 +303,7 @@ namespace Robust.Server.Physics
                 _splitGrids.Clear();
                 _splitGridSizes.Clear();
                 _splitFrontier.Clear();
+                _splitAnchors.Clear();
                 _isSplitting = false;
             }
 
@@ -418,14 +420,20 @@ namespace Robust.Server.Physics
                         {
                             var tilePos = offset + tile;
 
-                            // Access it directly because we're gonna be hammering it and want to keep allocs down.
+                            // ReAnchor raises events that can delete, move or detach other anchors on this tile.
                             var snapgrid = node.Group.Chunk.GetSnapGrid((ushort) tile.X, (ushort) tile.Y);
                             if (snapgrid == null || snapgrid.Count == 0) continue;
 
-                            for (var j = snapgrid.Count - 1; j >= 0; j--)
+                            _splitAnchors.Clear();
+                            _splitAnchors.AddRange(snapgrid);
+                            for (var j = _splitAnchors.Count - 1; j >= 0; j--)
                             {
-                                var ent = snapgrid[j];
-                                var xform = _xformQuery.GetComponent(ent);
+                                var ent = _splitAnchors[j];
+                                if (!_xformQuery.TryGetComponent(ent, out var xform) || !xform.Anchored ||
+                                    xform.ParentUid != oldGridUid || TerminatingOrDeleted(ent) ||
+                                    _maps.LocalToTile(oldGridUid, oldGrid, xform.Coordinates) != tilePos)
+                                    continue;
+
                                 _xformSystem.ReAnchor(ent, xform,
                                     oldGridComp, gridComp,
                                     tilePos, tilePos - tileOffset,
@@ -457,9 +465,7 @@ namespace Robust.Server.Physics
 
                         foreach (var ent in _entSet)
                         {
-                            var entXform = _xformQuery.GetComponent(ent);
-
-                            if (entXform.ParentUid != oldGridUid)
+                            if (!_xformQuery.TryGetComponent(ent, out var entXform) || entXform.ParentUid != oldGridUid)
                                 continue;
 
                             var entTile = _maps.LocalToTile(oldGridUid, oldGrid, entXform.Coordinates);

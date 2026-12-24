@@ -363,6 +363,7 @@ public sealed class ContactRegistrationTests : RobustIntegrationTest
     [TestCase(1)]
     [TestCase(2)]
     [TestCase(3)]
+    [TestCase(4)]
     public void FilterCallbackMayInvalidateThePendingPair(int operation)
     {
         var sim = RobustServerSimulation.NewSimulation()
@@ -394,6 +395,10 @@ public sealed class ContactRegistrationTests : RobustIntegrationTest
                     fixtures.DestroyFixture(b.Uid, "body");
                     fixtures.CreateFixture(b.Uid, "body", new Fixture(new PhysShapeCircle(.5f), 1, 1, false));
                     break;
+                case 4:
+                    // The fixture and shape still exist, but this broadphase pair is stale.
+                    entities.System<EntityLookupSystem>().ReleaseProxies(b.Fixture);
+                    break;
             }
         };
 
@@ -408,6 +413,25 @@ public sealed class ContactRegistrationTests : RobustIntegrationTest
             AssertEmpty(a, b);
         }
         physics.CollideContacts();
+    }
+
+    [Test]
+    public void ReleasedProxiesInvalidateExistingAndPendingContacts()
+    {
+        var sim = RobustServerSimulation.NewSimulation().InitializeInstance();
+        var entities = sim.Resolve<IEntityManager>();
+        var map = sim.CreateMap();
+        var a = Spawn(entities, map.Uid, new PhysShapeCircle(.5f), BodyType.Static, Vector2.Zero);
+        var b = Spawn(entities, map.Uid, new PhysShapeCircle(.5f), BodyType.Dynamic, new Vector2(.5f, 0));
+        var physics = entities.System<SharedPhysicsSystem>();
+        var stale = b.Fixture.Proxies[0];
+        physics.AddPair("body", "body", a.Fixture.Proxies[0], stale);
+        AssertComplete(a, b);
+        entities.System<EntityLookupSystem>().ReleaseProxies(b.Fixture);
+        physics.CollideContacts();
+        AssertEmpty(a, b);
+        physics.AddPair("body", "body", a.Fixture.Proxies[0], stale);
+        AssertEmpty(a, b);
     }
 
     private static (EntityUid Uid, PhysicsComponent Body, Fixture Fixture) Spawn(

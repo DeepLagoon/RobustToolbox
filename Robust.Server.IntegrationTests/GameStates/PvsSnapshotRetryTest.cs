@@ -6,6 +6,7 @@ using Lidgren.Network;
 using Moq;
 using NUnit.Framework;
 using Robust.Server.GameStates;
+using Robust.Shared.GameObjects;
 using Robust.Shared.Network;
 using Robust.Shared.Player;
 using Robust.Shared.Timing;
@@ -15,6 +16,84 @@ namespace Robust.UnitTesting.Server.GameStates;
 [TestFixture, NonParallelizable]
 public sealed class PvsSnapshotRetryTest : RobustIntegrationTest
 {
+    [Test]
+    public void ReuseOnlyCompletedSmallSessionPayloads()
+    {
+        var session = new PvsSession(Mock.Of<ICommonSession>(), null!);
+        var other = new PvsSession(Mock.Of<ICommonSession>(), null!);
+        try
+        {
+            var first = session.RentPayload();
+            first.Write(new byte[24000]);
+            session.ReturnPayload(first);
+            using var separate = other.RentPayload();
+            Assert.That(separate, Is.Not.SameAs(first));
+            var next = session.RentPayload();
+            Assert.That(next, Is.SameAs(first));
+            Assert.That(next.Length, Is.Zero);
+            Assert.That(next.Position, Is.Zero);
+            using (var buffer = PvsWriteBuffer.Rent(next))
+            {
+                buffer.WriteByte(42);
+                buffer.Flush();
+            }
+            Assert.That(next.Length, Is.EqualTo(1));
+            Assert.That(next.GetBuffer()[0], Is.EqualTo(42));
+            next.Write(new byte[256 * 1024]);
+            session.ReturnPayload(next);
+            Assert.That(next.CanWrite, Is.False);
+            var active = session.RentPayload();
+            session.StateStream = active;
+            session.ClearPayloads();
+            Assert.That(active.CanWrite, Is.False);
+            var idle = session.RentPayload();
+            session.ReturnPayload(idle);
+            session.ClearPayloads();
+            Assert.That(idle.CanWrite, Is.False);
+        }
+        finally
+        {
+            session.ClearPayloads();
+            other.ClearPayloads();
+        }
+    }
+
+    [Test]
+    public void SessionPayloadReuseReducesSteadyStateAllocations()
+    {
+        var session = new PvsSession(Mock.Of<ICommonSession>(), null!);
+        var bytes = new byte[16384];
+        long Measure(bool reuse)
+        {
+            var start = GC.GetAllocatedBytesForCurrentThread();
+            for (var i = 0; i < 2048; i++)
+            {
+                var payload = reuse ? session.RentPayload() : RobustMemoryManager.GetMemoryStream();
+                payload.Write(bytes);
+                _ = payload.GetBuffer();
+                if (reuse)
+                    session.ReturnPayload(payload);
+                else
+                    payload.Dispose();
+            }
+            return GC.GetAllocatedBytesForCurrentThread() - start;
+        }
+
+        try
+        {
+            Measure(false);
+            Measure(true);
+            var before = Measure(false);
+            var after = Measure(true);
+            TestContext.Out.WriteLine($"PVS_PAYLOAD packets=2048 before={before} after={after}");
+            Assert.That(after, Is.LessThan(before));
+        }
+        finally
+        {
+            session.ClearPayloads();
+        }
+    }
+
     [Test]
     public void RecoveryWaitEndsOnFreshAckFullRequestOrDeadline()
     {

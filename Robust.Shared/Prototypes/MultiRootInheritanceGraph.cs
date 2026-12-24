@@ -12,6 +12,18 @@ public sealed class MultiRootInheritanceGraph<T> where T : notnull
     private readonly Dictionary<T, HashSet<T>> _edges = new();
     private readonly Dictionary<T, T[]> _parents = new();
 
+    internal MultiRootInheritanceGraph<T> Copy()
+    {
+        var copy = new MultiRootInheritanceGraph<T>();
+        copy._rootNodes.UnionWith(_rootNodes);
+        foreach (var (id, children) in _edges)
+            copy._edges.Add(id, new HashSet<T>(children));
+        // Parent arrays are replaced, never edited in place.
+        foreach (var (id, parents) in _parents)
+            copy._parents.Add(id, parents);
+        return copy;
+    }
+
     public bool Add(T id) => _rootNodes.Add(id);
 
     public IReadOnlySet<T> RootNodes => _rootNodes;
