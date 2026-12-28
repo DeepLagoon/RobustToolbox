@@ -1627,6 +1627,37 @@ namespace Robust.Shared
             CVarDef.Create("physics.local_grid_substeps", true, CVar.SERVERONLY);
 
         /// <summary>
+        /// Correct dense rows of moving boxes in bounded server solves after idle bodies are omitted.
+        /// </summary>
+        public static readonly CVarDef<bool> PredictContactRows =
+            CVarDef.Create("physics.predict_contact_rows", true, CVar.SERVERONLY);
+
+        /// <summary>
+        /// Extend row prediction to busy server solves and refit small fixture movements in place.
+        /// Requires physics.predict_contact_rows and physics.adaptive_contact_prediction.
+        /// </summary>
+        public static readonly CVarDef<bool> PredictMovingRows =
+            CVarDef.Create("physics.predict_moving_rows", true, CVar.SERVERONLY);
+
+        /// <summary>
+        /// Run small, lightly moving island batches on the server's simulation thread.
+        /// </summary>
+        public static readonly CVarDef<bool> InlineSmallIslandSolves =
+            CVarDef.Create("physics.inline_small_island_solves", true, CVar.SERVERONLY);
+
+        /// <summary>
+        /// Include isolated impacts on a moving deck in server contact prediction.
+        /// </summary>
+        public static readonly CVarDef<bool> PredictGridContacts =
+            CVarDef.Create("physics.predict_grid_contacts", true, CVar.SERVERONLY);
+
+        /// <summary>
+        /// Correct isolated fast box crossings on the server.
+        /// </summary>
+        public static readonly CVarDef<bool> AdaptiveContactPrediction =
+            CVarDef.Create("physics.adaptive_contact_prediction", true, CVar.SERVERONLY);
+
+        /// <summary>
         /// Precompute bounds for eligible grid-local fixtures in the server's solver jobs.
         /// </summary>
         public static readonly CVarDef<bool> PrepareFixtureMoves =

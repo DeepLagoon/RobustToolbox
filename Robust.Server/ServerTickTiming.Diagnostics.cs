@@ -198,6 +198,8 @@ internal sealed partial class ServerTickTiming
         {
             var message = FormattableString.Invariant(
                 $"Slow PVS session work: tick={_slowPvs.Tick.Value} build_ms={_slowPvs.Build * MillisecondsPerTimestamp:F2} write_ms={_slowPvs.Write * MillisecondsPerTimestamp:F2} send_ms={_slowPvs.Send * MillisecondsPerTimestamp:F2} session_id={_slowPvs.SessionId} ack_apply_ms={_slowPvs.ApplyAck * MillisecondsPerTimestamp:F2} prepare_ms={_slowPvs.PrepareSession * MillisecondsPerTimestamp:F2} gather_ms={_slowPvs.GatherEntities * MillisecondsPerTimestamp:F2} pack_ms={_slowPvs.Pack * MillisecondsPerTimestamp:F2} compress_ms={_slowPvs.Compress * MillisecondsPerTimestamp:F2} encrypt_admit_ms={(_slowPvs.Send - _slowPvs.Pack) * MillisecondsPerTimestamp:F2} entities={_slowPvs.Entities} viewers={_slowPvs.Viewers} chunks={_slowPvs.Chunks} state_bytes={_slowPvs.Bytes} wire_bytes={_slowPvs.WireBytes} encrypted_bytes={_slowPvs.EncryptedBytes} mtu={_slowPvs.Mtu} full={_slowPvs.Full} reliable={_slowPvs.Reliable} ack_lag_ticks={_slowPvs.AckLag} admission={(_slowPvs.AdmissionMeasured ? _slowPvs.Admission : null)} transport_block={_slowPvs.TransportBlock} waiting_for_snapshot={_slowPvs.WaitingForSnapshot}");
+            if (_slowPvs.Packing.PacketRequest != 0)
+                message += FormatPackTiming(in _slowPvs.Packing);
             if (DetailLevel > 0) QueuePerformanceWarning(message);
             else _log.Warning(message);
         }
@@ -257,6 +259,7 @@ internal struct PvsSessionTiming
     public long Write;
     public long Send;
     public long ApplyAck, PrepareSession, GatherEntities, Pack, Compress, SnapshotAckTime;
+    public NetManager.StatePackTiming Packing;
     public NetManager.StateSendBlock TransportBlock;
     public NetSendResult Admission;
     public int Mtu, EncryptedBytes;

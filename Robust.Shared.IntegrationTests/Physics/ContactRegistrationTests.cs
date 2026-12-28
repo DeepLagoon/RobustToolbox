@@ -28,14 +28,18 @@ namespace Robust.UnitTesting.Shared.Physics;
 [TestFixture]
 public sealed class ContactRegistrationTests : RobustIntegrationTest
 {
-    [Test]
-    public void ReversedBroadphaseJobsKeepSerialContactOrder()
+    // The static target adds one moved proxy but no additional contact.
+    [TestCase(254, false, false)]
+    [TestCase(255, false, false)]
+    [TestCase(256, true, false)]
+    [TestCase(257, true, true)]
+    public void ContactDispatchKeepsSerialOrder(int count, bool dispatchPairs, bool dispatchManifolds)
     {
         var serial = Collect(false);
-        Assert.That(serial, Has.Length.EqualTo(81));
+        Assert.That(serial, Has.Length.EqualTo(count));
         Assert.That(Collect(true), Is.EqualTo(serial));
 
-        static EntityUid[] Collect(bool reverse)
+        EntityUid[] Collect(bool reverse)
         {
             var sim = RobustServerSimulation.NewSimulation().InitializeInstance();
             var entities = sim.Resolve<IEntityManager>();
@@ -43,24 +47,40 @@ public sealed class ContactRegistrationTests : RobustIntegrationTest
             var map = sim.CreateMap();
             // Create the static body last, so every smaller proxy finds its
             // own pair with the target. Include a final partial worker batch.
-            for (var i = 0; i < 81; i++)
-                Spawn(entities, map.Uid, new PhysShapeCircle(.2f), BodyType.Dynamic, new Vector2(i - 40, 0));
-            var target = Spawn(entities, map.Uid, new PhysShapeCircle(42), BodyType.Static, Vector2.Zero);
+            for (var i = 0; i < count; i++)
+                Spawn(entities, map.Uid, new PhysShapeCircle(.2f), BodyType.Dynamic, new Vector2(i - count / 2, 0), true);
+            var target = Spawn(entities, map.Uid, new PhysShapeCircle(130), BodyType.Static, Vector2.Zero, true);
+            var physics = entities.System<SharedPhysicsSystem>();
+            Mock<IParallelManager>? scheduler = null;
             if (reverse)
             {
-                var scheduler = new Mock<IParallelManager>(MockBehavior.Strict);
+                scheduler = new Mock<IParallelManager>(MockBehavior.Strict);
                 scheduler.Setup(p => p.ProcessNow(It.IsAny<IParallelRobustJob>(), It.IsAny<int>()))
-                    .Callback<IParallelRobustJob, int>((job, count) =>
+                    .Callback<IParallelRobustJob, int>((job, batches) =>
                     {
-                        Assert.That(count, Is.GreaterThan(1));
-                        for (var i = count - 1; i >= 0; i--)
+                        Assert.That(batches, Is.GreaterThan(1));
+                        for (var i = batches - 1; i >= 0; i--)
                             job.Execute(i);
                     });
                 typeof(SharedBroadphaseSystem).GetField("_parallel", BindingFlags.Instance | BindingFlags.NonPublic)!
                     .SetValue(broadphase, scheduler.Object);
+                scheduler.Setup(p => p.ProcessNow(It.IsAny<IParallelBulkRobustJob>(), count))
+                    .Callback<IParallelBulkRobustJob, int>((job, amount) => job.ExecuteRange(0, amount));
+                typeof(SharedPhysicsSystem).GetField("_parallel", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .SetValue(physics, scheduler.Object);
             }
 
             broadphase.FindNewContacts();
+            physics.CollideContacts();
+            if (scheduler != null)
+            {
+                scheduler.Verify(p => p.ProcessNow(It.IsAny<IParallelRobustJob>(), It.IsAny<int>()),
+                    dispatchPairs ? Times.Once() : Times.Never());
+                scheduler.Verify(p => p.ProcessNow(It.IsAny<IParallelBulkRobustJob>(), count),
+                    dispatchManifolds ? Times.Once() : Times.Never());
+            }
+
+            Assert.That(target.Body.Contacts.All(c => c.IsTouching), Is.True);
             return target.Body.Contacts.Select(c => c.OtherEnt(target.Uid)).ToArray();
         }
     }
@@ -309,7 +329,11 @@ public sealed class ContactRegistrationTests : RobustIntegrationTest
                 await server.WaitRunTicks(1);
                 await instance.WaitRunTicks(1);
             }
-            await instance.WaitPost(() => Exercise(instance.EntMan, multipleChildren, hard));
+            await instance.WaitAssertion(() =>
+            {
+                Assert.That(instance.EntMan.System<SharedPhysicsSystem>().ShouldProcessContactsInline(1), Is.False);
+                Exercise(instance.EntMan, multipleChildren, hard);
+            });
         }
         else
         {

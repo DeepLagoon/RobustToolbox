@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Threading;
@@ -6,6 +7,7 @@ using System.Threading.Channels;
 using System.Threading.Tasks;
 using Lidgren.Network;
 using Robust.Shared.Network.Messages;
+using Robust.Shared.Utility;
 
 namespace Robust.Shared.Network;
 
@@ -47,8 +49,23 @@ public sealed partial class NetManager
         return freeWindowSlots > 0 ? StateSendBlock.None : StateSendBlock.ReliableSlots;
     }
 
+    internal struct StatePackTiming
+    {
+        public long Rent, Create, Write, Return;
+        public int ScratchRequest, ScratchCapacity, PacketRequest, PacketCapacity;
+        public long RentAllocated, CreateAllocated;
+        public long BackgroundBefore, BackgroundAfter;
+        public TimeSpan Pause;
+
+        // Per-thread allocations are local to the measured call. They can also include
+        // queue infrastructure, so these are hints, not global pool miss counters.
+        public readonly bool RentMissLikely => ScratchCapacity > 0 && RentAllocated >= ScratchCapacity;
+        public readonly bool CreateMissLikely => PacketCapacity > 0 && CreateAllocated >= PacketCapacity;
+    }
+
     internal readonly record struct StateAdmission(NetSendResult Result, long PackTicks, int EncryptedBytes, int Mtu)
     {
+        public StatePackTiming Packing { get; init; }
         public bool Accepted => Result is NetSendResult.Sent or NetSendResult.Queued;
         public bool Retryable => Result is NetSendResult.QueueFull or NetSendResult.Dropped;
 
@@ -63,7 +80,8 @@ public sealed partial class NetManager
             return default;
 
         var start = measure ? Stopwatch.GetTimestamp() : 0;
-        var packet = BuildMessage(message, channel);
+        var packet = BuildStatePacket(message, channel.Connection.Peer, GetMessageId(message),
+            channel.Encryption == null ? 0 : NetEncryption.EncryptionOverhead, measure, out var packing);
         var packed = measure ? Stopwatch.GetTimestamp() - start : 0;
         var method = message.DeliveryMethod;
         LogSend(message, method, packet);
@@ -78,7 +96,89 @@ public sealed partial class NetManager
             SequenceChannel = message.SequenceChannel,
             Capacity = packet.Data.Length,
         }, out var size, replaceableState: true);
-        return new StateAdmission(result, packed, size, mtu);
+        return new StateAdmission(result, packed, size, mtu) { Packing = packing };
+    }
+
+    // Only the PVS producer knows the compressed size before it needs a transport buffer.
+    // Keep ownership of the rented scratch and the unsent packet separate on every failure path.
+    internal static NetOutgoingMessage BuildStatePacket(MsgState message, NetPeer peer, byte id,
+        int overhead, bool measure, out StatePackTiming timing)
+    {
+        timing = default;
+        var raw = checked((int) message.StateStream.Length);
+        // GetGCMemoryInfo allocates. Limit it to measured states large enough to
+        // request a 128 KiB scratch bucket. Ordinary deltas only pay for the timers.
+        var trackGc = measure && raw >= 64 * 1024;
+        if (measure)
+            timing.BackgroundBefore = trackGc ? GC.GetGCMemoryInfo(GCKind.Background).Index : -1;
+        var pause = measure ? GC.GetTotalPauseDuration() : default;
+
+        NetOutgoingMessage? packet = null;
+        byte[]? scratch = null;
+        try
+        {
+            try
+            {
+                var compressed = 0;
+                if (raw > MsgState.CompressionThreshold)
+                {
+                    var requested = ZStd.CompressBound(raw);
+                    var allocated = measure ? GC.GetAllocatedBytesForCurrentThread() : 0;
+                    var start = measure ? Stopwatch.GetTimestamp() : 0;
+                    scratch = ArrayPool<byte>.Shared.Rent(requested);
+                    if (measure)
+                    {
+                        timing.Rent = Stopwatch.GetTimestamp() - start;
+                        timing.RentAllocated = GC.GetAllocatedBytesForCurrentThread() - allocated;
+                        timing.ScratchRequest = requested;
+                        timing.ScratchCapacity = scratch.Length;
+                    }
+
+                    compressed = message.Compress(scratch);
+                }
+
+                var capacity = checked(MsgState.PacketSize(raw, compressed) + overhead);
+                var beforeCreate = measure ? GC.GetAllocatedBytesForCurrentThread() : 0;
+                var createStart = measure ? Stopwatch.GetTimestamp() : 0;
+                packet = peer.CreateMessage(capacity);
+                if (measure)
+                {
+                    timing.Create = Stopwatch.GetTimestamp() - createStart;
+                    timing.CreateAllocated = GC.GetAllocatedBytesForCurrentThread() - beforeCreate;
+                    timing.PacketRequest = capacity;
+                    timing.PacketCapacity = packet.Data.Length;
+                }
+
+                var writeStart = measure ? Stopwatch.GetTimestamp() : 0;
+                packet.Write(id);
+                message.WritePayload(packet, raw, compressed,
+                    scratch == null ? message.StateStream.AsSpan() : scratch.AsSpan(0, compressed));
+                if (measure)
+                    timing.Write = Stopwatch.GetTimestamp() - writeStart;
+            }
+            finally
+            {
+                if (scratch != null)
+                {
+                    var start = measure ? Stopwatch.GetTimestamp() : 0;
+                    ArrayPool<byte>.Shared.Return(scratch);
+                    if (measure)
+                        timing.Return = Stopwatch.GetTimestamp() - start;
+                }
+            }
+
+            if (measure)
+                timing.Pause = GC.GetTotalPauseDuration() - pause;
+            if (trackGc)
+                timing.BackgroundAfter = GC.GetGCMemoryInfo(GCKind.Background).Index;
+            return packet;
+        }
+        catch
+        {
+            if (packet != null)
+                peer.RecycleUnsentMessage(packet);
+            throw;
+        }
     }
 
     private void SetupEncryptionChannel(NetChannel netChannel)

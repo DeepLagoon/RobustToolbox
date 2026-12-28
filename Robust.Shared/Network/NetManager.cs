@@ -1504,6 +1504,15 @@ namespace Robust.Shared.Network
             return new T();
         }
 
+        private byte GetMessageId(NetMessage message)
+        {
+            if (!_strings.TryFindStringId(message.MsgName, out int msgId))
+                throw new NetManagerException(
+                    $"[NET] No string in table with name {message.MsgName}. Was it registered?");
+
+            return (byte) msgId;
+        }
+
         private NetOutgoingMessage BuildMessage(NetMessage message, NetChannel channel)
         {
             var initialCapacity = message.EstimateBufferSize();
@@ -1511,14 +1520,11 @@ namespace Robust.Shared.Network
             if (channel.Encryption != null)
                 initialCapacity += NetEncryption.EncryptionOverhead;
 
-            if (!_strings.TryFindStringId(message.MsgName, out int msgId))
-                throw new NetManagerException(
-                    $"[NET] No string in table with name {message.MsgName}. Was it registered?");
-
+            var msgId = GetMessageId(message);
             var packet = channel.Connection.Peer.CreateMessage(initialCapacity);
             try
             {
-                packet.Write((byte) msgId);
+                packet.Write(msgId);
                 message.WriteToBuffer(packet, _serializer);
                 return packet;
             }

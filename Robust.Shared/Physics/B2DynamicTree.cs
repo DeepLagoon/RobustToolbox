@@ -897,15 +897,21 @@ namespace Robust.Shared.Physics
         }
 
         /// <summary>
-        /// Updates a leaf in place if its new bounds fit in the same branch. Parent bounds stay tight.
+        /// Updates a leaf in place if it fits its parent. A positive limit also allows
+        /// small edge displacements outside the parent. All ancestors stay tight.
         /// </summary>
-        internal bool TryRefitProxy(Proxy proxy, in Box2 aabb)
+        internal bool TryRefitProxy(Proxy proxy, in Box2 aabb, float maxEdgeDelta = 0)
         {
             ref var leaf = ref _nodes[proxy];
             Assert(leaf.IsLeaf && aabb.IsValid());
             if (leaf.Aabb.Equals(aabb)) return true;
             var parentIndex = leaf.Parent;
-            if (parentIndex != Proxy.Free && !_nodes[parentIndex].Aabb.Contains(aabb))
+            if (parentIndex != Proxy.Free && !_nodes[parentIndex].Aabb.Contains(aabb) &&
+                (maxEdgeDelta <= 0 ||
+                 MathF.Abs(leaf.Aabb.Left - aabb.Left) > maxEdgeDelta ||
+                 MathF.Abs(leaf.Aabb.Right - aabb.Right) > maxEdgeDelta ||
+                 MathF.Abs(leaf.Aabb.Bottom - aabb.Bottom) > maxEdgeDelta ||
+                 MathF.Abs(leaf.Aabb.Top - aabb.Top) > maxEdgeDelta))
                 return false;
 
             leaf.Aabb = aabb;

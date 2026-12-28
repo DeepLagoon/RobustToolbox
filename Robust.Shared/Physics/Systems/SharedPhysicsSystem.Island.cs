@@ -325,17 +325,20 @@ public abstract partial class SharedPhysicsSystem
     {
         var diagnostic = DiagnosticTiming;
         var started = diagnostic != null ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        var predict = !prediction && _netMan.IsServer && _cfg.GetCVar(CVars.AdaptiveContactPrediction);
+        var predictRows = predict && _cfg.GetCVar(CVars.PredictContactRows);
         _islands.Clear();
+        _omittedIdleBodies.Clear();
         using (_prof.Group("Build Islands"))
         {
-            BuildIslands(prediction, scope);
+            BuildIslands(prediction, scope, invDt, predictRows);
         }
         diagnostic?.Invoke("physics.build_islands", System.Diagnostics.Stopwatch.GetTimestamp() - started, _islands.Count);
 
         started = diagnostic != null ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         using (_prof.Group("Solve Islands"))
         {
-            SolveIslands(frameTime, dtRatio, invDt, prediction);
+            SolveIslands(frameTime, dtRatio, invDt, prediction, predict, predictRows);
         }
         diagnostic?.Invoke("physics.solve_islands", System.Diagnostics.Stopwatch.GetTimestamp() - started, _islands.Count);
 
@@ -349,7 +352,7 @@ public abstract partial class SharedPhysicsSystem
         diagnostic?.Invoke("physics.cleanup", System.Diagnostics.Stopwatch.GetTimestamp() - started, 0);
     }
 
-    private void BuildIslands(bool prediction, SubstepScope scope)
+    private void BuildIslands(bool prediction, SubstepScope scope, float invDt, bool omitIdle)
     {
         // Snapshot seeds since island traversal may wake more bodies.
         if (scope is { Bodies: { } local, Complement: false })
@@ -370,6 +373,7 @@ public abstract partial class SharedPhysicsSystem
             }
         }
 
+        omitIdle &= _awakeBodyList.Count >= RowIdleMinimum;
         _bodyStack.EnsureCapacity(_awakeBodyList.Count);
         _islandBodies.EnsureCapacity(_awakeBodyList.Count);
 
@@ -432,6 +436,15 @@ public abstract partial class SharedPhysicsSystem
                 // A contact or force restores simulation immediately.
                 if (dormant != null && seed.Force == Vector2.Zero && seed.Torque == 0 && dormant(ent))
                     continue;
+                // Only omit unconstrained bodies whose solver outputs are all zero.
+                // Keep their identities for sparse predictions against a resting target.
+                if (omitIdle && CanSkipIdleBody(seed, Gravity))
+                {
+                    _omittedIdleBodies.Add(seedUid);
+                    seed.PreviousInvDt = invDt;
+                    continue;
+                }
+
                 if (loneIsland.Bodies.Count == loneBatchSize)
                 {
                     _loneIslandBatches.Add(loneIsland);
@@ -705,7 +718,7 @@ public abstract partial class SharedPhysicsSystem
         _awakeBodyList.Clear();
     }
 
-    private void SolveIslands(float frameTime, float dtRatio, float invDt, bool prediction)
+    private void SolveIslands(float frameTime, float dtRatio, float invDt, bool prediction, bool predict, bool predictRows)
     {
         var data = new SolverData(
             frameTime,
@@ -774,17 +787,54 @@ public abstract partial class SharedPhysicsSystem
             workCount = _islandSolveRanges.Count;
         }
 
+        var serverSolve = !prediction && _netMan.IsServer;
+        var rowSolve = _omittedIdleBodies.Count >= RowIdleMinimum &&
+                       totalBodies <= RowBodyLimit && islands.Length <= RowIslandLimit;
+        _solveIslandsJob.PredictGridContacts = predict && _cfg.GetCVar(CVars.PredictGridContacts);
+        _solveIslandsJob.Inline = serverSolve && _cfg.GetCVar(CVars.InlineSmallIslandSolves) &&
+                                  (rowSolve || totalBodies <= 768 && islands.Length <= 64 && IsSmallSolve(islands));
+
         _prof.WriteValue("Physics islands", islands.Length);
         var diagnostic = DiagnosticTiming;
         var started = diagnostic != null ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         using (_prof.Group("Island jobs"))
-            _parallel.ProcessNow(_solveIslandsJob, workCount);
+        {
+            if (_solveIslandsJob.Inline)
+                _solveIslandsJob.ExecuteRange(0, workCount);
+            else
+                _parallel.ProcessNow(_solveIslandsJob, workCount);
+        }
         diagnostic?.Invoke("physics.island_jobs_and_wait", System.Diagnostics.Stopwatch.GetTimestamp() - started, totalBodies);
+
+        var movingRows = predictRows && _cfg.GetCVar(CVars.PredictMovingRows);
+        var extendedSolve = movingRows && !rowSolve &&
+                            totalBodies <= MovingRowBodyLimit && islands.Length <= MovingRowIslandLimit;
+        var axes = RowAxes.None;
+        var rowCorrections = 0;
+        if (predict)
+        {
+            var corrected = PredictContacts(islands, solvedPositions, solvedAngles, preparedMoves,
+                _solveIslandsJob.PredictGridContacts);
+            if ((rowSolve || extendedSolve) && !corrected && totalBodies > PredictionLimit)
+            {
+                // Preserve the original small-row path, including same-direction overtakes.
+                axes = rowSolve ? RowAxes.Both : FindMovingAxes(islands, solvedPositions);
+                if (axes != RowAxes.None)
+                    rowCorrections = PredictContactRows(islands, solvedPositions, solvedAngles, preparedMoves,
+                        axes, extendedSolve);
+            }
+        }
 
         var detail = DetailedDiagnostics ? diagnostic : null;
         var preparedCount = 0;
         if (detail != null)
         {
+            detail("counter.physics.island_solves.inline", 0, _solveIslandsJob.Inline ? 1 : 0);
+            detail("counter.physics.rows.omitted", 0, _omittedIdleBodies.Count);
+            detail("counter.physics.rows.eligible", 0, rowSolve ? 1 : 0);
+            detail("counter.physics.rows.extended", 0, extendedSolve ? 1 : 0);
+            detail("counter.physics.rows.axes", 0, (int) axes);
+            detail("counter.physics.rows.corrected", 0, rowCorrections);
             var countStarted = System.Diagnostics.Stopwatch.GetTimestamp();
             if (preparedMoves != null)
             {
@@ -802,6 +852,8 @@ public abstract partial class SharedPhysicsSystem
         // Apply updates and deliver ECS events in island and body order.
         if (preparedMoves != null)
             _lookup.BeginPreparedFixtureMoves(preparedMoves);
+        var previousRefitLimit = _lookup.FixtureRefitLimit;
+        _lookup.FixtureRefitLimit = movingRows ? FixtureRefitMaxDelta : 0;
         try
         {
             using var group = _prof.Group("Island body updates");
@@ -832,6 +884,7 @@ public abstract partial class SharedPhysicsSystem
         }
         finally
         {
+            _lookup.FixtureRefitLimit = previousRefitLimit;
             var used = 0;
             var proxyUpdates = 0;
             if (preparedMoves != null)
@@ -844,6 +897,40 @@ public abstract partial class SharedPhysicsSystem
             detail?.Invoke("counter.physics.fixture_moves.proxy_updates", 0, proxyUpdates);
         }
         diagnostic?.Invoke("physics.apply_body_updates", System.Diagnostics.Stopwatch.GetTimestamp() - started, totalBodies);
+    }
+
+    // Bound the scan as well as the work dispatched inline. Forces and torques
+    // can start an otherwise stationary body during this solve.
+    private static bool IsSmallSolve(ReadOnlySpan<IslandData> islands)
+    {
+        var contacts = 0;
+        var moving = 0;
+        foreach (ref readonly var island in islands)
+        {
+            contacts += island.Contacts.Count;
+            if (contacts > 32)
+                return false;
+
+            foreach (var (_, body, _) in island.Bodies)
+            {
+                if (HasMotionOrForce(body) && ++moving > 128)
+                    return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool CanSkipIdleBody(PhysicsComponent body, Vector2 gravity)
+    {
+        return body.BodyType == BodyType.Dynamic && !body.SleepingAllowed && body.SleepTime == 0 &&
+               !HasMotionOrForce(body) && (body.IgnoreGravity || gravity == Vector2.Zero);
+    }
+
+    private static bool HasMotionOrForce(PhysicsComponent body)
+    {
+        return body.LinearVelocity != Vector2.Zero || body.AngularVelocity != 0 ||
+               body.Force != Vector2.Zero || body.Torque != 0;
     }
 
     private void PrepareIslandSolveRanges(ReadOnlySpan<IslandData> islands, int totalBodies)
@@ -899,6 +986,8 @@ public abstract partial class SharedPhysicsSystem
         public float[] AngularVelocities = Array.Empty<float>();
         public bool[] SleepStatus = Array.Empty<bool>();
         public bool PrepareMoves;
+        public bool Inline;
+        public bool PredictGridContacts;
         public EntityLookupSystem.PreparedFixtureMove[] PreparedMoves = Array.Empty<EntityLookupSystem.PreparedFixtureMove>();
         public List<(int Start, int End)>? Ranges;
 
@@ -957,10 +1046,41 @@ public abstract partial class SharedPhysicsSystem
                 ExecuteIsland(ref island, in buffers, staticPoses, ref parentPose);
         }
 
+        private bool TrySkipIdleBatch(ref IslandData island)
+        {
+            // Free bodies have no constraints. Only bypass integration when it
+            // cannot change the pose, velocity, sleep timer or sleep decision.
+            if (!island.LoneIsland || Data.TimeToSleep <= 0)
+                return false;
+
+            var gravity = System.Gravity;
+            foreach (var (_, body, _) in island.Bodies)
+            {
+                if (!CanSkipIdleBody(body, gravity))
+                    return false;
+            }
+
+            // The result buffers are reused across steps. UpdateBodies must
+            // still see every body, including changes by earlier ECS handlers.
+            var start = island.Offset;
+            var count = island.Bodies.Count;
+            island.PositionSolved = Data.PositionIterations > 0;
+            Array.Clear(SolvedPositions, start, count);
+            Array.Clear(SolvedAngles, start, count);
+            Array.Clear(LinearVelocities, start, count);
+            Array.Clear(AngularVelocities, start, count);
+            if (PrepareMoves)
+                Array.Clear(PreparedMoves, start, count);
+            return true;
+        }
+
         private void ExecuteIsland(ref IslandData island, in IslandSolverBuffers buffers,
             Span<CachedPhysicsPose<(Vector2 Position, float Angle)>> staticPoses,
             ref CachedPhysicsPose<(Angle Rotation, Matrix3x2 Inverse)> parentPose)
         {
+            if (Inline && TrySkipIdleBatch(ref island))
+                return;
+
             var data = Data;
             if (System._netMan.IsServer && !island.LoneIsland)
             {
@@ -978,7 +1098,7 @@ public abstract partial class SharedPhysicsSystem
 
                 data = data with { DtRatio = previousInvDt * data.FrameTime, WarmStarting = data.WarmStarting && previousInvDt > 0 };
             }
-            System.SolveIsland(ref island, in data, Prediction, SolvedPositions, SolvedAngles,
+            System.SolveIsland(ref island, in data, Prediction, PredictGridContacts, SolvedPositions, SolvedAngles,
                 LinearVelocities, AngularVelocities, SleepStatus, PrepareMoves ? PreparedMoves : null, staticPoses, ref parentPose, in buffers);
         }
     }
@@ -999,6 +1119,7 @@ public abstract partial class SharedPhysicsSystem
         ref IslandData island,
         in SolverData data,
         bool prediction,
+        bool predictGridContacts,
         Vector2[] solvedPositions,
         float[] solvedAngles,
         Vector2[] linearVelocities,
@@ -1049,6 +1170,17 @@ public abstract partial class SharedPhysicsSystem
 
                 linearVelocity *= Math.Clamp(1.0f - data.FrameTime * body.LinearDamping, 0.0f, 1.0f);
                 angularVelocity *= Math.Clamp(1.0f - data.FrameTime * body.AngularDamping, 0.0f, 1.0f);
+            }
+
+            // A static fixture on a moving grid is only at rest in the grid
+            // frame. Resolve an isolated map-to-deck impact in the map frame.
+            else if (predictGridContacts && body.BodyType == BodyType.Static &&
+                     bodyEnt.Comp2.ParentUid == bodyEnt.Comp2.GridUid &&
+                     island.Contacts.Count == 1 && island.Joints.Count == 0 && bodyCount == 2)
+            {
+                var other = island.Bodies[1 - i];
+                if (other.Comp1.BodyType == BodyType.Dynamic && other.Comp2.ParentUid == other.Comp2.MapUid)
+                    (linearVelocity, angularVelocity) = GetMapVelocities(bodyEnt.Owner, body, bodyEnt.Comp2);
             }
 
             positions[i] = position;

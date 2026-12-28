@@ -235,7 +235,16 @@ namespace Robust.Shared.Physics.Systems
             var batches = _contactJob.PrepareBatches();
             try
             {
-                _parallel.ProcessNow(_contactJob, batches);
+                if (_physicsSystem.ShouldProcessContactsInline(moveBuffer.Count))
+                {
+                    for (var i = 0; i < batches; i++)
+                        _contactJob.Execute(i);
+                }
+                else
+                {
+                    _parallel.ProcessNow(_contactJob, batches);
+                }
+
                 for (var i = 0; i < batches; i++)
                     ApplyPairs(_contactJob.PairBatches[i]);
             }

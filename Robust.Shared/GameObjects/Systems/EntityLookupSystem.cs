@@ -9,6 +9,7 @@ using Robust.Shared.Map.Components;
 using Robust.Shared.Maths;
 using Robust.Shared.Network;
 using Robust.Shared.Physics;
+using Robust.Shared.Physics.BroadPhase;
 using Robust.Shared.Physics.Collision;
 using Robust.Shared.Physics.Components;
 using Robust.Shared.Physics.Dynamics;
@@ -536,13 +537,20 @@ public sealed partial class EntityLookupSystem : EntitySystem
         fixture.ProxyTree = tree;
     }
 
+    // Set only while applying server island movement, including prepared fixture moves.
+    internal float FixtureRefitLimit { get; set; }
+
     private void MoveFixtureProxy(IBroadPhase tree, FixtureProxy proxy, in Box2 bounds)
     {
         DebugTools.Assert(ReferenceEquals(tree.GetProxy(proxy.ProxyId), proxy),
             "Moving a fixture proxy in a tree that does not own it.");
         if (!proxy.AABB.Equals(bounds))
         {
-            tree.MoveProxy(proxy.ProxyId, bounds);
+            if (FixtureRefitLimit > 0 && tree is DynamicTreeBroadPhase dynamicTree)
+                dynamicTree.MoveProxy(proxy.ProxyId, bounds, FixtureRefitLimit);
+            else
+                tree.MoveProxy(proxy.ProxyId, bounds);
+
             proxy.AABB = bounds;
         }
 

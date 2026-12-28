@@ -43,11 +43,14 @@ namespace Robust.Shared.Network.Messages
                 : uncompressedLength;
             var compressedLength = uncompressedLength > CompressionThreshold ? payloadLength : 0;
 
-            // Message ID + two variable-length size prefixes + payload.
-            return 1
-                + VariableInt32Size(uncompressedLength)
-                + VariableInt32Size(compressedLength)
-                + payloadLength;
+            return PacketSize(uncompressedLength, compressedLength);
+        }
+
+        // Message ID, both signed variable-length prefixes and the actual payload.
+        internal static int PacketSize(int rawLength, int compressedLength)
+        {
+            return checked(1 + VariableInt32Size(rawLength) + VariableInt32Size(compressedLength)
+                + (compressedLength == 0 ? rawLength : compressedLength));
         }
 
         private static int VariableInt32Size(int value)
@@ -107,36 +110,41 @@ namespace Robust.Shared.Network.Messages
 
         public override void WriteToBuffer(NetOutgoingMessage buffer, IRobustSerializer serializer)
         {
-            buffer.WriteVariableInt32((int)StateStream.Length);
-
-            // We compress the state.
-            if (StateStream.Length > CompressionThreshold)
+            var rawLength = checked((int) StateStream.Length);
+            if (rawLength <= CompressionThreshold)
             {
-                StateStream.Position = 0;
-                var buf = ArrayPool<byte>.Shared.Rent(ZStd.CompressBound((int)StateStream.Length));
-                try
-                {
-                    var start = MeasureCompression ? Stopwatch.GetTimestamp() : 0;
-                    var length = CompressionContext.Compress2(buf, StateStream.AsSpan());
-                    if (MeasureCompression)
-                        CompressionTicks = Stopwatch.GetTimestamp() - start;
-
-                    buffer.WriteVariableInt32(length);
-                    buffer.Write(buf.AsSpan(0, length));
-                }
-                finally
-                {
-                    ArrayPool<byte>.Shared.Return(buf);
-                }
-            }
-            // The state is sent as is.
-            else
-            {
-                // 0 means that the state isn't compressed.
-                buffer.WriteVariableInt32(0);
-                buffer.Write(StateStream.AsSpan());
+                WritePayload(buffer, rawLength, 0, StateStream.AsSpan());
+                return;
             }
 
+            var scratch = ArrayPool<byte>.Shared.Rent(ZStd.CompressBound(rawLength));
+            try
+            {
+                var length = Compress(scratch);
+                WritePayload(buffer, rawLength, length, scratch.AsSpan(0, length));
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(scratch);
+            }
+        }
+
+        internal int Compress(byte[] scratch)
+        {
+            StateStream.Position = 0;
+            var start = MeasureCompression ? Stopwatch.GetTimestamp() : 0;
+            var length = CompressionContext.Compress2(scratch, StateStream.AsSpan());
+            if (MeasureCompression)
+                CompressionTicks = Stopwatch.GetTimestamp() - start;
+            return length;
+        }
+
+        internal void WritePayload(NetOutgoingMessage buffer, int rawLength, int compressedLength,
+            ReadOnlySpan<byte> payload)
+        {
+            buffer.WriteVariableInt32(rawLength);
+            buffer.WriteVariableInt32(compressedLength);
+            buffer.Write(payload);
             HasWritten = true;
             MsgSize = buffer.LengthBytes;
         }

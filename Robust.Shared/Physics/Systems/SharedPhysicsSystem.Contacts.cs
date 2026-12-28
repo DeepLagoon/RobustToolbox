@@ -967,6 +967,12 @@ public abstract partial class SharedPhysicsSystem
         }
     }
 
+    // For small server jobs the worker handoff can cost more than the contact work.
+    // Count moved proxies or candidate contacts, before splitting them into batches.
+    private const int InlineContactLimit = 256;
+
+    internal bool ShouldProcessContactsInline(int count) => count <= InlineContactLimit && _netMan.IsServer;
+
     private bool BuildManifolds(Contact[] contacts, int count, ContactStatus[] status, FixedArray4<Vector2>[] worldPoints)
     {
         if (count == 0)
@@ -976,14 +982,19 @@ public abstract partial class SharedPhysicsSystem
         var wake = ArrayPool<bool>.Shared.Rent(count);
         try
         {
-            _parallel.ProcessNow(new ManifoldsJob()
+            var job = new ManifoldsJob
             {
                 Physics = this,
                 Status = status,
                 WorldPoints = worldPoints,
                 Contacts = contacts,
                 Wake = wake,
-            }, count);
+            };
+
+            if (ShouldProcessContactsInline(count))
+                job.ExecuteRange(0, count);
+            else
+                _parallel.ProcessNow(job, count);
 
             // Can't do this during UpdateContacts due to IoC threading issues.
             var wokeBody = false;

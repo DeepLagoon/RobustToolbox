@@ -68,6 +68,13 @@ public sealed class ServerTickTimingTest
         {
             Tick = new GameTick(17), Measured = true, Build = Timestamp(20), Write = Timestamp(15),
             Send = Timestamp(5), Entities = 123, Bytes = 60000, WireBytes = 9000, Full = true, AckLag = 60,
+            Pack = Timestamp(4), Compress = Timestamp(1),
+            Packing = new NetManager.StatePackTiming
+            {
+                Rent = Timestamp(1), Create = Timestamp(1), Write = Timestamp(1),
+                ScratchRequest = 70000, ScratchCapacity = 131072, PacketRequest = 9024, PacketCapacity = 16384,
+                RentAllocated = 131096, CreateAllocated = 0, BackgroundBefore = 41, BackgroundAfter = 42,
+            },
             AdmissionMeasured = true, Admission = Lidgren.Network.NetSendResult.Queued, ExceedsMtu = true,
             EncryptedBytes = 9024, Mtu = 700, SnapshotAcknowledged = true, SnapshotAckTime = Timestamp(43),
         });
@@ -96,7 +103,11 @@ public sealed class ServerTickTimingTest
             .And.Contain("entitynet_slowest_source=input_batch entitynet_slowest_source_tick=10"));
         Assert.That(warnings[1], Does.Contain("tick=17 build_ms=20.00 write_ms=15.00 send_ms=5.00")
             .And.Contain("entities=123").And.Contain("wire_bytes=9000").And.Contain("ack_lag_ticks=60")
-            .And.Contain("admission=Queued"));
+            .And.Contain("admission=Queued")
+            .And.Contain("pack_rent_ms=1.0000 pack_create_ms=1.0000 pack_write_ms=1.0000 pack_return_ms=0.0000")
+            .And.Contain("packet_request_bytes=9024 packet_capacity_bytes=16384")
+            .And.Contain("rent_miss_hint=True create_miss_hint=False")
+            .And.Contain("pack_bg_before=41 pack_bg_after=42"));
 
         timing.BeginTick(Timestamp(60000));
         timing.CompleteTick(new GameTick(20), budget, Timestamp(60001));
@@ -110,6 +121,9 @@ public sealed class ServerTickTimingTest
             .And.Contain("peak_input_next_tick=18")
             .And.Contain("input_window_queued_max=54 input_window_oldest_queued_max_ms=105.000 input_between_ticks_passes=1")
             .And.Contain("pvs_wait_recovery_ack=1")
+            .And.Contain("pvs_pack_samples=1 pvs_pack_over_25ms=0")
+            .And.Contain("pvs_rent_miss_hints=1 pvs_create_miss_hints=0")
+            .And.Contain("pvs_pack_bg_samples=1 pvs_pack_bg_changes=1")
             .And.Contain("gc_gen2=").And.Contain("gc_committed_bytes=").And.Not.Contain("OutsideTick"));
         timing.SetEnabled(false);
         Assert.That(timing.Collecting, Is.False);

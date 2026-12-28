@@ -62,6 +62,63 @@ namespace Robust.Shared.Tests.Physics
         }
 
         [Test]
+        public void LimitedRefitIsOptInAndChecksEachEdge()
+        {
+            var tree = new B2DynamicTree<int>();
+            tree.CreateProxy(new Box2(-4, -4, -2, -2), uint.MaxValue, 0);
+            var id = tree.CreateProxy(new Box2(-1, -1, 0, 0), uint.MaxValue, 1);
+            var moved = new Box2(-1, -1, .35f, .35f);
+            Assert.That(tree.TryRefitProxy(id, moved), Is.False);
+            Assert.That(tree.TryRefitProxy(id, new Box2(-1, -1, MathF.BitIncrement(.35f), 0), .35f), Is.False);
+            Assert.That(tree.TryRefitProxy(id, new Box2(-1, -1, 0, .36f), .35f), Is.False);
+            Assert.That(tree.TryRefitProxy(id, moved, .35f), Is.True);
+
+            var hits = 0;
+            tree.Query(proxy =>
+            {
+                if (proxy == id)
+                    hits++;
+                return true;
+            }, new Box2(.3f, .3f, .34f, .34f));
+            Assert.That(hits, Is.EqualTo(1));
+        }
+
+        [Test]
+        public void RefitQueriesMatchBruteForceAfterRepeatedDirectionChanges()
+        {
+            var tree = new B2DynamicTree<int>();
+            var ids = new DynamicTree.Proxy[64];
+            var boxes = new Box2[ids.Length];
+            for (var i = 0; i < ids.Length; i++)
+            {
+                boxes[i] = Box2.UnitCentered.Translated(new Vector2(i % 8, i / 8));
+                ids[i] = tree.CreateProxy(boxes[i], uint.MaxValue, i);
+            }
+
+            var hits = new HashSet<int>();
+            for (var tick = 0; tick < 240; tick++)
+            {
+                for (var i = 0; i < ids.Length; i++)
+                {
+                    var angle = i * 1.7f + tick / 12 * .9f;
+                    var delta = new Vector2(MathF.Cos(angle), MathF.Sin(angle)) * .32f;
+                    boxes[i] = boxes[i].Translated(delta);
+                    Assert.That(tree.TryRefitProxy(ids[i], boxes[i], .35f), Is.True);
+                }
+
+                var query = boxes[tick % ids.Length].Enlarged(1.25f);
+                hits.Clear();
+                tree.Query(proxy =>
+                {
+                    hits.Add(tree.GetUserData(proxy));
+                    return true;
+                }, query);
+                for (var i = 0; i < ids.Length; i++)
+                    Assert.That(hits.Contains(i), Is.EqualTo(query.Intersects(boxes[i])));
+            }
+        }
+
+        [Test]
         public void ReinsertionKeepsScalarCostTieBreakingAndQueryOrder()
         {
             var tree = new B2DynamicTree<int>();

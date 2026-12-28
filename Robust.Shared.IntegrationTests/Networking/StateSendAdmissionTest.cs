@@ -9,11 +9,107 @@ using NUnit.Framework;
 using Robust.Shared.Log;
 using Robust.Shared.Network;
 using Robust.Shared.Network.Messages;
+using Robust.Shared.Utility;
 
 namespace Robust.UnitTesting.Shared.Networking;
 
 public sealed class StateSendAdmissionTest
 {
+    [TestCase(0, false, false)]
+    [TestCase(1, false, true)]
+    [TestCase(63, false, false)]
+    [TestCase(64, false, true)]
+    [TestCase(256, false, true)]
+    [TestCase(257, false, false)]
+    [TestCase(8191, false, true)]
+    [TestCase(8192, false, false)]
+    [TestCase(65536, false, true)]
+    [TestCase(390859, true, true)]
+    [TestCase(911490, true, false)]
+    public void StatePacketHasOfficialLayoutAndRoomForTransport(int length, bool compressible, bool encrypted)
+    {
+        const byte id = 42;
+        var peer = new NetPeer(new NetPeerConfiguration("pvs-pack") { UseMessageRecycling = true });
+        typeof(NetPeer).GetMethod("InitializePools", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(peer, null);
+        var input = new byte[length];
+        if (!compressible)
+            new Random(254).NextBytes(input);
+        using var stream = new MemoryStream();
+        stream.Write(input);
+        using var ctx = new ZStdCompressionContext();
+        var msg = new MsgState { StateStream = stream, CompressionContext = ctx };
+        var overhead = encrypted ? NetEncryption.EncryptionOverhead : 0;
+
+        // Independently encode the original 299 layout. Neither size estimation
+        // nor the new state writer is used to construct this reference.
+        var expected = peer.CreateMessage(length + 256);
+        expected.Write(id);
+        expected.WriteVariableInt32(length);
+        if (length > 256)
+        {
+            var temp = new byte[ZStd.CompressBound(length)];
+            var compressed = ctx.Compress2(temp, input);
+            expected.WriteVariableInt32(compressed);
+            expected.Write(temp.AsSpan(0, compressed));
+        }
+        else
+        {
+            expected.WriteVariableInt32(0);
+            expected.Write(input);
+        }
+
+        foreach (var measure in new[] { true, false })
+        {
+            msg.MeasureCompression = measure;
+            var packet = NetManager.BuildStatePacket(msg, peer, id, overhead, measure, out var timing);
+            Assert.That(packet.Data.AsSpan(0, packet.LengthBytes).SequenceEqual(
+                expected.Data.AsSpan(0, expected.LengthBytes)), Is.True);
+            Assert.That(packet.Data.Length, Is.GreaterThanOrEqualTo(packet.LengthBytes + overhead));
+            Assert.That(msg.HasWritten, Is.True);
+            Assert.That(msg.MsgSize, Is.EqualTo(expected.LengthBytes));
+            Assert.That(msg.ShouldSendReliably(), Is.EqualTo(expected.LengthBytes >= 65536));
+            if (measure)
+            {
+                Assert.That(timing.PacketRequest, Is.EqualTo(packet.LengthBytes + overhead));
+                Assert.That(timing.PacketCapacity, Is.EqualTo(packet.Data.Length));
+                Assert.That(timing.ScratchRequest, Is.EqualTo(length > 256 ? ZStd.CompressBound(length) : 0));
+                Assert.That(timing.ScratchCapacity, Is.GreaterThanOrEqualTo(timing.ScratchRequest));
+                Assert.That(timing.BackgroundBefore >= 0, Is.EqualTo(length >= 65536));
+                if (compressible)
+                    Assert.That(timing.PacketCapacity, Is.LessThan(1024));
+            }
+            else
+                Assert.That(timing, Is.EqualTo(default(NetManager.StatePackTiming)));
+            peer.RecycleUnsentMessage(packet);
+        }
+
+        var fallback = peer.CreateMessage(1);
+        fallback.Write(id);
+        msg.WriteToBuffer(fallback, null!);
+        Assert.That(fallback.Data.AsSpan(0, fallback.LengthBytes).SequenceEqual(
+            expected.Data.AsSpan(0, expected.LengthBytes)), Is.True);
+        peer.RecycleUnsentMessage(fallback);
+        peer.RecycleUnsentMessage(expected);
+    }
+
+    [Test]
+    public void FailedPacketWriteReturnsUnsentStorage()
+    {
+        var peer = new NetPeer(new NetPeerConfiguration("pvs-pack-failure") { UseMessageRecycling = true });
+        typeof(NetPeer).GetMethod("InitializePools", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(peer, null);
+        using var inaccessible = new MemoryStream(new byte[64]);
+        var message = new MsgState { StateStream = inaccessible };
+        Assert.Throws<UnauthorizedAccessException>(() =>
+            NetManager.BuildStatePacket(message, peer, 42, 0, true, out _));
+        Assert.That(message.HasWritten, Is.False);
+        var allocated = peer.Statistics.StorageBytesAllocated;
+        var next = peer.CreateMessage(MsgState.PacketSize(64, 0));
+        Assert.That(peer.Statistics.StorageBytesAllocated, Is.EqualTo(allocated));
+        peer.RecycleUnsentMessage(next);
+    }
+
     [Test]
     public void StateProducerDistinguishesWindowPressureFromActualAdmissionForEachConnection()
     {
@@ -58,6 +154,8 @@ public sealed class StateSendAdmissionTest
         var fastMessage = new MsgState { StateStream = stream, ForceSendReliably = true };
         var fastSend = manager.SendGameState(fastMessage, fastChannel, true);
         Assert.That(fastSend.Accepted, Is.True);
+        Assert.That(fastSend.Packing.PacketRequest, Is.EqualTo(fastMessage.MsgSize));
+        Assert.That(fastSend.Packing.ScratchRequest, Is.Zero);
         var fastSender = fast.m_sendChannels[(int) delivery - 1]!;
         Assert.That(fastSender.QueuedSendsCount, Is.EqualTo(1));
         Assert.That(fastSend.EncryptedBytes, Is.EqualTo(fastMessage.MsgSize));

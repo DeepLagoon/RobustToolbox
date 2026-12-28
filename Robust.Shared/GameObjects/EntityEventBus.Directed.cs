@@ -559,6 +559,17 @@ namespace Robust.Shared.GameObjects
             return entries;
         }
 
+        // A speculative query must not invoke handlers with gameplay side effects.
+        internal bool HasLocalHandlers<TEvent>(EntityUid uid) where TEvent : notnull
+        {
+            var data = GetEventData(EventIdx.Of<TEvent>());
+            if (data == null)
+                return false;
+
+            var archetype = _entMan.GetArchetypeIndex(uid);
+            return archetype != EntityManager.NoArchetype && GetArchetypeEntries(data, archetype).Length > 0;
+        }
+
         private void EntDispatch(EntityUid euid, EventData data, ref Unit args)
         {
             var archetype = _entMan.GetArchetypeIndex(euid);

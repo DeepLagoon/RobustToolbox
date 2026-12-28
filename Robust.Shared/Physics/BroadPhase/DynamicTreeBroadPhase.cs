@@ -42,7 +42,12 @@ public sealed class DynamicTreeBroadPhase : IBroadPhase
 
     public void MoveProxy(DynamicTree.Proxy proxy, in Box2 aabb)
     {
-        if (!_tree.TryRefitProxy(proxy, in aabb))
+        MoveProxy(proxy, in aabb, 0);
+    }
+
+    internal void MoveProxy(DynamicTree.Proxy proxy, in Box2 aabb, float maxEdgeDelta)
+    {
+        if (!_tree.TryRefitProxy(proxy, in aabb, maxEdgeDelta))
             _tree.MoveProxy(proxy, in aabb);
     }
 

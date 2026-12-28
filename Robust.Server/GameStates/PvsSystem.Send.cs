@@ -98,6 +98,7 @@ internal sealed partial class PvsSystem
                     data.Timing.Admission = admission.Result;
                     data.Timing.AdmissionMeasured = true;
                     data.Timing.Pack = admission.PackTicks;
+                    data.Timing.Packing = admission.Packing;
                     data.Timing.Mtu = admission.Mtu;
                     data.Timing.ExceedsMtu = admission.ExceedsMtu;
                     data.Timing.EncryptedBytes = admission.EncryptedBytes;
