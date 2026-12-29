@@ -29,7 +29,8 @@ internal sealed partial class PvsSystem
 
         lock (PendingAcks)
         {
-            if (ackedTick <= sessionData.LastReceivedAck || ackedTick < sessionData.FullResyncTick)
+            if (ackedTick <= sessionData.LastReceivedAck || ackedTick < sessionData.FullResyncTick ||
+                ackedTick < sessionData.FullHistoryFloor)
                 return;
 
             sessionData.LastReceivedAck = ackedTick;

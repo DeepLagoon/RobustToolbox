@@ -99,6 +99,42 @@ internal sealed class PvsSession(ICommonSession session, PvsSessionMemory memory
     /// </summary>
     public GameTick FullResyncTick;
 
+    // Several reliable full snapshots may be on the wire at once. They
+    // replace all previous state, so an ACK for any retained full snapshot
+    // needs deletion history only from the tick of that snapshot onwards.
+    private GameTick _firstUnacknowledgedFull;
+    public GameTick FullHistoryFloor { get; private set; }
+
+    // Serialization is joined before the game thread dispatches the next ACK.
+    public void TrackFullHistory(uint tickRate)
+    {
+        if (LastReceivedAck >= PendingSnapshotTick || !RequestedFull && LastReceivedAck != GameTick.Zero)
+        {
+            if (_firstUnacknowledgedFull != GameTick.Zero)
+            {
+                _firstUnacknowledgedFull = GameTick.Zero;
+                FullHistoryFloor = GameTick.Zero;
+            }
+            return;
+        }
+
+        // PendingSnapshotTick advances only after actual transport admission.
+        // In particular, never retire the last usable full while a link is blocked.
+        if (_firstUnacknowledgedFull == GameTick.Zero)
+            _firstUnacknowledgedFull = PendingSnapshotTick;
+
+        var window = 120u * tickRate;
+        if (PendingSnapshotTick.Value - _firstUnacknowledgedFull.Value >= window)
+        {
+            var floor = PendingSnapshotTick - window;
+            if (floor > FullHistoryFloor)
+                FullHistoryFloor = floor;
+        }
+    }
+
+    public GameTick RetainHistorySince(GameTick baseline)
+        => baseline < FullHistoryFloor ? FullHistoryFloor : baseline;
+
     /// <summary>
     /// The earliest time the client may request another full state.
     /// </summary>

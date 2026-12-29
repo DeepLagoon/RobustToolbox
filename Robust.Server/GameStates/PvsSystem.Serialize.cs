@@ -172,6 +172,7 @@ internal sealed partial class PvsSystem
                 data.Timing.ApplyAck = Stopwatch.GetTimestamp() - ackStart;
         }
 
+        data.TrackFullHistory(_gameTiming.TickRate);
         var awaitingSnapshot = data.LastReceivedAck < data.PendingSnapshotTick;
         if (!awaitingSnapshot && data.PendingSnapshotTimestamp != 0)
         {
@@ -208,7 +209,7 @@ internal sealed partial class PvsSystem
             data.Timing.WaitingForAdmission = waitingForAdmission;
             data.Timing.WaitingForRecovery = waitingForRecovery;
             // A deferred receiver must retain its unacknowledged deletion history.
-            InterlockedHelper.Min(ref _oldestAck, data.LastReceivedAck.Value);
+            InterlockedHelper.Min(ref _oldestAck, data.RetainHistorySince(data.LastReceivedAck).Value);
             data.ClearState();
             data.LastSent = null;
             return;
@@ -228,7 +229,7 @@ internal sealed partial class PvsSystem
                 data.Timing.DeferredUpdates = data.DeferredUpdates;
                 data.Timing.PendingUpdates = data.PendingUpdates.Count;
             }
-            InterlockedHelper.Min(ref _oldestAck, data.FromTick.Value);
+            InterlockedHelper.Min(ref _oldestAck, data.RetainHistorySince(data.FromTick).Value);
             DebugTools.AssertEqual(data.StateStream, null);
 
             // PVS benchmarks use dummy sessions.
@@ -277,7 +278,7 @@ internal sealed partial class PvsSystem
             // Retry from the real ACK and retain its deletion baseline. Failure is
             // not a full-resync request: that would also require resetting the
             // per-entity ACK history on the game thread.
-            InterlockedHelper.Min(ref _oldestAck, data.LastReceivedAck.Value);
+            InterlockedHelper.Min(ref _oldestAck, data.RetainHistorySince(data.LastReceivedAck).Value);
             throw;
         }
     }

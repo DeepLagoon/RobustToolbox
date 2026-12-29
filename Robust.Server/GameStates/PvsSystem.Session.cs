@@ -74,7 +74,7 @@ internal sealed partial class PvsSystem
         _playerManager.GetPlayerStates(session.FromTick, session.PlayerStates);
         // FromTick is the real ACK for deltas, or zero for a full resynchronization.
         // A stalled client's retained history must not be resent to healthy clients.
-        _deletionHistory.CopySince(session.FromTick, session.Deletions);
+        _deletionHistory.CopySince(session.RetainHistorySince(session.FromTick), session.Deletions);
 
         // lastAck varies with each client based on lag and such, we can't just make 1 global state and send it to everyone
 
