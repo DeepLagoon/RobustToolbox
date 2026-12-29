@@ -9,6 +9,33 @@ namespace Robust.Shared.Tests.Physics
     [TestOf(typeof(B2DynamicTree<>))]
     internal sealed class B2DynamicTree_Test
     {
+        [TestCase(1025)]
+        [TestCase(1026)]
+        [TestCase(4096)]
+        public void RebuildPreservesAllCoincidentProxies(int count)
+        {
+            var tree = new B2DynamicTree<int>();
+            var box = new Box2(-1, -1, 1, 1);
+            for (var i = 0; i < count; i++)
+                tree.CreateProxy(box, 1u << (i % 2), i);
+
+            void Check()
+            {
+                var visited = new HashSet<int>();
+                tree.Query(box, uint.MaxValue, (_, value) => visited.Add(value));
+                Assert.That(visited, Is.EquivalentTo(Enumerable.Range(0, count)));
+                visited.Clear();
+                tree.Query(box, 1, (_, value) => visited.Add(value));
+                Assert.That(visited, Is.EquivalentTo(Enumerable.Range(0, count).Where(i => i % 2 == 0)));
+            }
+
+            Check();
+            Assert.That(tree.Rebuild(true), Is.EqualTo(count));
+            Check();
+            tree.Rebuild(false);
+            Check();
+        }
+
         private static Box2[] aabbs1 =
         {
             ((Box2) default).Enlarged(1), //2x2 square

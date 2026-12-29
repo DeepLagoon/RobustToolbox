@@ -1492,12 +1492,8 @@ namespace Robust.Shared.Physics
                     }
                     else
                     {
-                        Assert(stack.GetCount() < TreeStackSize - 1);
-                        if (stack.GetCount() < TreeStackSize - 1)
-                        {
-                            stack.Push(node.Child1);
-                            stack.Push(node.Child2);
-                        }
+                        stack.Push(node.Child1);
+                        stack.Push(node.Child2);
                     }
                 }
             }
@@ -1809,7 +1805,6 @@ namespace Robust.Shared.Physics
 #endif
 
 	        var stack = new GrowableStack<RebuildItem>(stackalloc RebuildItem[TreeStackSize]);
-	        var top = 0;
             AllocateNode(out var topProxy);
 
             stack.Push(new RebuildItem()
@@ -1827,7 +1822,8 @@ namespace Robust.Shared.Physics
 
 	        while (true)
 	        {
-		        ref var item = ref stack[top];
+                var top = stack.GetCount() - 1;
+                ref var item = ref stack[top];
 
 		        item.ChildCount += 1;
 
@@ -1873,7 +1869,7 @@ namespace Robust.Shared.Physics
                     }
 
 			        // Pop stack
-			        top -= 1;
+                    stack.Pop();
 		        }
 		        else
 		        {
@@ -1916,10 +1912,10 @@ namespace Robust.Shared.Physics
 			        else
 			        {
 				        Assert(count > 0);
-				        Assert(top < TreeStackSize);
 
-				        top += 1;
-				        ref var newItem = ref stack[top];
+                        // Use the growable stack for deep partitions as well.
+                        stack.Push(default);
+                        ref var newItem = ref stack[stack.GetCount() - 1];
                         AllocateNode(out var nodeIndex);
 				        newItem.NodeIndex = nodeIndex;
 				        newItem.ChildCount = -1;
@@ -2023,11 +2019,9 @@ namespace Robust.Shared.Physics
 			        // Handle children
 			        nodeIndex = node.Child1;
 
-			        Assert(stack.GetCount() < TreeStackSize);
-			        if (stack.GetCount() < TreeStackSize)
-			        {
-                        stack.Push(node.Child2);
-			        }
+                    // TreeStackSize is the initial storage, not a traversal limit.
+                    // Dropping this sibling would permanently detach its proxies.
+                    stack.Push(node.Child2);
 
                     node = ref nodes[nodeIndex];
 
