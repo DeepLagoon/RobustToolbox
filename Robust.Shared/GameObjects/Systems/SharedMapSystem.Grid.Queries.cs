@@ -95,6 +95,12 @@ public abstract partial class SharedMapSystem
 
         uid = EntityUid.Invalid;
         grid = null;
+        // Avoid constructing the search polygon in empty space. Preserve the
+        // map-grid fallback below even when the map has no grid tree yet.
+        if ((!_gridTreeQuery.TryGetComponent(mapEnt, out var mapTree) || !mapTree.Tree.MayIntersect(aabb)) &&
+            !_gridQuery.HasComp(mapEnt))
+            return false;
+
         var state = (uid, grid, worldPos, this, _transform);
 
         FindGridsIntersecting(mapEnt, aabb, ref state, static (EntityUid iUid, MapGridComponent iGrid, ref (

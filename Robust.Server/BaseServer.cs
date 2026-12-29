@@ -112,6 +112,13 @@ namespace Robust.Server
         [Dependency] private ServerTransferTestManager _transferTest = default!;
 
         private readonly Stopwatch _uptimeStopwatch = new();
+        private long _tickStartTimestamp;
+
+        public TimeSpan CurrentTickElapsed => _tickStartTimestamp == 0
+            ? TimeSpan.Zero
+            : System.Diagnostics.Stopwatch.GetElapsedTime(_tickStartTimestamp);
+
+        public TimeSpan PreviousTickDuration { get; private set; }
 
         private CommandLineArgs? _commandLineArgs;
         private Func<ILogHandler>? _logHandlerFactory;
@@ -783,6 +790,22 @@ namespace Robust.Server
         }
 
         private void Update(FrameEventArgs frameEventArgs)
+        {
+            // LastTick advances on the fixed schedule, even during catch-up. Measure
+            // actual processing instead, independently of optional timing diagnostics.
+            _tickStartTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
+            try
+            {
+                RunServerTick(frameEventArgs);
+                PreviousTickDuration = CurrentTickElapsed;
+            }
+            finally
+            {
+                _tickStartTimestamp = 0;
+            }
+        }
+
+        private void RunServerTick(FrameEventArgs frameEventArgs)
         {
             if (_tickedSinceInput && _mainLoop.Running && _network is NetManager network && network.CanDrainBetweenTicks())
                 DrainBetweenTicks(network);

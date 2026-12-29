@@ -826,7 +826,8 @@ public sealed partial class EntityLookupSystem : EntitySystem
         // Physics updates mostly move leaf entities directly on a grid or map. Their local
         // transform is already in the broadphase's coordinate system.
         if (xform.Broadphase is { Valid: true, CanCollide: true } &&
-            xform.ParentUid == broadUid && xform.GridUid == broadUid && (!recursive || xform.ChildCount == 0) &&
+            xform.ParentUid == broadUid && (xform.GridUid == broadUid || xform.MapUid == broadUid) &&
+            (!recursive || xform.ChildCount == 0) &&
             _physicsQuery.TryGetComponent(uid, out var body) && body.CanCollide)
         {
             var tree = body.BodyType == BodyType.Static ? broadphase.StaticTree : broadphase.DynamicTree;

@@ -12,6 +12,26 @@ namespace Robust.UnitTesting.Shared.Map;
 [TestFixture]
 internal sealed class MapGridMap_Tests
 {
+    [Test]
+    public void TryFindGridAtFallsBackToMapEvenWithoutGridTree()
+    {
+        var sim = RobustServerSimulation.NewSimulation().InitializeInstance();
+        var entities = sim.Resolve<IEntityManager>();
+        var maps = entities.System<SharedMapSystem>();
+        var map = maps.GetMapOrInvalid(sim.CreateMap().MapId);
+
+        Assert.That(maps.TryFindGridAt(map, default, out _, out _), Is.False);
+        var mapGrid = entities.AddComponent<MapGridComponent>(map);
+        Assert.That(maps.TryFindGridAt(map, default, out var found, out var grid), Is.True);
+        Assert.That(found, Is.EqualTo(map));
+        Assert.That(grid, Is.SameAs(mapGrid));
+
+        entities.RemoveComponent<GridTreeComponent>(map);
+        Assert.That(maps.TryFindGridAt(map, default, out found, out grid), Is.True);
+        Assert.That(found, Is.EqualTo(map));
+        Assert.That(grid, Is.SameAs(mapGrid));
+    }
+
     /// <summary>
     /// Asserts FindGrids only returns the map once.
     /// </summary>

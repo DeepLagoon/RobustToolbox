@@ -21,6 +21,17 @@ namespace Robust.Server
         string ServerName { get; }
 
         /// <summary>
+        /// Wall time since the server began processing this tick, or zero outside a tick.
+        /// Excludes idle time and scheduler backlog. Read on the simulation thread.
+        /// </summary>
+        TimeSpan CurrentTickElapsed { get; }
+
+        /// <summary>
+        /// Elapsed server work in the previous tick, including game state submission.
+        /// </summary>
+        TimeSpan PreviousTickDuration { get; }
+
+        /// <summary>
         ///     Sets up the server, loads the game, gets ready for client connections.
         /// </summary>
         /// <returns></returns>

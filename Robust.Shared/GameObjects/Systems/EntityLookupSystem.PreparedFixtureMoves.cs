@@ -29,14 +29,14 @@ public sealed partial class EntityLookupSystem
     private bool _preparedFixtureMoveUsed;
 
     // Runs while the solver owns a read-only view of fixtures and transforms. Only the
-    // common grid-local leaf case uses this path, matching AddOrUpdateEntityTreeDown.
+    // common grid- or map-local leaf case uses this path, matching AddOrUpdateEntityTreeDown.
     internal PreparedFixtureMove PrepareFixtureMove(Entity<PhysicsComponent, TransformComponent> entity,
         Vector2 positionDelta, float angleDelta)
     {
         var (uid, body, xform) = entity;
         if (!body.CanCollide || xform.Anchored || xform.ChildCount != 0 ||
             xform.Broadphase is not { Valid: true, CanCollide: true } broadphase ||
-            broadphase.Uid != xform.ParentUid || broadphase.Uid != xform.GridUid ||
+            broadphase.Uid != xform.ParentUid || (broadphase.Uid != xform.GridUid && broadphase.Uid != xform.MapUid) ||
             !_fixturesQuery.TryComp(uid, out var fixtures) || fixtures.Fixtures.Count != 1)
             return default;
 

@@ -139,6 +139,11 @@ namespace Robust.Shared.Physics
         /// </summary>
         private Proxy _root;
 
+        // A negative result is the same early exit as the first iteration of Query.
+        // Never use this as a positive collision result.
+        internal bool MayIntersect(in Box2 bounds)
+            => _root != Proxy.Free && _nodes[_root].Aabb.Intersects(bounds);
+
         /// <summary>
         /// The number of nodes.
         /// </summary>
