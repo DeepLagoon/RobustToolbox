@@ -140,23 +140,15 @@ internal abstract class TransferImplWebSocket : BaseTransferImpl
     {
         while (!cancel.IsCancellationRequested)
         {
-            var buf = ArrayPool<byte>.Shared.Rent(BufferSize);
-            ValueWebSocketReceiveResult result;
-            try
-            {
-                result = await ws.ReceiveAsync(buf.AsMemory(), cancel).ConfigureAwait(false);
-                BaseTransferManager.ReceivedDataMetrics.Inc(result.Count);
-                if (result.MessageType != WebSocketMessageType.Binary)
-                    throw new ProtocolViolationException("Data must be binary!");
+            var buf = new byte[BufferSize];
+            var result = await ws.ReceiveAsync(buf.AsMemory(), cancel).ConfigureAwait(false);
 
-                await channel.WriteAsync(new ArraySegment<byte>(buf, 0, result.Count), cancel).ConfigureAwait(false);
-            }
-            catch
-            {
-                // Ownership transfers to the reader only after WriteAsync succeeds.
-                ArrayPool<byte>.Shared.Return(buf);
-                throw;
-            }
+            BaseTransferManager.ReceivedDataMetrics.Inc(result.Count);
+
+            if (result.MessageType != WebSocketMessageType.Binary)
+                throw new ProtocolViolationException("Data must be binary!");
+
+            await channel.WriteAsync(new ArraySegment<byte>(buf, 0, result.Count), cancel).ConfigureAwait(false);
 
             if (result.EndOfMessage)
                 break;

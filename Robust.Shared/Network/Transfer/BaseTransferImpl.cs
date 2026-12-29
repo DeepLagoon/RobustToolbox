@@ -1,5 +1,4 @@
 ﻿using System;
-using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
@@ -128,6 +127,9 @@ internal abstract class BaseTransferImpl(ISawmill sawmill, BaseTransferManager p
         }
     }
 
+    // Content has access to these streams and can use them after disposal or from multiple threads.
+    // So these never return buffers to the array pool.
+
     private sealed class ReceiveStream : SaneStream
     {
         private readonly ChannelReader<ArraySegment<byte>> _bufferChannel;
@@ -150,11 +152,7 @@ internal abstract class BaseTransferImpl(ISawmill sawmill, BaseTransferManager p
             {
                 if (_currentBuffer.Array == null || _currentBuffer.Count <= 0)
                 {
-                    if (_currentBuffer.Array != null)
-                    {
-                        ArrayPool<byte>.Shared.Return(_currentBuffer.Array);
-                        _currentBuffer = default;
-                    }
+                    _currentBuffer = default;
 
                     if (!_bufferChannel.TryRead(out _currentBuffer))
                     {
@@ -189,11 +187,7 @@ internal abstract class BaseTransferImpl(ISawmill sawmill, BaseTransferManager p
             {
                 if (_currentBuffer.Array == null || _currentBuffer.Count <= 0)
                 {
-                    if (_currentBuffer.Array != null)
-                    {
-                        ArrayPool<byte>.Shared.Return(_currentBuffer.Array);
-                        _currentBuffer = default;
-                    }
+                    _currentBuffer = default;
 
                     if (!_bufferChannel.TryRead(out _currentBuffer))
                     {
@@ -241,25 +235,17 @@ internal abstract class BaseTransferImpl(ISawmill sawmill, BaseTransferManager p
 
             return _bufferChannel.TryRead(out _currentBuffer);
         }
-
-        protected override void Dispose(bool disposing)
-        {
-            base.Dispose(disposing);
-
-            if (disposing && _currentBuffer.Array != null)
-                ArrayPool<byte>.Shared.Return(_currentBuffer.Array);
-        }
     }
 
     protected abstract class ChunkedSendStream : SaneStream
     {
         protected readonly BaseTransferImpl Parent;
         private readonly long _id;
-        private int _disposed;
         private readonly string _key;
 
-        private readonly byte[] _headerBuffer;
-        private readonly byte[] _dataBuffer;
+        private readonly byte[] _headerBuffer = new byte[MaxHeaderSize];
+        private readonly byte[] _dataBuffer = new byte[BufferSize];
+        private int _disposed;
         private bool _isFirstTransmission = true;
         private int _bufferPos;
 
@@ -275,13 +261,12 @@ internal abstract class BaseTransferImpl(ISawmill sawmill, BaseTransferManager p
             Parent = parent;
             _id = id;
             _key = key;
-
-            _headerBuffer = ArrayPool<byte>.Shared.Rent(MaxHeaderSize);
-            _dataBuffer = ArrayPool<byte>.Shared.Rent(BufferSize);
         }
 
         public override void Write(ReadOnlySpan<byte> buffer)
         {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
             while (buffer.Length > 0)
             {
                 var remainingBufferSpace = _dataBuffer.AsSpan(_bufferPos);
@@ -302,6 +287,8 @@ internal abstract class BaseTransferImpl(ISawmill sawmill, BaseTransferManager p
             ReadOnlyMemory<byte> buffer,
             CancellationToken cancellationToken = default)
         {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
             while (buffer.Length > 0)
             {
                 var remainingBufferSpace = _dataBuffer.AsSpan(_bufferPos);
@@ -391,36 +378,18 @@ internal abstract class BaseTransferImpl(ISawmill sawmill, BaseTransferManager p
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0)
                 return;
+
             GC.SuppressFinalize(this);
-            try
-            {
-                FlushAsync(finish: true).AsTask().Wait();
-            }
-            finally
-            {
-                DisposeCore();
-            }
+            FlushAsync(finish: true).AsTask().Wait();
         }
 
         public override async ValueTask DisposeAsync()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0)
                 return;
-            GC.SuppressFinalize(this);
-            try
-            {
-                await FlushAsync(finish: true).ConfigureAwait(false);
-            }
-            finally
-            {
-                DisposeCore();
-            }
-        }
 
-        private void DisposeCore()
-        {
-            ArrayPool<byte>.Shared.Return(_dataBuffer);
-            ArrayPool<byte>.Shared.Return(_headerBuffer);
+            GC.SuppressFinalize(this);
+            await FlushAsync(finish: true).ConfigureAwait(false);
         }
 
         ~ChunkedSendStream()
