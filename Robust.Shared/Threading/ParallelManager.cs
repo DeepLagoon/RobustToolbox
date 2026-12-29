@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Threading;
 using Microsoft.Extensions.ObjectPool;
 using Robust.Shared.Configuration;
@@ -64,6 +64,12 @@ public interface IParallelManager
     /// <returns>A wait handle that signals when the job is complete.</returns>
     WaitHandle Process(IParallelBulkRobustJob jobs, int amount);
 }
+
+/// <summary>
+/// Opt into executing the last batch on the calling thread during ProcessNow.
+/// Earlier batches may still be running. Asynchronous Process always queues all batches.
+/// </summary>
+internal interface IParallelJobWithCaller : IParallelBulkRobustJob;
 
 internal interface IParallelManagerInternal : IParallelManager
 {
@@ -184,7 +190,7 @@ internal sealed partial class ParallelManager : IParallelManagerInternal
             return;
         }
 
-        var tracker = InternalProcess(job, amount);
+        var tracker = InternalProcess(job, amount, job is IParallelJobWithCaller);
         tracker.Event.WaitHandle.WaitOne();
         _trackerPool.Return(tracker);
     }
@@ -207,7 +213,7 @@ internal sealed partial class ParallelManager : IParallelManagerInternal
     /// Runs a parallel job internally. Used so we can pool the tracker task for ProcessParallelNow
     /// and not rely on external callers to return it where they don't want to wait.
     /// </summary>
-    private ParallelTracker InternalProcess(IParallelRangeRobustJob job, int amount)
+    private ParallelTracker InternalProcess(IParallelRangeRobustJob job, int amount, bool runLastOnCaller = false)
     {
         var batches = (int) MathF.Ceiling(amount / (float) job.BatchSize);
         var batchSize = job.BatchSize;
@@ -228,6 +234,14 @@ internal sealed partial class ParallelManager : IParallelManagerInternal
             var start = i * batchSize;
             var end = Math.Min(start + batchSize, amount);
             var subJob = GetParallelJob(job, start, end, tracker);
+
+            // Submit all other work first. Use the same wrapper for error reporting,
+            // completion accounting and pool return as on worker threads.
+            if (runLastOnCaller && i == batches - 1)
+            {
+                subJob.Execute();
+                break;
+            }
 
             // From what I can tell preferLocal is more of a !forceGlobal flag.
             // Also UnsafeQueue should be fine as long as we don't use async locals.

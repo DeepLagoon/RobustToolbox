@@ -975,7 +975,7 @@ public abstract partial class SharedPhysicsSystem
         }
     }
 
-    private sealed class SolveIslandsJob : IParallelBulkRobustJob
+    private sealed class SolveIslandsJob : IParallelJobWithCaller
     {
         public SharedPhysicsSystem System = default!;
         public SolverData Data;

@@ -9,6 +9,75 @@ namespace Robust.UnitTesting.Shared.Threading;
 [TestFixture, NonParallelizable]
 public sealed class ParallelManagerConfigurationTests
 {
+    private class RecordingJob(int count) : IParallelBulkRobustJob
+    {
+        public int BatchSize => 3;
+        public int MinimumBatchParallel => 1;
+        public readonly int[] Visits = new int[count];
+        public readonly int[] Threads = new int[count];
+
+        public void ExecuteRange(int startIndex, int endIndex)
+        {
+            for (var i = startIndex; i < endIndex; i++)
+            {
+                Threads[i] = Environment.CurrentManagedThreadId;
+                Interlocked.Increment(ref Visits[i]);
+            }
+        }
+    }
+
+    private sealed class JoiningJob(int count) : RecordingJob(count), IParallelJobWithCaller;
+
+    [TestCase(0)]
+    [TestCase(1)]
+    [TestCase(3)]
+    [TestCase(4)]
+    [TestCase(9)]
+    [TestCase(11)]
+    public void ProcessNowJoinsOnlyTheLastBatch(int count)
+    {
+        var manager = CreateManager();
+        var caller = Environment.CurrentManagedThreadId;
+        // Reuse the tracker across different jobs, including a partial final batch.
+        for (var pass = 0; pass < 3; pass++)
+        {
+            var job = new JoiningJob(count);
+            manager.ProcessNow(job, count);
+            var last = (count - 1) / job.BatchSize * job.BatchSize;
+            for (var i = 0; i < count; i++)
+            {
+                Assert.That(job.Visits[i], Is.EqualTo(1));
+                Assert.That(job.Threads[i] == caller, Is.EqualTo(i >= last));
+            }
+        }
+    }
+
+    [Test]
+    public void AsynchronousAndOrdinaryJobsKeepAllParallelBatchesOnWorkers()
+    {
+        var manager = CreateManager();
+        var caller = Environment.CurrentManagedThreadId;
+        var ordinary = new RecordingJob(8);
+        manager.ProcessNow(ordinary, ordinary.Visits.Length);
+        Assert.That(ordinary.Visits, Is.All.EqualTo(1));
+        Assert.That(ordinary.Threads, Has.None.EqualTo(caller));
+
+        var asyncJob = new JoiningJob(8);
+        var handle = manager.Process(asyncJob, asyncJob.Visits.Length);
+        Assert.That(handle.WaitOne(TimeSpan.FromSeconds(10)), Is.True);
+        Assert.That(asyncJob.Visits, Is.All.EqualTo(1));
+        Assert.That(asyncJob.Threads, Has.None.EqualTo(caller));
+    }
+
+    private static IParallelManager CreateManager()
+    {
+        var simulation = RobustServerSimulation.NewSimulation().InitializeInstance();
+        var parallel = new ParallelManager();
+        simulation.Collection.InjectDependencies(parallel, oneOff: true);
+        parallel.Initialize();
+        return parallel;
+    }
+
     [Test]
     public void ConfiguringParallelismPreservesTheGlobalThreadPool()
     {
