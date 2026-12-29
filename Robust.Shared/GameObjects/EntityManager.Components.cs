@@ -458,7 +458,17 @@ namespace Robust.Shared.GameObjects
             if (denseIndex >= 0)
             {
                 var array = _entTraitJaggedArray[denseIndex];
-                array.EnsureCapacity(uid.Id);
+                // Arch resizes and copies the whole bucket table when it grows.
+                // Reserve empty descriptors, not component storage, and limit
+                // unused capacity to 1024 buckets per dense component type.
+                var capacity = array.Capacity;
+                if (uid.Id >= capacity)
+                {
+                    var growth = Math.Min(capacity, DenseBucketSize * 1024);
+                    var last = capacity <= int.MaxValue - growth ? capacity + growth - 1 : uid.Id;
+                    array.EnsureCapacity(Math.Max(uid.Id, last));
+                }
+
                 array.Add(uid.Id, component);
             }
 

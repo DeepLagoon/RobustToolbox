@@ -19,7 +19,7 @@ public abstract partial class EntityManager
     /// <summary>
     /// Archetype index of each entity, by <see cref="EntityUid.Id"/>.
     /// </summary>
-    private readonly JaggedArray<int> _entArchetypes = new(ArchetypeBucketSize, NoArchetype, ArchetypeBucketSize);
+    private readonly EntityArchetypeIndex _entArchetypes = new();
 
     /// <summary>
     /// Archetypes by index. Index 0 is the empty archetype.
@@ -57,7 +57,7 @@ public abstract partial class EntityManager
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal int GetArchetypeIndex(EntityUid uid)
     {
-        return uid.Id < _entArchetypes.Capacity ? _entArchetypes[uid.Id] : NoArchetype;
+        return _entArchetypes[uid.Id];
     }
 
     /// <summary>
@@ -102,14 +102,12 @@ public abstract partial class EntityManager
         if (ArchetypeCount == 0)
             InternArchetype([]);
 
-        _entArchetypes.EnsureCapacity(uid.Id + 1);
-        _entArchetypes[uid.Id] = 0;
+        _entArchetypes.Add(uid.Id);
     }
 
     internal void ArchetypeRemoveEntity(EntityUid uid)
     {
-        if (uid.Id < _entArchetypes.Capacity)
-            _entArchetypes[uid.Id] = NoArchetype;
+        _entArchetypes.Remove(uid.Id);
     }
 
     internal void ArchetypeAddComponent(EntityUid uid, CompIdx idx)
