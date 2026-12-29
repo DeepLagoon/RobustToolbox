@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace Robust.Server.GameStates;
 
@@ -74,6 +75,14 @@ internal sealed class PvsSessionMemory
             page[index & PageMask] = default;
     }
 
+    // Called only at a barrier with no readers or deletion workers. Preserve all
+    // four tick fields, including a byte-deferred entry with no LastSeen or ACK.
+    internal void TrimEmptyPage(int index)
+    {
+        if (_pages[index] is { } page && !MemoryMarshal.AsBytes(page.AsSpan()).ContainsAnyExcept((byte) 0))
+            _pages[index] = null;
+    }
+
     public void Clear() => Array.Clear(_pages);
 
     public void Release()
@@ -82,5 +91,5 @@ internal sealed class PvsSessionMemory
         CurrentSize = 0;
     }
 
-    private static int PageCount(int size) => (int)(((long)size + PageMask) >> PageShift);
+    internal static int PageCount(int size) => (int)(((long)size + PageMask) >> PageShift);
 }

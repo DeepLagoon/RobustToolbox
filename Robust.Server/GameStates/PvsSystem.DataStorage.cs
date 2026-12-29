@@ -17,6 +17,10 @@ internal sealed partial class PvsSystem
     // This is used for asserts.
     private HashSet<PvsIndex> _assignedEnts = new();
 
+    // DebugTools.Assert omits the set mutations in Release. Keep an independent
+    // scalar count through the same quarantine boundary for memory diagnostics.
+    private int _assignedEntityCount;
+
     /// <summary>
     /// Recently returned indexes from deleted entities. These get moved to <see cref="_pendingReturns"/> before
     /// moving back into the free list.
@@ -29,6 +33,12 @@ internal sealed partial class PvsSystem
     /// write data to deleted entities.
     /// </summary>
     private List<PvsIndex> _pendingReturns = new();
+
+    // Candidate pages are shared by all viewers. A page may occur only once,
+    // even during continuous retirement of large grids.
+    internal const uint RetiredPageGraceSeconds = 15;
+    private readonly Queue<int> _retiredPages = new();
+    private GameTick[] _retiredPageDue = [];
 
     /// <summary>
     /// Tick at which the <see cref="_pendingReturns"/> were last processed.
@@ -73,6 +83,7 @@ internal sealed partial class PvsSystem
         Log.Debug($"Growing PvsData memory from {initial} -> {newSize} entities");
 
         _metadataMemory.Expand(newSize);
+        Array.Resize(ref _retiredPageDue, PvsSessionMemory.PageCount(newSize));
         foreach (var playerSession in PlayerData.Values)
         {
             playerSession.DataMemory.Resize(newSize);
@@ -128,8 +139,11 @@ internal sealed partial class PvsSystem
 
         _incomingReturns.Clear();
         _pendingReturns.Clear();
+        _retiredPages.Clear();
+        _retiredPageDue = [];
         _deletionJob.ToClear.Clear();
         _assignedEnts.Clear();
+        _assignedEntityCount = 0;
 
         // Remove all pointers stored in any player's PVS send-histories. Required to avoid accidentally writing to
         // invalid bits of memory while processing late game-state acks. This also forces all players to receive a full
@@ -149,6 +163,7 @@ internal sealed partial class PvsSystem
     private void ResetDataMemory()
     {
         _dataFreeListHead = PvsIndex.Invalid;
+        _retiredPageDue = new GameTick[PvsSessionMemory.PageCount(_metadataMemory.CurrentSize)];
         InitializeFreeList(_metadataMemory.GetSpan<PvsMetadataFreeLink>(), 0, ref _dataFreeListHead);
     }
 
@@ -259,6 +274,7 @@ internal sealed partial class PvsSystem
         }
 
         var index = _dataFreeListHead;
+        _assignedEntityCount++;
         DebugTools.Assert(_assignedEnts.Add(index));
         ref var metadata = ref _metadataMemory.GetRef(index.Index);
         ref var freeLink = ref Unsafe.As<PvsMetadata, PvsMetadataFreeLink>(ref metadata);
@@ -323,10 +339,15 @@ internal sealed partial class PvsSystem
         WaitDeletionTask();
 
         _lastReturn = curTick;
+        var due = curTick + _gameTiming.TickRate * RetiredPageGraceSeconds;
 
         foreach (var index in CollectionsMarshal.AsSpan(_deletionJob.ToClear))
         {
             ReturnEntity(index);
+            var page = index.Index / PvsSessionMemory.EntriesPerPage;
+            if (_retiredPageDue[page] == GameTick.Zero)
+                _retiredPages.Enqueue(page);
+            _retiredPageDue[page] = due;
         }
         _deletionJob.ToClear.Clear();
 
@@ -336,6 +357,7 @@ internal sealed partial class PvsSystem
         if (_deletionJob.ToClear.Count == 0)
             return;
 
+        _assignedEntityCount -= _deletionJob.ToClear.Count;
         foreach (var index in CollectionsMarshal.AsSpan(_deletionJob.ToClear))
         {
             DebugTools.Assert(_assignedEnts.Remove(index));
@@ -347,10 +369,29 @@ internal sealed partial class PvsSystem
         // PendingUpdates is an ordinary Dictionary also used by current ACK/state
         // processing. Remove tombstones on the game thread before deletion workers
         // start; neither workers nor parallel entity jobs may mutate that dictionary.
+        var metadata = _metadataMemory.GetSpan();
         foreach (var session in PlayerData.Values)
         {
-            if (session.PendingUpdates.Count == 0) continue;
-            foreach (var index in _deletionJob.ToClear) session.PendingUpdates.Remove(index);
+            var pending = session.PendingUpdates;
+            if (pending.Count == 0)
+                continue;
+
+            // Prefer a small retirement batch. For large unloads, scan the
+            // recipient's sparse dictionary against the tombstones above.
+            // Capacity bounds the work even if many dictionary slots are free.
+            if (_deletionJob.ToClear.Count <= pending.EnsureCapacity(0))
+            {
+                foreach (var index in CollectionsMarshal.AsSpan(_deletionJob.ToClear))
+                    pending.Remove(index);
+                continue;
+            }
+
+            // Dictionary.Remove preserves active enumerators on .NET Core.
+            foreach (var entry in pending)
+            {
+                if (metadata[entry.Key.Index].NetEntity == NetEntity.Invalid)
+                    pending.Remove(entry.Key);
+            }
         }
 
         if (_deletionJob.ToClear.Count > 16 && PlayerData.Count > 0)
@@ -363,6 +404,30 @@ internal sealed partial class PvsSystem
         foreach (var index in CollectionsMarshal.AsSpan(_deletionJob.ToClear))
         {
             ClearEntityPvsData(index);
+        }
+    }
+
+    // Limit the scan to roughly 1 MiB per frame across all sessions. Pages
+    // reused since retirement are checked against the current data, not a count
+    // inferred from a previous snapshot.
+    private void TrimRetiredPages()
+    {
+        var budget = Math.Clamp(256 / Math.Max(1, PlayerData.Count), 1, 16);
+        var count = Math.Min(budget, _retiredPages.Count);
+        for (var i = 0; i < count; i++)
+        {
+            var page = _retiredPages.Dequeue();
+            // The allocator reuses just-returned slots first. Avoid freeing and
+            // allocating the same pages every time a busy map unloads and reloads.
+            if (_gameTiming.CurTick < _retiredPageDue[page])
+            {
+                _retiredPages.Enqueue(page);
+                continue;
+            }
+
+            _retiredPageDue[page] = GameTick.Zero;
+            foreach (var session in PlayerData.Values)
+                session.DataMemory.TrimEmptyPage(page);
         }
     }
 

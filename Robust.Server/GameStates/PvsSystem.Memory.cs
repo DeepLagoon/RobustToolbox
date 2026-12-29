@@ -11,8 +11,9 @@ internal sealed partial class PvsSystem
         counters.Add("pvs.sessions", PlayerData.Count);
         counters.Add("pvs.deletions", _deletionHistory.Count);
         counters.Add("pvs.deletion_capacity", _deletionHistory.Capacity);
-        counters.Add("pvs.assigned_entities", _assignedEnts.Count);
+        counters.Add("pvs.assigned_entities", _assignedEntityCount);
         counters.Add("pvs.pending_returns", _pendingReturns.Count);
+        counters.Add("pvs.retired_pages_pending", _retiredPages.Count);
         counters.Add("pvs.incoming_returns", _incomingReturns.Count);
         counters.Add("pvs.metadata_native_bytes", (long)(_metadataMemory?.CurrentSize ?? 0) * Unsafe.SizeOf<PvsMetadata>());
         long sessionLogicalBytes = 0, sessionPages = 0;

@@ -550,6 +550,11 @@ internal sealed partial class PvsSystem : EntitySystem
             }
         }
         _disconnected.Clear();
+
+        // Process a bounded amount at the existing send/leave barrier. Do
+        // not wait for outstanding retirement work solely to reclaim pages.
+        if (_retiredPages.Count != 0 && TryFinishDeletionTask(0))
+            TrimRetiredPages();
     }
 
     private WaitHandle? _sendTask;
@@ -566,11 +571,16 @@ internal sealed partial class PvsSystem : EntitySystem
         _leaveTask = null;
     }
 
-    private void WaitDeletionTask()
+    private void WaitDeletionTask() => TryFinishDeletionTask(Timeout.Infinite);
+
+    private bool TryFinishDeletionTask(int timeout)
     {
-        _deletionTask?.WaitOne();
+        if (_deletionTask != null && !_deletionTask.WaitOne(timeout))
+            return false;
+
         _deletionTask = null;
         _deletionJob.Sessions.Clear();
+        return true;
     }
 
     internal void CacheSessionData(ICommonSession[] players)

@@ -159,6 +159,11 @@ internal sealed partial class PvsSystem
             ref var data = ref sessionData.GetRef(intPtr.Index);
             DebugTools.AssertNotEqual(data.LastSeen, GameTick.Zero);
             DebugTools.Assert(data.LastSeen >= ackedTick); // LastSent may equal ackedTick if the packet was sent reliably.
+            // Leaving clears any deferred-update record. A late visibility ACK
+            // from before that departure can no longer prove state delivery.
+            // Keep the last proven baseline for re-entry, even after another ACK.
+            if (ackedTick < data.LastLeftView)
+                continue;
             if (hasPending)
                 AcknowledgeEntityUpdate(session, intPtr, ref data, ackedTick);
             else

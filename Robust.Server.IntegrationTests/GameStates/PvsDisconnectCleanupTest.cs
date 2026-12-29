@@ -5,6 +5,7 @@ using System.Numerics;
 using System.Reflection;
 using System.Threading.Tasks;
 using NUnit.Framework;
+using Robust.Server.Diagnostics;
 using Robust.Server.GameStates;
 using Robust.Shared;
 using Robust.Shared.GameObjects;
@@ -43,7 +44,9 @@ public sealed class PvsDisconnectCleanupTest : RobustIntegrationTest
                 data.DataMemory.GetRef(keep.Index).LastSeen = new GameTick(17);
                 foreach (var index in indexes.Append(keep))
                 {
-                    data.PendingUpdates.Add(index, new(GameTick.Zero, new GameTick(1), GameTick.Zero));
+                    // Exercise both the dense retirement list and sparse pending-update path.
+                    if (session != sessions[0] || index == keep || index.Index % 16 == 0)
+                        data.PendingUpdates.Add(index, new(GameTick.Zero, new GameTick(1), GameTick.Zero));
                     if (index == keep) continue;
                     ref var entry = ref data.DataMemory.GetRef(index.Index);
                     entry.LastSeen = new GameTick(10); entry.LastLeftView = new GameTick(11);
@@ -63,8 +66,16 @@ public sealed class PvsDisconnectCleanupTest : RobustIntegrationTest
                 }
                 typeof(PvsSystem).GetMethod("ProcessDeletions", flags)!.Invoke(pvs, null);
             }
+            var collect = typeof(PvsSystem).GetMethod("CollectMemoryCounters", flags)!
+                .CreateDelegate<Action<MemoryDiagnosticCounters>>(pvs);
+            var counters = new MemoryDiagnosticCounters();
             Process(); // Quarantine before retired indices are touched by workers.
+            collect(counters);
+            var assigned = counters.Values["pvs.assigned_entities"];
+            Assert.That(assigned, Is.GreaterThanOrEqualTo(indexes.Length + 1));
             Process();
+            collect(counters);
+            Assert.That(counters.Values["pvs.assigned_entities"], Is.EqualTo(assigned - indexes.Length));
             var job = typeof(PvsSystem).GetField("_deletionJob", flags)!.GetValue(pvs)!;
             Assert.That(job.GetType().GetProperty("Count")!.GetValue(job), Is.EqualTo(players),
                 "A mutable recipient region must belong to exactly one deletion work item.");
@@ -88,6 +99,24 @@ public sealed class PvsDisconnectCleanupTest : RobustIntegrationTest
                 }
             }
             Process(); // Return fully cleared cells to the free list.
+            pvs.ProcessDisconnections();
+            Assert.That(pvs.PlayerData[sessions[0]].DataMemory.AllocatedPageCount, Is.GreaterThan(1),
+                "Keep recently returned pages available during rapid map replacement.");
+
+            // At 200 viewers the per-frame allowance is only one of the five pages.
+            var clean = typeof(PvsSystem).GetMethod("CleanupDirty", flags)!.CreateDelegate<Action>(pvs);
+            for (var i = 0; i < server.Timing.TickRate * PvsSystem.RetiredPageGraceSeconds; i++)
+            {
+                clean();
+                server.Timing.CurTick += 1;
+            }
+            for (var i = 0; i < 5; i++)
+                pvs.ProcessDisconnections();
+            collect(counters);
+            Assert.That(counters.Values["pvs.retired_pages_pending"], Is.Zero);
+            foreach (var session in sessions)
+                Assert.That(pvs.PlayerData[session].DataMemory.AllocatedPageCount, Is.EqualTo(1),
+                    "A connected recipient should keep only the page containing its live entity.");
             var replacement = entities.SpawnEntity(null, new EntityCoordinates(map, Vector2.Zero));
             var reused = entities.GetComponent<MetaDataComponent>(replacement).PvsData;
             Assert.That(indexes, Does.Contain(reused));
@@ -133,6 +162,33 @@ public sealed class PvsDisconnectCleanupTest : RobustIntegrationTest
             pvs.ProcessDisconnections();
             Assert.That(pending, Is.Empty);
         });
+    }
+
+    [Test]
+    public void ReclamationPreservesEveryKindOfLiveEntryAndHandlesReusedSlots()
+    {
+        const int stride = PvsSessionMemory.EntriesPerPage;
+        var memory = new PvsSessionMemory(5 * stride);
+        memory.GetRef(0).LastSeen = new GameTick(2);
+        memory.GetRef(stride + 1).LastLeftView = new GameTick(3);
+        memory.GetRef(3 * stride - 1).EntityLastAcked = new GameTick(4);
+        memory.GetRef(3 * stride).ByteDeferredTick = new GameTick(5);
+        memory.GetRef(4 * stride).LastSeen = new GameTick(6);
+        memory.ClearEntry(4 * stride);
+        memory.Resize(6 * stride);
+        for (var i = 0; i < 6; i++)
+            memory.TrimEmptyPage(i);
+
+        Assert.That(memory.AllocatedPageCount, Is.EqualTo(4));
+        Assert.That(memory.Read(0).LastSeen.Value, Is.EqualTo(2u));
+        Assert.That(memory.Read(stride + 1).LastLeftView.Value, Is.EqualTo(3u));
+        Assert.That(memory.Read(3 * stride - 1).EntityLastAcked.Value, Is.EqualTo(4u));
+        Assert.That(memory.Read(3 * stride).ByteDeferredTick.Value, Is.EqualTo(5u));
+        Assert.That(memory.Read(4 * stride).LastSeen.Value, Is.Zero);
+
+        memory.GetRef(4 * stride).LastSeen = new GameTick(7);
+        memory.TrimEmptyPage(4);
+        Assert.That(memory.Read(4 * stride).LastSeen.Value, Is.EqualTo(7u));
     }
 
     [Test]

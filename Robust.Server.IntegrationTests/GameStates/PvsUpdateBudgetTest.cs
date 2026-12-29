@@ -91,4 +91,97 @@ public sealed class PvsUpdateBudgetTest : RobustIntegrationTest
             });
         }
     }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task LateVisibilityAckAfterLeavingCannotHideAChangeOnReentry(bool asyncPvs)
+    {
+        await using var pair = await StartConnectedPair(new() { Pool = false }, new() { Pool = false });
+        var (client, server) = pair;
+        await RunTicksSync(server, client, 10);
+        var entities = new EntityUid[12];
+        var net = new NetEntity[entities.Length];
+        var viewer = EntityUid.Invalid;
+        await server.WaitPost(() =>
+        {
+            server.CfgMan.SetCVar(CVars.NetPVS, true);
+            server.CfgMan.SetCVar(CVars.NetPvsAsync, asyncPvs);
+            var map = server.System<SharedMapSystem>().CreateMap();
+            viewer = server.EntMan.SpawnAttachedTo(null, new EntityCoordinates(map, Vector2.Zero));
+            var session = server.PlayerMan.Sessions.Single();
+            server.PlayerMan.SetAttachedEntity(session, viewer);
+            server.PlayerMan.JoinGame(session);
+            for (var i = 0; i < entities.Length; i++)
+            {
+                entities[i] = server.EntMan.SpawnAttachedTo(null, new EntityCoordinates(map, new Vector2(11, i * .01f)));
+                net[i] = server.EntMan.GetNetEntity(entities[i]);
+            }
+        });
+        await RunTicksSync(server, client, 30);
+
+        var states = server.ResolveDependency<IServerGameStateManager>();
+        var ack = states.ClientAck!;
+        var heldTick = GameTick.Zero;
+        var received = false;
+        try
+        {
+            await server.WaitPost(() =>
+            {
+                server.CfgMan.SetCVar(PvsUpdateCVars.Limit, 1);
+                heldTick = server.Timing.CurTick;
+                states.ClientAck = (session, tick) =>
+                {
+                    if (tick < heldTick)
+                        ack(session, tick);
+                    else if (tick == heldTick)
+                        received = true;
+                };
+
+                for (var i = 0; i < entities.Length; i++)
+                    server.System<MetaDataSystem>().SetEntityName(entities[i], $"new-{i}");
+            });
+            await RunTicksSync(server, client, 1);
+            await server.WaitAssertion(() =>
+            {
+                var pvs = server.System<PvsSystem>();
+                pvs.ProcessDisconnections();
+                var data = pvs.PlayerData[server.PlayerMan.Sessions.Single()];
+                Assert.That(data.LastSerializedTick, Is.EqualTo(heldTick));
+                Assert.That(data.PendingUpdates, Is.Not.Empty);
+                // Only move the eye. The withheld objects will not be dirtied again.
+                server.System<SharedTransformSystem>().SetLocalPosition(viewer, new Vector2(200, 200));
+            });
+            await RunTicksSync(server, client, 5);
+            await server.WaitAssertion(() =>
+            {
+                var pvs = server.System<PvsSystem>();
+                pvs.ProcessDisconnections();
+                var session = server.PlayerMan.Sessions.Single();
+                Assert.That(pvs.PlayerData[session].PendingUpdates, Is.Empty);
+                Assert.That(received, Is.True);
+                ack(session, heldTick);
+            });
+            await RunTicksSync(server, client, 1);
+        }
+        finally
+        {
+            await server.WaitPost(() => states.ClientAck = ack);
+        }
+
+        await server.WaitPost(() =>
+        {
+            server.CfgMan.SetCVar(PvsUpdateCVars.Limit, 0);
+            server.System<SharedTransformSystem>().SetLocalPosition(viewer, Vector2.Zero);
+        });
+        await RunTicksSync(server, client, 20);
+        await client.WaitAssertion(() =>
+        {
+            for (var i = 0; i < net.Length; i++)
+            {
+                var metadata = client.MetaData(client.EntMan.GetEntity(net[i]));
+                Assert.That(metadata.Flags.HasFlag(MetaDataFlags.Detached), Is.False);
+                Assert.That(metadata.EntityName, Is.EqualTo($"new-{i}"));
+            }
+        });
+    }
 }

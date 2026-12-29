@@ -69,8 +69,8 @@ internal sealed partial class PvsSystem
                 session.LeftView.Add(meta.NetEntity);
 
             data.LastLeftView = toTick;
-            // A re-entry builds from EntityLastAcked, so no held visibility-only
-            // baseline is needed once the entity has actually left the view.
+            // The ACK path ignores visibility received before this departure,
+            // so re-entry can safely use EntityLastAcked without this dictionary.
             session.PendingUpdates.Remove(intPtr);
         }
 
