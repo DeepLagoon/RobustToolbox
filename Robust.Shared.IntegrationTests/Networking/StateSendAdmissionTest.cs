@@ -146,8 +146,10 @@ public sealed class StateSendAdmissionTest
         typeof(NetPeer).GetField("_pendingSends", BindingFlags.Instance | BindingFlags.NonPublic)!
             .SetValue(peer, retries);
         Assert.That(peer.SocketPendingBytes, Is.GreaterThan(0));
-        Assert.That(NetManager.CheckStateSendCapacity(slowChannel, 0), Is.EqualTo(NetManager.StateSendBlock.ReliableSlots));
-        Assert.That(NetManager.CheckStateSendCapacity(fastChannel, 0), Is.EqualTo(NetManager.StateSendBlock.None));
+        Assert.That(NetManager.CheckStateSendCapacity(slowChannel, 0, out var drained), Is.EqualTo(NetManager.StateSendBlock.ReliableSlots));
+        Assert.That(drained, Is.False);
+        Assert.That(NetManager.CheckStateSendCapacity(fastChannel, 0, out drained), Is.EqualTo(NetManager.StateSendBlock.None));
+        Assert.That(drained, Is.True);
 
         using var stream = new MemoryStream();
         stream.Write([1, 2, 3]);
@@ -177,12 +179,14 @@ public sealed class StateSendAdmissionTest
         Assert.That(slow.m_status, Is.EqualTo(NetConnectionStatus.Connected));
         Assert.That(rejected.HasWritten, Is.True, "Serialization alone cannot confirm transport admission.");
         Assert.That(peer.OutgoingReservedBytes, Is.EqualTo(reservations));
-        Assert.That(NetManager.CheckStateSendCapacity(fastChannel, fastMessage.MsgSize), Is.EqualTo(NetManager.StateSendBlock.None));
+        Assert.That(NetManager.CheckStateSendCapacity(fastChannel, fastMessage.MsgSize, out drained), Is.EqualTo(NetManager.StateSendBlock.None));
+        Assert.That(drained, Is.False, "Free slots do not prove the previous send drained.");
         Assert.That(manager.SendGameState(new MsgState { StateStream = stream, ForceSendReliably = true }, fastChannel, true)
             .Accepted, Is.True);
 
         window.Reset();
-        Assert.That(NetManager.CheckStateSendCapacity(slowChannel, 0), Is.EqualTo(NetManager.StateSendBlock.None));
+        Assert.That(NetManager.CheckStateSendCapacity(slowChannel, 0, out drained), Is.EqualTo(NetManager.StateSendBlock.None));
+        Assert.That(drained, Is.True);
         var recovered = manager.SendGameState(new MsgState { StateStream = stream, ForceSendReliably = true },
             slowChannel, true);
         Assert.That(recovered.Accepted, Is.True);

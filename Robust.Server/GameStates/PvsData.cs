@@ -140,6 +140,9 @@ internal sealed class PvsSession(ICommonSession session, PvsSessionMemory memory
     /// </summary>
     public TimeSpan FullStateRequestCooldownEnd;
 
+    // Server tick of the latest request coalesced behind the rate limit or an in-flight full.
+    public GameTick? DeferredFullRequest;
+
     /// <summary>
     /// List of entity states to send to the client.
     /// </summary>
@@ -186,10 +189,13 @@ internal sealed class PvsSession(ICommonSession session, PvsSessionMemory memory
     public GameTick PendingSnapshotTick;
 
     /// <summary>
-    /// Earliest retry for an unacknowledged bulk snapshot. This also
+    /// Fallback retry deadline for an unacknowledged bulk snapshot. This also
     /// covers large creation deltas after the lobby has already been acknowledged.
     /// </summary>
     public GameTick SnapshotRetryTick;
+
+    // Only the first send in an unacknowledged series gets a shorter retry after transport drain.
+    public GameTick? EarlySnapshotRetryTick;
 
     // Arrival time is distinct from the tick being acknowledged. A high-latency
     // recipient can still be making steady progress through every sent state.

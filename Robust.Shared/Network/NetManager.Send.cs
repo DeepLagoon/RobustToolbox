@@ -29,23 +29,29 @@ public sealed partial class NetManager
         ReliableSlots,
     }
 
-    internal static StateSendBlock CheckStateSendCapacity(INetChannel channel, int previousSize)
+    internal static StateSendBlock CheckStateSendCapacity(INetChannel channel, int previousSize, out bool drained)
     {
         if (channel is not NetChannel real)
-            return channel.CanSendImmediately(NetDeliveryMethod.ReliableUnordered, 0)
-                ? StateSendBlock.None
-                : StateSendBlock.ReliableSlots;
+        {
+            drained = channel.CanSendImmediately(NetDeliveryMethod.ReliableUnordered, 0);
+            return drained ? StateSendBlock.None : StateSendBlock.ReliableSlots;
+        }
 
         var connection = real.Connection;
         // A large initial map must not permanently suppress small subsequent deltas.
         var overhead = real.Encryption == null ? 0 : NetEncryption.EncryptionOverhead;
         var estimate = Math.Clamp(previousSize, 1024, 1024 * 1024) + overhead;
         if (!connection.CanQueueMessage(NetDeliveryMethod.ReliableUnordered, estimate))
+        {
+            drained = false;
             return StateSendBlock.AdmissionBudget;
+        }
 
         // Socket retries and bytes reserved on the peer are observed separately.
         // One destination's pending datagram must not gate every PVS producer.
-        connection.GetSendQueueInfo(NetDeliveryMethod.ReliableUnordered, 0, out _, out var freeWindowSlots);
+        connection.GetSendQueueInfo(NetDeliveryMethod.ReliableUnordered, 0, out var window, out var freeWindowSlots);
+        // A writable channel can still have outstanding fragments. This is not a game-state ACK.
+        drained = freeWindowSlots == window;
         return freeWindowSlots > 0 ? StateSendBlock.None : StateSendBlock.ReliableSlots;
     }
 

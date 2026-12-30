@@ -16,6 +16,16 @@ namespace Robust.UnitTesting.Server.GameStates;
 [TestFixture, NonParallelizable]
 public sealed class PvsSnapshotRetryTest : RobustIntegrationTest
 {
+    [TestCase(30, 0, 30)]
+    [TestCase(30, 83, 30)]
+    [TestCase(30, 301, 37)]
+    [TestCase(60, 500, 120)]
+    [TestCase(30, 2000, 150)]
+    public void FirstRetryAllowsForRoundTripTime(int tickRate, int pingMs, int expectedTicks)
+    {
+        Assert.That(PvsSystem.FirstSnapshotRetryDelay((uint) tickRate, pingMs), Is.EqualTo(expectedTicks));
+    }
+
     [Test]
     public void ReuseOnlyCompletedSmallSessionPayloads()
     {
@@ -252,6 +262,7 @@ public sealed class PvsSnapshotRetryTest : RobustIntegrationTest
             var channel = new Mock<INetChannel>(MockBehavior.Strict);
             var writable = false;
             channel.Setup(c => c.CanSendImmediately(NetDeliveryMethod.ReliableUnordered, 0)).Returns(() => writable);
+            channel.SetupGet(c => c.Ping).Returns((short) 83);
             var session = new Mock<ICommonSession>(MockBehavior.Strict);
             session.SetupGet(s => s.Channel).Returns(channel.Object);
             // Deferred serialization only needs the per-session lists; it must not access entity memory.
@@ -260,6 +271,7 @@ public sealed class PvsSnapshotRetryTest : RobustIntegrationTest
                 LastReceivedAck = new GameTick(snapshotState == 2 ? 9u : 5u),
                 PendingSnapshotTick = new GameTick(snapshotState == 0 ? 0u : 9u),
                 SnapshotRetryTick = new GameTick(1), // Expired while the reliable transfer was still blocked.
+                EarlySnapshotRetryTick = new GameTick(1),
             };
             var pvs = pair.Server.System<PvsSystem>();
             var serialize = typeof(PvsSystem).GetMethod("SerializeSessionState", BindingFlags.NonPublic | BindingFlags.Instance)!;
@@ -272,6 +284,7 @@ public sealed class PvsSnapshotRetryTest : RobustIntegrationTest
             Assert.That(data.PendingSnapshotTick, Is.EqualTo(originalPending));
             if (snapshotState != 1)
             {
+                Assert.That(data.EarlySnapshotRetryTick, Is.Null);
                 Assert.That(data.SnapshotRetryTick, Is.EqualTo(new GameTick(1)));
                 return;
             }
@@ -279,10 +292,13 @@ public sealed class PvsSnapshotRetryTest : RobustIntegrationTest
             Assert.That(data.SnapshotRetryTick, Is.GreaterThan(now),
                 "Do not immediately enqueue another bulk state after the expired transfer drains.");
             var deadline = data.SnapshotRetryTick;
+            var early = data.EarlySnapshotRetryTick;
+            Assert.That(early, Is.EqualTo(now + pair.Server.Timing.TickRate));
             writable = true;
             serialize.Invoke(pvs, [data, false]);
             Assert.That(data.Timing.Deferred, Is.True, "Leave time for the actual game-state ACK after transport recovery.");
             Assert.That(data.SnapshotRetryTick, Is.EqualTo(deadline), "A writable transport must not keep extending the timeout.");
+            Assert.That(data.EarlySnapshotRetryTick, Is.EqualTo(early));
             Assert.That(data.LastReceivedAck, Is.EqualTo(originalAck));
         });
     }

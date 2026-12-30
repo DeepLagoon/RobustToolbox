@@ -19,6 +19,14 @@ internal sealed partial class PvsSystem
     private const uint SnapshotRetrySeconds = 5;
     private int _nextSendSession;
 
+    // The full state is reliable but MsgStateAck is not. Give a drained transport
+    // at least one second and four round trips before the single early retry.
+    internal static uint FirstSnapshotRetryDelay(uint tickRate, int pingMs)
+    {
+        var delay = (uint) Math.Clamp(pingMs * 4, 1000, 1000 * (int) SnapshotRetrySeconds);
+        return (delay * tickRate + 999) / 1000;
+    }
+
     /// <summary>
     /// Compress and send game states to connected clients.
     /// </summary>
@@ -132,6 +140,10 @@ internal sealed partial class PvsSystem
             {
                 if (data.FromTick == GameTick.Zero || data.Grids.Paced || msg.MsgSize >= MsgState.BulkStateThreshold)
                 {
+                    // A retry must not start another series of accelerated retries.
+                    data.EarlySnapshotRetryTick = data.FromTick >= data.PendingSnapshotTick
+                        ? sendTick + FirstSnapshotRetryDelay(_gameTiming.TickRate, data.Channel.Ping)
+                        : null;
                     data.PendingSnapshotTick = sendTick;
                     data.PendingSnapshotTimestamp = data.Timing.Measured ? Stopwatch.GetTimestamp() : 0;
                     data.SnapshotRetryTick = sendTick + SnapshotRetrySeconds * _gameTiming.TickRate;

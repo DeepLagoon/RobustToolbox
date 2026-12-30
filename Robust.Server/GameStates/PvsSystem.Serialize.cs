@@ -174,6 +174,8 @@ internal sealed partial class PvsSystem
 
         data.TrackFullHistory(_gameTiming.TickRate);
         var awaitingSnapshot = data.LastReceivedAck < data.PendingSnapshotTick;
+        if (!awaitingSnapshot)
+            data.EarlySnapshotRetryTick = null;
         if (!awaitingSnapshot && data.PendingSnapshotTimestamp != 0)
         {
             if (_measurePvs && data.LastGameStateAckTimestamp >= data.PendingSnapshotTimestamp)
@@ -186,9 +188,10 @@ internal sealed partial class PvsSystem
 
         // Start new work when a logical send can be admitted and the window can
         // make progress. Large admitted groups can drain across many windows.
+        var drained = true;
         var transportBlock = data.Channel is DummyChannel
             ? NetManager.StateSendBlock.None
-            : NetManager.CheckStateSendCapacity(data.Channel, data.LastWireBytes);
+            : NetManager.CheckStateSendCapacity(data.Channel, data.LastWireBytes, out drained);
         var transportBlocked = transportBlock != NetManager.StateSendBlock.None;
         // A fragmented snapshot can take longer than the retry interval to drain. Give its
         // real game-state ACK time to arrive after the transport becomes writable; otherwise
@@ -196,7 +199,13 @@ internal sealed partial class PvsSystem
         if (transportBlocked && awaitingSnapshot)
             data.SnapshotRetryTick = _gameTiming.CurTick + SnapshotRetrySeconds * _gameTiming.TickRate;
 
-        var waitingForRetry = awaitingSnapshot && _gameTiming.CurTick < data.SnapshotRetryTick;
+        // Do not race a large transfer with a duplicate. The normal retry deadline
+        // stays in force if unrelated traffic never leaves the window completely empty.
+        if (data.EarlySnapshotRetryTick != null && !drained)
+            data.EarlySnapshotRetryTick = _gameTiming.CurTick + FirstSnapshotRetryDelay(_gameTiming.TickRate, data.Channel.Ping);
+
+        var waitingForRetry = awaitingSnapshot && _gameTiming.CurTick < data.SnapshotRetryTick &&
+            (data.EarlySnapshotRetryTick == null || _gameTiming.CurTick < data.EarlySnapshotRetryTick);
         if (data.AdmissionRetry.Expired(_gameTiming.CurTick))
             DisconnectAfterPvsBackpressure(data);
         var waitingForAdmission = data.AdmissionRetry.Waiting(_gameTiming.CurTick);

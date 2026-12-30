@@ -277,11 +277,14 @@ internal sealed partial class PvsSystem : EntitySystem
         if (!PlayerData.TryGetValue(session, out var pvsSession))
             return;
 
-        // A full state rebuild is expensive and the request is sent reliably.
-        // Coalesce requests while one is pending and rate limit subsequent ones.
+        // RequestFullState clears the client's buffer. It can still ACK incoming deltas
+        // while waiting for a full, so a newer ACK does not supersede this request.
         var realTime = _gameTiming.RealTime;
         if (pvsSession.RequestedFull || pvsSession.FullStateRequestCooldownEnd > realTime)
+        {
+            pvsSession.DeferredFullRequest = _gameTiming.CurTick;
             return;
+        }
 
         pvsSession.FullStateRequestCooldownEnd = realTime + FullStateRequestCooldown;
 
@@ -316,6 +319,8 @@ internal sealed partial class PvsSystem : EntitySystem
         // here would accept its first grid page without a client ACK.
         session.PendingSnapshotTick = GameTick.Zero;
         session.PendingSnapshotTimestamp = 0;
+        session.EarlySnapshotRetryTick = null;
+        session.DeferredFullRequest = null;
         session.RequestedFull = true;
         _seenAllEnts.Remove(session.Session);
         session.FullResyncTick = _gameTiming.CurTick;
@@ -486,8 +491,32 @@ internal sealed partial class PvsSystem : EntitySystem
         // by the visibility-only ACK path. Use the existing full-resync protocol,
         // on the game thread before any current-frame serialization starts.
         foreach (var session in _sessions)
+        {
             if ((!CullingEnabled || session.DisableCulling) && session.PendingUpdates.Count != 0)
+            {
                 ForceFullState(session);
+                continue;
+            }
+
+            if (session.DeferredFullRequest is not { } requested)
+                continue;
+
+            // Previous send jobs have joined. Only a full actually admitted after the
+            // request can satisfy it. Never treat a paced delta as a full snapshot.
+            if (session.RequestedFull)
+            {
+                if (session.PendingSnapshotTick >= requested)
+                    session.DeferredFullRequest = null;
+                continue;
+            }
+
+            var now = _gameTiming.RealTime;
+            if (now < session.FullStateRequestCooldownEnd)
+                continue;
+
+            session.FullStateRequestCooldownEnd = now + FullStateRequestCooldown;
+            ForceFullState(session);
+        }
 
         // Figure out what chunks players can see and cache some chunk data.
         if (CullingEnabled)
