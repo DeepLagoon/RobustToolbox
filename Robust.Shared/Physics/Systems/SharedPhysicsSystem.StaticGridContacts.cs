@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Numerics;
 using Robust.Shared.GameObjects;
@@ -18,8 +19,11 @@ public abstract partial class SharedPhysicsSystem
     private bool _staticGridContactHooks;
     private bool _staticGridContactSleepEnabled = true;
 
-    internal int DormantGridContactCount => _dormantGridContactCount;
-    internal int ActiveContactCount => _activeContacts.Count;
+    /// <summary>Pairs parked on static grids until a body or its grid changes.</summary>
+    public int DormantGridContactCount => _dormantGridContactCount;
+
+    /// <summary>Pairs on the active list, including sleeping pairs on dynamic carriers.</summary>
+    public int ActiveContactCount => _activeContacts.Count;
 
     // Controlled local A/B regressions can select the original traversal. Client prediction
     // never suspends contacts, regardless of this switch. No CVar or wire/state change.
@@ -186,6 +190,73 @@ public abstract partial class SharedPhysicsSystem
     // Appends (including reactivation) assign the same order as the global contact list.
     private ulong _activeContactRevision;
 
+
+    // A compact ordered view of the linked list for large world passes. Vacated
+    // slots are cleared immediately. Relative order always matches ActiveOrder.
+    private Contact?[] _orderedContacts = [];
+    private int _orderedLength;
+
+    private void AppendOrdered(Contact contact)
+    {
+        if (_orderedLength == _orderedContacts.Length)
+        {
+            if (_activeContacts.Count * 5 < _orderedLength * 4)
+            {
+                var old = _orderedLength;
+                _orderedLength = 0;
+                for (var i = 0; i < old; ++i)
+                {
+                    if (_orderedContacts[i] is not { } entry)
+                        continue;
+
+                    entry.ActiveOrder = (ulong) _orderedLength;
+                    _orderedContacts[_orderedLength++] = entry;
+                }
+
+                Array.Clear(_orderedContacts, _orderedLength, old - _orderedLength);
+            }
+            else
+                Array.Resize(ref _orderedContacts, _orderedContacts.Length * 2);
+        }
+
+        contact.ActiveOrder = (ulong) _orderedLength;
+        _orderedContacts[_orderedLength++] = contact;
+    }
+
+    private int CopyOrdered(Contact[] target)
+    {
+        var count = _activeContacts.Count;
+        if (_orderedContacts.Length == 0)
+        {
+            _orderedContacts = new Contact[count + count / 4];
+            for (var node = _activeContacts.First?.Value; node != null; node = node.NextActiveContact)
+                AppendOrdered(node);
+        }
+
+        if (_orderedLength - count > count)
+        {
+            // Recover from a large burst even when no new contacts are appended.
+            // Reuse storage and keep the original relative order.
+            var old = _orderedLength;
+            _orderedLength = 0;
+            for (var node = _activeContacts.First?.Value; node != null; node = node.NextActiveContact)
+                AppendOrdered(node);
+            Array.Clear(_orderedContacts, _orderedLength, old - _orderedLength);
+        }
+        if (_orderedLength == count)
+        {
+            Array.Copy(_orderedContacts, target, count);
+            return count;
+        }
+
+        var written = 0;
+        for (var i = 0; i < _orderedLength; i++)
+            if (_orderedContacts[i] is { } node)
+                target[written++] = node;
+        DebugTools.Assert(written == count);
+        return written;
+    }
+
     private void AddActiveContact(Contact contact)
     {
         DebugTools.Assert(contact.MapNode.List == null && contact.DormantGrid == null);
@@ -193,6 +264,8 @@ public abstract partial class SharedPhysicsSystem
             previous.NextActiveContact = contact;
         contact.NextActiveContact = null;
         contact.ActiveOrder = ++_activeContactRevision;
+        if (_orderedContacts.Length != 0)
+            AppendOrdered(contact);
         _activeContacts.AddLast(contact.MapNode);
     }
 
@@ -203,6 +276,17 @@ public abstract partial class SharedPhysicsSystem
             previous.NextActiveContact = contact.NextActiveContact;
         contact.NextActiveContact = null;
         _activeContactRevision++;
+        if (_orderedContacts.Length != 0)
+        {
+            var index = (int) contact.ActiveOrder;
+            DebugTools.Assert(ReferenceEquals(_orderedContacts[index], contact));
+            _orderedContacts[index] = null;
+            if (_activeContacts.Count == 1)
+            {
+                _orderedLength = 0;
+                _orderedContacts = [];
+            }
+        }
         _activeContacts.Remove(contact.MapNode);
     }
 

@@ -106,11 +106,29 @@ internal sealed partial class PvsSystem
                 AddOverride(session, uid, fromTick, addChildren: false, mask, OverrideSource.SessionForceSend);
         }
 
+        // Preserve the per-recipient ACK and the original forced-root order.
+        // Match the chunk path for unchanged roots already acknowledged by this viewer.
+        var metadata = _metadataMemory.GetSpan();
+        var currTick = _gameTiming.CurTick;
+        var last = session.LastSerializedTick;
+        var full = session.RequestedFull;
+        var history = session.ToSend!;
         foreach (ref var ent in CollectionsMarshal.AsSpan(_cachedForceOverride))
         {
-            ref var meta = ref _metadataMemory.GetRef(ent.Ptr.Index);
+            ref var meta = ref metadata[ent.Ptr.Index];
             meta.Validate(ent.Meta);
-            AddEntity(session, ref ent, ref meta, fromTick);
+            ref var data = ref session.DataMemory.GetRef(ent.Ptr.Index);
+            if (data.LastSeen == currTick) continue;
+            if (meta.LifeStage >= EntityLifeStage.Initialized && meta.LifeStage < EntityLifeStage.Terminating &&
+                ent.Meta.EntityLifeStage >= EntityLifeStage.Initialized &&
+                CanReuseEntityVisibility(ref data, meta.LastModifiedTick, fromTick, last, full))
+            {
+                data.LastSeen = currTick;
+                session.PreviousVisibleCount++;
+                history.Add(ent.Ptr);
+                continue;
+            }
+            AddEntity(session, ref ent, ref meta, ref data, fromTick);
         }
 
         // Forced roots must not consume the normal creation allowance for local entities.
