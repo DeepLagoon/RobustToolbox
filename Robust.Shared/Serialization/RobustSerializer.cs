@@ -77,6 +77,10 @@ namespace Robust.Shared.Serialization
             }
         }
 
+
+        // A server writer may decorate an existing codec. Preserve its subtypes and reader.
+        protected virtual ITypeSerializer? StateWriter => null;
+
         public void Initialize()
         {
             if (_initialized)
@@ -132,6 +136,9 @@ namespace Robust.Shared.Serialization
                     new NetSafeFloatSerializer()
                 ];
             }
+
+            if (StateWriter is { } writer)
+                settings.CustomTypeSerializers = [..settings.CustomTypeSerializers, writer];
 
             _serializer = new Serializer(types, settings);
             _serializableTypes = new HashSet<Type>(_serializer.GetTypeMap().Keys);

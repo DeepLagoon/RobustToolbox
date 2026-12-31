@@ -19,6 +19,113 @@ namespace Robust.Server.GameStates;
 internal sealed partial class PvsSystem
 {
     [Dependency] private IRobustSerializer _serializer = default!;
+    private readonly Robust.Server.Serialization.PvsGridPayload _gridPayloads = new();
+    private PvsLane[] _lanes = [];
+
+    // Each lane receives one batch at a time. Both hand-offs use kernel events.
+    // Wait for all lanes even after a failure, before clearing frame-local state.
+    private sealed class PvsLane : IDisposable
+    {
+        private readonly AutoResetEvent _wake = new(false);
+        private readonly AutoResetEvent _done = new(false);
+        private readonly Thread _thread;
+        private PvsSerializeJob? _job;
+        private volatile bool _stopping;
+        private ExecutionContext? _context;
+
+        public PvsLane()
+        {
+            _thread = new Thread(Loop) { IsBackground = true, Name = "PVS serializer" };
+            _thread.UnsafeStart();
+        }
+
+        public void Start(PvsSerializeJob job, ExecutionContext? context)
+        {
+            _context = context;
+            Interlocked.Exchange(ref _job, job);
+            _wake.Set();
+        }
+
+        private void Loop()
+        {
+            while (true)
+            {
+                _wake.WaitOne();
+                if (_stopping)
+                    return;
+                // A stale wake-up may acquire a newer assignment. The new
+                // frame publishes the execution context ahead of the job.
+                if (Interlocked.Exchange(ref _job, null) is not { } job)
+                    continue;
+                try
+                {
+                    if (_context is { } ctx)
+                        ExecutionContext.Run(ctx, static o => ((PvsSerializeJob) o!).Execute(), job);
+                    else
+                        job.Execute();
+                }
+                catch (Exception e)
+                {
+                    Interlocked.CompareExchange(ref job.Error, e, null);
+                }
+                finally
+                {
+                    _context = null;
+                    _done.Set();
+                }
+            }
+        }
+
+        // The caller has exhausted the index range or observed an error.
+        // Withdraw only an unclaimed assignment. A worker owning an index
+        // has already cleared _job and must reach the completion barrier.
+        public bool Wait()
+        {
+            if (Interlocked.Exchange(ref _job, null) != null)
+            {
+                _context = null;
+                return true;
+            }
+            _done.WaitOne();
+            return false;
+        }
+
+        public void Dispose()
+        {
+            _stopping = true;
+            _wake.Set();
+            _thread.Join();
+            _done.Dispose();
+            _wake.Dispose();
+        }
+    }
+
+    private void StopPvsLanes()
+    {
+        foreach (var lane in _lanes)
+            lane.Dispose();
+        _lanes = [];
+    }
+
+    private void GrowPvsLanes(int size)
+    {
+        var next = new PvsLane[size];
+        _lanes.CopyTo(next, 0);
+        var i = _lanes.Length;
+        try
+        {
+            for (; i < size; i++)
+                next[i] = new PvsLane();
+        }
+        catch
+        {
+            while (i > _lanes.Length)
+                next[--i].Dispose();
+            throw;
+        }
+        _lanes = next;
+    }
+
     private bool _measurePvs;
     private bool _detailPvs;
     private int _componentSampleSession = -2;
@@ -38,7 +145,11 @@ internal sealed partial class PvsSystem
         var count = _sessions.Length + 1;
         job.Reset(count);
         var workers = Math.Min(count, _parallelMgr.ParallelProcessCount);
-        if (_serializeTasks.Length != workers - 1)
+        var useLanes = workers > 1 && count >= 5;
+        if (useLanes && _lanes.Length < workers - 1)
+            GrowPvsLanes(workers - 1);
+        var issued = 0;
+        if (!useLanes && _serializeTasks.Length != workers - 1)
         {
             Array.Resize(ref _serializeTasks, workers - 1);
             Array.Fill(_serializeTasks, Task.CompletedTask);
@@ -47,19 +158,35 @@ internal sealed partial class PvsSystem
         {
             if (HasLargeDeltas(_sessions))
                 PreparePositionDeltas();
-            for (var i = 0; i < _serializeTasks.Length; i++)
-                _serializeTasks[i] = Task.Run(job.RunWorker);
+            if (useLanes)
+            {
+                var ctx = ExecutionContext.Capture();
+                for (; issued < workers - 1; issued++)
+                    _lanes[issued].Start(job, ctx);
+            }
+            else
+            {
+                for (var i = 0; i < _serializeTasks.Length; i++)
+                    _serializeTasks[i] = Task.Run(job.RunWorker);
+            }
             job.Execute();
         }
         finally
         {
             try
             {
-                Task.WaitAll(_serializeTasks);
+                if (useLanes)
+                {
+                    for (var i = 0; i < issued; i++)
+                        _lanes[i].Wait();
+                }
+                else
+                    Task.WaitAll(_serializeTasks);
             }
             finally
             {
                 _positionDeltas.Clear();
+                _gridPayloads.Clear();
             }
         }
         if (job.Error != null)
@@ -255,6 +382,8 @@ internal sealed partial class PvsSystem
                     // Flush before publishing, and discard buffered bytes on failure.
                     using (var buffer = PvsWriteBuffer.Rent(stream, data.States.Count >= LargeStateEntityCount))
                     {
+                        if (_sessions.Length >= 4 && data.Grids.GridCount >= 4 && _gridPayloads.CanShare())
+                            buffer.GridPayload = _gridPayloads;
                         _serializer.SerializeDirect(buffer, state);
                         buffer.Flush();
                     }

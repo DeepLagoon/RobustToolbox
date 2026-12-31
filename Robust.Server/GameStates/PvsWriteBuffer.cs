@@ -12,6 +12,7 @@ namespace Robust.Server.GameStates;
 /// </summary>
 internal sealed class PvsWriteBuffer : Stream
 {
+    internal Robust.Server.Serialization.PvsGridPayload? GridPayload;
     private const int Capacity = 8192;
     [ThreadStatic] private static PvsWriteBuffer? _cached;
     private readonly byte[] _buffer = new byte[Capacity];
@@ -199,6 +200,7 @@ internal sealed class PvsWriteBuffer : Stream
     {
         // Flush must be explicit, only after successful serialization. Discard a
         // partial write on failure, leave the target owned by the session/caller.
+        GridPayload = null;
         _target = null;
         _direct = null;
         ResetBuffer();

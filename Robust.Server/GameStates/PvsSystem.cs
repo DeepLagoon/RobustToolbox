@@ -169,6 +169,7 @@ internal sealed partial class PvsSystem : EntitySystem
     public override void Shutdown()
     {
         _memoryDiagnostics.CollectCounters -= CollectMemoryCounters;
+        StopPvsLanes();
         base.Shutdown();
 
         _playerManager.PlayerStatusChanged -= OnPlayerStatusChanged;
