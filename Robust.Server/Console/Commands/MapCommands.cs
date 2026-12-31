@@ -1,3 +1,5 @@
+using System;
+using System.IO;
 using System.Linq;
 using System.Numerics;
 using Robust.Shared.Console;
@@ -7,6 +9,7 @@ using Robust.Shared.EntitySerialization.Systems;
 using Robust.Shared.GameObjects;
 using Robust.Shared.IoC;
 using Robust.Shared.Localization;
+using Robust.Shared.Log;
 using Robust.Shared.Map;
 using Robust.Shared.Map.Components;
 using Robust.Shared.Maths;
@@ -19,7 +22,11 @@ namespace Robust.Server.Console.Commands
         [Dependency] private IEntityManager _ent = default!;
         [Dependency] private IResourceManager _resource = default!;
 
+        private readonly GridLibrary? _library = GridLibrary.FromConfiguration();
         public override string Command => "savegrid";
+
+        public override string Help => _library == null ? base.Help :
+            base.Help + "\nOnly the local slot is writable. The current grid and four previous versions are retained.";
 
         public override void Execute(IConsoleShell shell, string argStr, string[] args)
         {
@@ -44,7 +51,28 @@ namespace Robust.Server.Console.Commands
                 return;
             }
 
-            bool saveSuccess = _ent.System<MapLoaderSystem>().TrySaveGrid(uid, new ResPath(args[1]));
+            var loader = _ent.System<MapLoaderSystem>();
+            if (_library != null)
+            {
+                try
+                {
+                    var saved = _library.Save(args[1], writer => loader.TrySaveGrid(uid, writer));
+                    Logger.InfoS("grid.library", "Saved {0} by {1}", saved, shell.Player?.UserId.ToString() ?? "console");
+                    shell.WriteLine($"Saved grid {saved}");
+                }
+                catch (InvalidOperationException e)
+                {
+                    shell.WriteError(e.Message);
+                }
+                catch (Exception e)
+                {
+                    Logger.ErrorS("grid.library", "Grid save failed: {0}", e);
+                    shell.WriteError("Could not save grid. Check the library, write access and concurrent saves.");
+                }
+                return;
+            }
+
+            bool saveSuccess = loader.TrySaveGrid(uid, new ResPath(args[1]));
             if (saveSuccess)
             {
                 shell.WriteLine("Save successful. Look in the user data directory.");
@@ -62,7 +90,8 @@ namespace Robust.Server.Console.Commands
                 case 1:
                     return CompletionResult.FromHintOptions(CompletionHelper.Components<MapGridComponent>(args[0], _ent), Loc.GetString("cmd-hint-savebp-id"));
                 case 2:
-                    var opts = CompletionHelper.UserFilePath(args[1], _resource.UserData);
+                    var opts = _library?.Complete(args[1], true, _resource)
+                        ?? CompletionHelper.UserFilePath(args[1], _resource.UserData);
                     return CompletionResult.FromHintOptions(opts, Loc.GetString("cmd-hint-savemap-path"));
             }
             return CompletionResult.Empty;
@@ -74,7 +103,11 @@ namespace Robust.Server.Console.Commands
         [Dependency] private IEntitySystemManager _system = default!;
         [Dependency] private IResourceManager _resource = default!;
 
+        private readonly GridLibrary? _library = GridLibrary.FromConfiguration();
         public override string Command => "loadgrid";
+
+        public override string Help => _library == null ? base.Help :
+            base.Help + "\nUse /main/ or /dev/ for a shared grid. Example: /dev/.history/1/Ship.yml (1 to 4, newest first).";
 
         public override void Execute(IConsoleShell shell, string argStr, string[] args)
         {
@@ -97,13 +130,6 @@ namespace Robust.Server.Console.Commands
             {
                 shell.WriteError("Cannot load into nullspace.");
                 return;
-            }
-
-            var sys = _system.GetEntitySystem<SharedMapSystem>();
-            if (!sys.MapExists(mapId))
-            {
-                shell.WriteError($"MapID {intMapId} did not exist, creating without map init");
-                sys.CreateMap(mapId, false); // doesnt runmapinit to be conservative.
             }
 
             Vector2 offset = default;
@@ -148,12 +174,51 @@ namespace Robust.Server.Console.Commands
                 opts.StoreYamlUids = storeUids;
             }
 
-            var path = new ResPath(args[1]);
-            _system.GetEntitySystem<MapLoaderSystem>().TryLoadGrid(mapId, path, out _, opts, offset, rot);
+            var sys = _system.GetEntitySystem<SharedMapSystem>();
+            var loader = _system.GetEntitySystem<MapLoaderSystem>();
+            var created = false;
+            var loaded = false;
+            try
+            {
+                using var reader = _library?.Open(args[1]);
+                if (!sys.MapExists(mapId))
+                {
+                    shell.WriteLine($"MapID {intMapId} did not exist, creating without map init");
+                    sys.CreateMap(mapId, false);
+                    created = true;
+                }
+
+                loaded = reader == null
+                    ? loader.TryLoadGrid(mapId, new ResPath(args[1]), out _, opts, offset, rot)
+                    : loader.TryLoadGrid(mapId, reader, args[1], out _, opts, offset, rot);
+                if (!loaded)
+                    shell.WriteError("Grid load failed. Check the grid format and required prototypes.");
+            }
+            catch (FileNotFoundException)
+            {
+                shell.WriteError("Grid or requested revision not found.");
+            }
+            catch (InvalidOperationException e)
+            {
+                shell.WriteError(e.Message);
+            }
+            catch (Exception e)
+            {
+                Logger.ErrorS("grid.library", "Grid load failed: {0}", e);
+                shell.WriteError("Could not load grid. Check the library and grid compatibility.");
+            }
+            finally
+            {
+                if (created && !loaded && sys.MapExists(mapId))
+                    sys.DeleteMap(mapId);
+            }
         }
 
         public override CompletionResult GetCompletion(IConsoleShell shell, string[] args)
         {
+            if (_library != null && args.Length == 2)
+                return CompletionResult.FromHintOptions(_library.Complete(args[1], false, _resource),
+                    Loc.GetString("cmd-hint-savemap-path"));
             return LoadMap.GetCompletionResult(shell, args, _resource, Loc);
         }
     }
