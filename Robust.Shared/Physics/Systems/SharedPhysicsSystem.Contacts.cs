@@ -497,13 +497,22 @@ public abstract partial class SharedPhysicsSystem
         }
     }
 
+    private static bool HasEarlyRefilter(Contact? node)
+    {
+        for (var i = 0; i < 128 && node != null; i++, node = node.NextActiveContact)
+            if ((node.Flags & ContactFlags.Filter) != 0)
+                return true;
+        return false;
+    }
+
     private enum OverlapResult : byte { Recheck, Keep, Exclude }
 
     // Only classify contacts. Do not write to bodies, flags or adjacency lists in a worker.
-    private readonly record struct OverlapJob(SharedPhysicsSystem System, Contact[] Contacts, OverlapResult[] Results, SubstepScope Scope)
-        : IParallelBulkRobustJob
+    private readonly record struct OverlapJob(SharedPhysicsSystem System, Contact[] Contacts, OverlapResult[] Results, SubstepScope Scope, int Slice)
+        : IParallelJobWithCaller
     {
-        public int BatchSize => 192;
+        // Fewer work items for large world passes. Balance the final batch on the caller.
+        public int BatchSize => Slice;
 
         public void ExecuteRange(int start, int end)
         {
@@ -517,14 +526,27 @@ public abstract partial class SharedPhysicsSystem
                     Results[i] = OverlapResult.Exclude;
                     continue;
                 }
-                Results[i] = OverlapResult.Recheck;
+                // Results start at Recheck even if a worker fails partway through its range.
                 if ((contact.Flags & (ContactFlags.Grid | ContactFlags.Filter)) != 0 ||
                     contact.BodyA is not { CanCollide: true } a || contact.BodyB is not { CanCollide: true } b ||
-                    (!HasAwakeContactBody(a, b) && (contact.Flags & ContactFlags.ValidateDormant) == 0) ||
-                    contact.XformA is not { Broadphase: { } ba, MapUid: { } map } xa ||
-                    contact.XformB is not { Broadphase: { } bb } xb || xb.MapUid != map ||
-                    xa.MapID == MapId.Nullspace || xb.MapID == MapId.Nullspace ||
-                    contact.FixtureA is not { } fa || contact.FixtureB is not { } fb ||
+                    contact.XformA is not { } xa || contact.XformB is not { } xb ||
+                    xa.MapID == MapId.Nullspace || xb.MapID == MapId.Nullspace)
+                    continue;
+
+                // Sleeping bodies on dynamic carriers cannot enter the static-grid
+                // sleep list. The original loop would skip this pair unchanged.
+                if (!HasAwakeContactBody(a, b) && (contact.Flags & ContactFlags.ValidateDormant) == 0)
+                {
+                    if ((contact.Flags & ContactFlags.PreInit) == 0 &&
+                        (xa.GridUid is not { } grid ||
+                         System.PhysicsQuery.TryComp(grid, out var carrier) && carrier.BodyType != BodyType.Static))
+                        Results[i] = OverlapResult.Exclude;
+                    continue;
+                }
+
+                if (xa.Broadphase is not { } ba || xb.Broadphase is not { } bb ||
+                    xa.MapUid is not { } map || xb.MapUid != map ||
+                    contact.FixtureA is not { ProxyCount: > 0 } fa || contact.FixtureB is not { ProxyCount: > 0 } fb ||
                     (uint)contact.ChildIndexA >= fa.Proxies.Length || (uint)contact.ChildIndexB >= fb.Proxies.Length)
                     continue;
 
@@ -542,6 +564,102 @@ public abstract partial class SharedPhysicsSystem
             }
         }
     }
+
+    // Large, read-only overlap classifications. Never wait for work which is
+    // still in the pool queue. A late helper may join a subsequent dispatch,
+    // but only after it has acquired the gate for that dispatch.
+    private sealed class AssistedOverlap
+    {
+        private const int Helpers = 2;
+        private const int Chunk = 512;
+        private readonly object _gate = new();
+        private int _queued;
+        private int _active;
+        private bool _open;
+        private OverlapJob _job;
+        private int _limit;
+        private int _next;
+        private Exception? _error;
+
+        public void Run(OverlapJob job, int count)
+        {
+            lock (_gate)
+            {
+                _job = job;
+                _limit = count;
+                _next = 0;
+                _error = null;
+                _open = true;
+                while (_queued < Helpers)
+                {
+                    if (!System.Threading.ThreadPool.UnsafeQueueUserWorkItem(
+                            static owner => owner.Help(), this, preferLocal: false))
+                        break;
+                    _queued++;
+                }
+            }
+
+            try
+            {
+                Drain();
+            }
+            finally
+            {
+                lock (_gate)
+                {
+                    _open = false;
+                    while (_active != 0)
+                        System.Threading.Monitor.Wait(_gate);
+                    _job = default;
+                }
+            }
+            if (_error != null)
+                throw new InvalidOperationException("Contact overlap classification failed", _error);
+        }
+
+        private void Help()
+        {
+            lock (_gate)
+            {
+                _queued--;
+                if (!_open)
+                    return;
+                _active++;
+            }
+
+            Exception? error = null;
+            try
+            {
+                Drain();
+            }
+            catch (Exception ex)
+            {
+                error = ex;
+            }
+            finally
+            {
+                lock (_gate)
+                {
+                    _error ??= error;
+                    if (--_active == 0 && !_open)
+                        System.Threading.Monitor.Pulse(_gate);
+                }
+            }
+        }
+
+        private void Drain()
+        {
+            while (true)
+            {
+                var start = System.Threading.Interlocked.Add(ref _next, Chunk) - Chunk;
+                if (start >= _limit)
+                    return;
+                _job.ExecuteRange(start, Math.Min(_limit, start + Chunk));
+            }
+        }
+    }
+
+    private readonly AssistedOverlap _assistedOverlap = new();
 
     private OverlapResult[] _overlapResults = Array.Empty<OverlapResult>();
 
@@ -585,42 +703,57 @@ public abstract partial class SharedPhysicsSystem
             cursor.Prepare(this, contacts, ref localCount);
             var nextContact = _activeContacts.First?.Value;
 
-            // The coarse complement visits the entire list in order. Discard its
+            // Full-world and coarse passes visit the entire list in order. Discard
             // speculative overlap results after any callback or change of order.
             var classified = 0;
-            if (scope.Complement && activeAtStart >= 1536 && _netMan.IsServer &&
+            if ((scope.Complement && activeAtStart >= 1536 ||
+                 scope.Bodies == null && activeAtStart >= 8192 && !HasEarlyRefilter(nextContact)) &&
+                _netMan.IsServer &&
                 !_measureContactFilter && _parallel.ParallelProcessCount >= 8)
             {
-                for (var node = nextContact; node != null; node = node.NextActiveContact)
-                    contacts[localCount++] = node;
+                if (activeAtStart >= 8192)
+                    localCount = CopyOrdered(contacts);
+                else
+                    for (var node = nextContact; node != null; node = node.NextActiveContact)
+                        contacts[localCount++] = node;
                 if (_overlapResults.Length < localCount)
                     _overlapResults = new OverlapResult[Math.Max(localCount, _overlapResults.Length * 2)];
-                _parallel.ProcessNow(new OverlapJob(this, contacts, _overlapResults, scope), localCount);
+                else
+                    Array.Clear(_overlapResults, 0, localCount);
+                var job = new OverlapJob(this, contacts, _overlapResults, scope, 256);
+                if (localCount >= 8192)
+                    _assistedOverlap.Run(job, localCount);
+                else
+                    _parallel.ProcessNow(job, localCount);
                 classified = localCount;
             }
             var ordinal = 0;
-            while (cursor.Next(nextContact, _activeContactRevision) is { } contact)
+            while (true)
             {
-                // Capture the successor before callbacks, as with the world list.
-                nextContact = contact.NextActiveContact;
-
-                if (ordinal < classified && !callbacksRan)
+                Contact contact;
+                if (classified > 0 && !callbacksRan)
                 {
-                    if (!ReferenceEquals(contact, contacts[ordinal]))
-                        classified = 0;
-                    else
+                    if (ordinal == classified)
+                        break;
+                    contact = contacts[ordinal];
+                    switch (_overlapResults[ordinal++])
                     {
-                        switch (_overlapResults[ordinal++])
-                        {
-                            case OverlapResult.Exclude:
-                                continue;
-                            case OverlapResult.Keep:
-                                contact.Flags &= ~(ContactFlags.PreInit | ContactFlags.Island | ContactFlags.ValidateDormant);
-                                contacts[index++] = contact;
-                                continue;
-                        }
+                        case OverlapResult.Exclude:
+                            continue;
+                        case OverlapResult.Keep:
+                            contact.Flags &= ~(ContactFlags.PreInit | ContactFlags.Island | ContactFlags.ValidateDormant);
+                            contacts[index++] = contact;
+                            continue;
                     }
                 }
+                else if (cursor.Next(nextContact, _activeContactRevision) is { } current)
+                    contact = current;
+                else
+                    break;
+
+                // Capture the successor before any callback. Once a callback
+                // runs, resume ordinary live traversal from this exact node.
+                nextContact = contact.NextActiveContact;
 
                 if (_measureContactFilter) _contactFilterSample.Visited++;
                 if (!contact.Enabled || !scope.Includes(contact))
