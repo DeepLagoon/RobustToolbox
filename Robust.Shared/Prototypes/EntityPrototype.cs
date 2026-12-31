@@ -249,6 +249,31 @@ namespace Robust.Shared.Prototypes
 
         private EntitySpawnPlan? _spawnPlan;
 
+        // Preserve the usual small dictionaries. In .NET 10 a request of eight uses at least 11 slots.
+        private const int MinSpawnNetCount = 8;
+
+        internal int SpawnNetCapacity
+        {
+            get
+            {
+                if (_spawnPlan is not { } plan || plan.Source != Components || plan.NetworkedCount < MinSpawnNetCount)
+                    return 0;
+
+                // Startup can add a few more components than the prototype contains.
+                // Ignore outliers so a one-off override cannot inflate later entities.
+                var count = plan.StartupNetworkedCount;
+                return count >= plan.NetworkedCount && count <= plan.NetworkedCount + 4
+                    ? count
+                    : plan.NetworkedCount;
+            }
+        }
+
+        internal void RecordSpawnNetCount(int count)
+        {
+            if (_spawnPlan is { } plan && plan.Source == Components && plan.NetworkedCount >= MinSpawnNetCount)
+                plan.StartupNetworkedCount = count;
+        }
+
         /// <summary>
         /// Gets this prototype's <see cref="EntitySpawnPlan"/>.
         /// </summary>

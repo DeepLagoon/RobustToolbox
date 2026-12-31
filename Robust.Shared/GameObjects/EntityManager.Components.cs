@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
+using System.Numerics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -39,6 +40,9 @@ namespace Robust.Shared.GameObjects
         private const int EntityCapacity = 1024;
         private const int NetComponentCapacity = 8;
         private const int DenseBucketSize = 256;
+        private const int MapReservationMinimum = 4 * 1024;
+        private const int LargeTableStart = 64 * 1024;
+        private const int LargeTableEnd = 2 * LargeTableStart;
 
         private FrozenDictionary<Type, Dictionary<EntityUid, IComponent>> _entTraitDict
             = FrozenDictionary<Type, Dictionary<EntityUid, IComponent>>.Empty;
@@ -410,6 +414,43 @@ namespace Robust.Shared.GameObjects
             AddComponentInternal(uid, component, reg, overwrite, skipInit, metadata);
         }
 
+        // Allocate only the two components that AllocEntity adds unconditionally. Skip
+        // small loads and batches that would repeatedly copy a large existing world.
+        internal void ReserveMapComponentTables(int count)
+        {
+            if (count is < MapReservationMinimum or > LargeTableEnd || !_netMan.IsServer)
+                return;
+
+            Reserve(_entTraitArray[_metaReg.Idx.Value], count);
+            Reserve(_entTraitArray[_xformReg.Idx.Value], count);
+
+            static void Reserve(Dictionary<EntityUid, IComponent> table, int additional)
+            {
+                if (additional >= table.Capacity && table.Count <= LargeTableEnd - additional)
+                    table.EnsureCapacity(table.Count + additional);
+            }
+        }
+
+        // Many different component types grow together. Doubling a full table at
+        // this scale leaves a large live array even after a map is removed. Keep
+        // growth geometric, then return to the runtime policy for very large tables.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal void PrepareComponentInsert(Dictionary<EntityUid, IComponent> table, EntityUid uid)
+        {
+            var count = table.Count;
+            if (count is < MapReservationMinimum or >= LargeTableEnd ||
+                count != table.Capacity || !_netMan.IsServer || table.ContainsKey(uid))
+                return;
+
+            // Rejoin the normal doubling boundaries after a map reservation. Split
+            // just one large jump so the extra copy cost is bounded in long rounds.
+            var target = (int) BitOperations.RoundUpToPowerOf2((uint) (count + 1));
+            const int midpoint = LargeTableStart + LargeTableStart / 2;
+            if (count is >= LargeTableStart and < midpoint)
+                target = midpoint;
+            table.EnsureCapacity(target);
+        }
+
         private void AddComponentInternal<T>(
             EntityUid uid,
             T component,
@@ -430,6 +471,9 @@ namespace Robust.Shared.GameObjects
             var type = reg.Idx;
             var dict = _entTraitArray[type.Value];
             DebugTools.Assert(dict != null);
+
+            // Resize before taking a ref. The common path still needs only one lookup.
+            PrepareComponentInsert(dict, uid);
 
             // Code block to restrict access to ref comp.
             {

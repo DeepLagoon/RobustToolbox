@@ -942,7 +942,12 @@ namespace Robust.Shared.GameObjects
             EntityPrototype? prototype,
             out MetaDataComponent metadata)
         {
-            var entity = AllocEntity(out metadata);
+            return AllocEntity(prototype, out metadata, 0);
+        }
+
+        private EntityUid AllocEntity(EntityPrototype? prototype, out MetaDataComponent metadata, int netCapacity)
+        {
+            var entity = AllocEntity(out metadata, netCapacity);
             metadata._entityPrototype = prototype;
             Dirty(entity, metadata, metadata);
             return entity;
@@ -954,7 +959,7 @@ namespace Robust.Shared.GameObjects
         /// <summary>
         ///     Allocates an entity and stores it but does not load components or do initialization.
         /// </summary>
-        private EntityUid AllocEntity(out MetaDataComponent metadata)
+        private EntityUid AllocEntity(out MetaDataComponent metadata, int netCapacity = 0)
         {
             ThreadCheck();
 
@@ -974,6 +979,10 @@ namespace Robust.Shared.GameObjects
 #pragma warning restore CS0618
                 EntityLastModifiedTick = _gameTiming.CurTick
             };
+
+            // Reserve before inserting metadata and transform, without changing insertion order.
+            if (netCapacity > 0)
+                metadata.NetComponents.EnsureCapacity(netCapacity);
 
             var netEntity = GenerateNetEntity();
             SetNetEntity(uid, netEntity, metadata);
@@ -1015,7 +1024,7 @@ namespace Robust.Shared.GameObjects
         /// </summary>
         private protected EntityUid CreateEntity(EntityPrototype prototype, out MetaDataComponent metadata, IEntityLoadContext? context = null)
         {
-            var entity = AllocEntity(prototype, out metadata);
+            var entity = AllocEntity(prototype, out metadata, context == null ? prototype.SpawnNetCapacity : 0);
             try
             {
                 EntityPrototype.LoadEntity((entity, metadata), ComponentFactory, this, (SerializationManager) _serManager, context);
@@ -1031,12 +1040,18 @@ namespace Robust.Shared.GameObjects
         }
 
         public void InitializeAndStartEntity(EntityUid entity, MapId? mapId = null)
+            => InitializeAndStartEntity(entity, mapId, recordNetCount: false);
+
+        private void InitializeAndStartEntity(EntityUid entity, MapId? mapId, bool recordNetCount)
         {
             var doMapInit = _mapSystem.IsInitialized(mapId ?? TransformQuery.GetComponent(entity).MapID);
-            InitializeAndStartEntity(entity, doMapInit);
+            InitializeAndStartEntity(entity, doMapInit, recordNetCount);
         }
 
         public void InitializeAndStartEntity(Entity<MetaDataComponent?> entity, bool doMapInit)
+            => InitializeAndStartEntity(entity, doMapInit, recordNetCount: false);
+
+        private void InitializeAndStartEntity(Entity<MetaDataComponent?> entity, bool doMapInit, bool recordNetCount)
         {
             if (!MetaQuery.Resolve(entity.Owner, ref entity.Comp))
                 return;
@@ -1048,6 +1063,9 @@ namespace Robust.Shared.GameObjects
 
                 if (doMapInit)
                     RunMapInit(entity.Owner, entity.Comp);
+
+                if (recordNetCount && !entity.Comp.EntityDeleted)
+                    entity.Comp.EntityPrototype?.RecordSpawnNetCount(entity.Comp.NetComponents.Count);
             }
             catch (Exception e)
             {

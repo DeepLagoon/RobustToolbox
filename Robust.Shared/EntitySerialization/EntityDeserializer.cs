@@ -530,6 +530,8 @@ public sealed partial class EntityDeserializer :
         _stopwatch.Restart();
 
         var count = YamlEntities.Count;
+        if (!loadingPause)
+            EntMan.ReserveMapComponentTables(count);
         Entities.EnsureCapacity(count);
         UidMap.EnsureCapacity(count);
         Result.Entities.EnsureCapacity(count);

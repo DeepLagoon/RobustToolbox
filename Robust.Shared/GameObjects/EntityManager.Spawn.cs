@@ -104,7 +104,7 @@ public partial class EntityManager
         ValidateSpawnCoordinates(protoName, coordinates);
 
         var entity = CreateEntityUninitialized(protoName, coordinates, overrides, rotation);
-        InitializeAndStartEntity(entity, _xforms.GetMapId(coordinates));
+        InitializeAndStartEntity(entity, _xforms.GetMapId(coordinates), recordNetCount: overrides == null);
         return entity;
     }
 
@@ -115,7 +115,7 @@ public partial class EntityManager
         var start = Stopwatch.GetTimestamp();
         var entity = CreateEntityUninitialized(protoName, coordinates);
         var created = Stopwatch.GetTimestamp();
-        InitializeAndStartEntity(entity, _xforms.GetMapId(coordinates));
+        InitializeAndStartEntity(entity, _xforms.GetMapId(coordinates), recordNetCount: true);
         timings.Add(start, created, Stopwatch.GetTimestamp());
         return entity;
     }
@@ -131,14 +131,14 @@ public partial class EntityManager
     public EntityUid Spawn(string? protoName = null, ComponentRegistry? overrides = null, bool doMapInit = true)
     {
         var entity = CreateEntityUninitialized(protoName, MapCoordinates.Nullspace, overrides);
-        InitializeAndStartEntity(entity, doMapInit);
+        InitializeAndStartEntity(entity, doMapInit, recordNetCount: overrides == null);
         return entity;
     }
 
     public virtual EntityUid Spawn(string? protoName, MapCoordinates coordinates, ComponentRegistry? overrides = null, Angle rotation = default!)
     {
         var entity = CreateEntityUninitialized(protoName, coordinates, overrides, rotation);
-        InitializeAndStartEntity(entity, coordinates.MapId);
+        InitializeAndStartEntity(entity, coordinates.MapId, recordNetCount: overrides == null);
         return entity;
     }
 

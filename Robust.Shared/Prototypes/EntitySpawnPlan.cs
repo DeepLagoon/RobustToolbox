@@ -34,6 +34,9 @@ internal sealed class EntitySpawnPlan
     // are still handled by the regular component registration path.
     public readonly int NetworkedCount;
 
+    // Last observed count after startup. Only used as a bounded capacity hint for ordinary spawns.
+    public int StartupNetworkedCount;
+
     /// <summary>
     /// The archetype changes when spawning this prototype on a new entity.
     /// </summary>
