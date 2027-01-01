@@ -164,6 +164,7 @@ namespace Robust.Server.GameObjects
         internal EntityNetDiagnostics? EntityNetTiming { get; private set; }
         private int _entityNetTimingLevel;
         private Action<Delegate, long>? _entityNetHandlerObserver;
+        private readonly HashSet<INetChannel> _disconnectedChannels = new(ReferenceEqualityComparer.Instance);
         private int _maxTickLead;
         private int _maxQueuedPerClient;
 
@@ -200,6 +201,9 @@ namespace Robust.Server.GameObjects
             var started = timing != null ? Stopwatch.GetTimestamp() : 0;
             using (_entityNetHistogram?.NewTimer())
             {
+                if (_disconnectedChannels.Count != 0)
+                    PurgeQueuedMessages();
+
                 if (diagnostics == null && !_tickTiming.Collecting)
                 {
                     while (_queue.Count != 0 && _queue.Peek().msg.SourceTick <= _gameTiming.CurTick)
@@ -387,21 +391,18 @@ namespace Robust.Server.GameObjects
                 : tick;
         }
 
-        private void PurgeQueuedMessages(INetChannel channel)
+        private void PurgeQueuedMessages()
         {
-            // PriorityQueue has no efficient removal. Only rebuild for sessions with pending work.
-            var keep = new List<(ulong arrival, MsgEntity msg)>(_queue.Count);
-            foreach (var entry in _queue)
+            // За один тик могут выйти сразу несколько игроков. Убираем их команды за один проход.
+            _queue.RemoveWhere(entry =>
             {
-                if (entry.msg.MsgChannel != channel)
-                    keep.Add(entry);
-                else
-                    EntityNetTiming?.Discard(entry.arrival);
-            }
+                if (!_disconnectedChannels.Contains(entry.msg.MsgChannel))
+                    return false;
 
-            _queue.Clear();
-            foreach (var entry in keep)
-                _queue.Add(entry);
+                EntityNetTiming?.Discard(entry.arrival);
+                return true;
+            });
+            _disconnectedChannels.Clear();
         }
 
         private void DrainMeasuredEntityMessages(EntityNetDiagnostics? diagnostics)
@@ -545,7 +546,7 @@ namespace Robust.Server.GameObjects
                 case SessionStatus.Disconnected:
                     if (_sequencedMessageStates.Remove(args.Session, out var state)
                         && state.PendingCommands > 0 && state.Channel != null)
-                        PurgeQueuedMessages(state.Channel);
+                        _disconnectedChannels.Add(state.Channel);
                     break;
             }
         }

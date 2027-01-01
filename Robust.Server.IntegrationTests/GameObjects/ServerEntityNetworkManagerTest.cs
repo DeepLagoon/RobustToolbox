@@ -105,6 +105,107 @@ namespace Robust.Server.IntegrationTests.GameObjects
             }
         }
 
+        [TestCase(0)]
+        [TestCase(2)]
+        public async Task ReconnectDropsOnlyOldChannelsBeforeDispatch(int diagnosticsLevel)
+        {
+            using var server = StartServer(new ServerIntegrationOptions
+            {
+                Pool = false,
+                CVarOverrides = { [EntityNetDiagnostics.LevelCVar.Name] = diagnosticsLevel.ToString() },
+            });
+            await server.WaitIdleAsync();
+            var players = (Robust.Server.Player.PlayerManager) server.PlayerMan;
+            var net = (IClientNetManager) server.NetMan;
+            var manager = (ServerEntityManager) server.ResolveDependency<IServerEntityNetworkManager>();
+            var received = new List<TestEntityEvent>();
+            var expected = new List<TestEntityEvent>();
+            manager.ReceivedSystemMessage += (_, message) =>
+            {
+                if (message is TestEntityEvent ev)
+                    received.Add(ev);
+            };
+
+            INetChannel Join(NetUserId id, string name)
+            {
+                var channel = new Mock<INetChannel>();
+                channel.SetupGet(c => c.UserId).Returns(id);
+                channel.SetupGet(c => c.UserName).Returns(name);
+                channel.SetupGet(c => c.IsConnected).Returns(true);
+                var session = players.CreateAndAddSession(channel.Object);
+                players.SetStatus(session, SessionStatus.Connected);
+                return channel.Object;
+            }
+
+            TestEntityEvent Send(INetChannel channel, uint sequence, GameTick tick)
+            {
+                var ev = new TestEntityEvent();
+                net.DispatchLocalNetMessage(new MsgEntity
+                {
+                    MsgChannel = channel,
+                    Type = EntityMessageType.SystemMessage,
+                    SystemMessage = ev,
+                    Sequence = sequence,
+                    SourceTick = tick,
+                });
+                return ev;
+            }
+
+            await server.WaitPost(() =>
+            {
+                var now = server.Timing.CurTick;
+                var first = Join(new NetUserId(Guid.NewGuid()), "First");
+                var second = Join(new NetUserId(Guid.NewGuid()), "Second");
+                var other = Join(new NetUserId(Guid.NewGuid()), "Other");
+                Send(first, 1, now + 8);
+                expected.Add(Send(other, 0, now));
+                Send(second, 1, now);
+                expected.Add(Send(other, 0, now));
+                Send(second, 2, now + 8);
+
+                players.EndSession(first.UserId);
+                players.EndSession(second.UserId);
+                var replacement = Join(first.UserId, first.UserName);
+                expected.Add(Send(replacement, 1, now));
+                Send(first, 2, now);
+                expected.Add(Send(other, 1, now + 3));
+            });
+
+            await server.WaitRunTicks(1);
+            await server.WaitAssertion(() =>
+            {
+                Assert.That(received, Is.EqualTo(expected.Take(3)));
+                if (diagnosticsLevel != 0)
+                {
+                    var sample = manager.EntityNetTiming!.LastSample;
+                    Assert.That(sample.Dropped, Is.Zero);
+                    Assert.That(sample.FutureRemaining, Is.EqualTo(1));
+                }
+            });
+            await server.WaitRunTicks(10);
+            Assert.That(received, Is.EqualTo(expected));
+        }
+
+        [Test]
+        public void RemovingQueuedCommandsPreservesHeapOrderAndAllowsReuse()
+        {
+            var random = new Random(73);
+            var queue = new PriorityQueue<int>();
+            foreach (var divisor in new[] { 2000, 3, 2, 1, 5 })
+            {
+                var values = Enumerable.Range(1, 1024).OrderBy(_ => random.Next()).ToArray();
+                foreach (var value in values)
+                    queue.Add(value);
+
+                queue.RemoveWhere(value => value % divisor == 0);
+                var expected = values.Where(value => value % divisor != 0).OrderDescending().ToArray();
+                Assert.That(queue.Count, Is.EqualTo(expected.Length));
+                Assert.That(expected.Select(_ => queue.Take()).ToArray(), Is.EqualTo(expected));
+                Assert.That(queue.Count, Is.Zero);
+            }
+        }
+
+
         private sealed class TestEntityEvent : EntityEventArgs;
 
         [Test]

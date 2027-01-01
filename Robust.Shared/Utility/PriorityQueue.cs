@@ -148,6 +148,32 @@ namespace Robust.Shared.Utility
             Count = 0;
         }
 
+        // Сохраняем элементы в том же массиве и восстанавливаем кучу снизу вверх без сортировки.
+        internal void RemoveWhere(Predicate<T> remove)
+        {
+            var kept = 0;
+            for (var i = 0; i < Count; i++)
+            {
+                if (!remove(_heap[i]))
+                    _heap[kept++] = _heap[i];
+            }
+
+            if (kept == Count)
+                return;
+
+            Array.Clear(_heap, kept, Count - kept);
+            Count = kept;
+            for (var i = Count / 2; i > 0; i--)
+                _heap.Sink(i, Count, _comparer, shift: -1);
+
+            if (Count < _shrinkBound && Capacity > DEFAULT_CAPACITY)
+            {
+                var capacity = Math.Max(DEFAULT_CAPACITY, Count * RESIZE_FACTOR);
+                Array.Resize(ref _heap, capacity);
+                _shrinkBound = capacity / SHRINK_RATIO;
+            }
+        }
+
         public bool Contains(T item)
         {
             return GetItemIndex(item) >= 0;
