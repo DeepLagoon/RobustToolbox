@@ -164,6 +164,8 @@ namespace Robust.Server.GameObjects
         internal EntityNetDiagnostics? EntityNetTiming { get; private set; }
         private int _entityNetTimingLevel;
         private Action<Delegate, long>? _entityNetHandlerObserver;
+        private int _maxTickLead;
+        private int _maxQueuedPerClient;
 
         /// <inheritdoc />
         public void SetupNetworking()
@@ -181,6 +183,8 @@ namespace Robust.Server.GameObjects
             }, true);
             _configurationManager.OnValueChanged(EntityNetDiagnostics.LevelCVar,
                 level => _entityNetTimingLevel = Math.Clamp(level, 0, 2), true);
+            _configurationManager.OnValueChanged(CVars.NetEntityMsgMaxTickLead, i => _maxTickLead = i, true);
+            _configurationManager.OnValueChanged(CVars.NetEntityMsgMaxQueuedPerClient, i => _maxQueuedPerClient = i, true);
         }
 
         /// <inheritdoc />
@@ -280,6 +284,8 @@ namespace Robust.Server.GameObjects
                 }
             }
 
+            // Limit the tick before sequencing raises the lower bound for later messages.
+            message.SourceTick = ClampSourceTick(message.SourceTick);
             ref var state = ref CollectionsMarshal.GetValueRefOrNullRef(_sequencedMessageStates, player);
             if (!state.Queue(message))
                 return;
@@ -290,7 +296,9 @@ namespace Robust.Server.GameObjects
 
         private bool EnqueueEntityMessage(MsgEntity message, ref SequencedMessageState state)
         {
-            if (!state.TrySchedule(message.SourceTick, _gameTiming.CurTick, _gameTiming.TickRate))
+            if (!message.MsgChannel.IsConnected)
+                return false;
+            if (!state.TrySchedule(message.SourceTick, _gameTiming.CurTick, _gameTiming.TickRate, _maxQueuedPerClient))
             {
                 message.MsgChannel.Disconnect("Too many pending or out-of-range game commands. Please reconnect.");
                 return false;
@@ -336,6 +344,9 @@ namespace Robust.Server.GameObjects
                         return;
                 }
 
+                // Same as in HandleEntityNetworkMessage, this has to happen before sequencing.
+                tick = ClampSourceTick(tick);
+
                 var result = state.QueueInput(previous, sequence, ref tick);
 
                 if (result == InputQueueResult.Stop)
@@ -365,6 +376,32 @@ namespace Robust.Server.GameObjects
                 if (!EnqueueEntityMessage(entityMsg, ref state))
                     return;
             }
+        }
+
+        private GameTick ClampSourceTick(GameTick tick)
+        {
+            var current = _gameTiming.CurTick;
+            var lead = (uint) Math.Max(_maxTickLead, 0);
+            return tick > current && tick.Value - current.Value > lead
+                ? new GameTick(current.Value + lead)
+                : tick;
+        }
+
+        private void PurgeQueuedMessages(INetChannel channel)
+        {
+            // PriorityQueue has no efficient removal. Only rebuild for sessions with pending work.
+            var keep = new List<(ulong arrival, MsgEntity msg)>(_queue.Count);
+            foreach (var entry in _queue)
+            {
+                if (entry.msg.MsgChannel != channel)
+                    keep.Add(entry);
+                else
+                    EntityNetTiming?.Discard(entry.arrival);
+            }
+
+            _queue.Clear();
+            foreach (var entry in keep)
+                _queue.Add(entry);
         }
 
         private void DrainMeasuredEntityMessages(EntityNetDiagnostics? diagnostics)
@@ -506,7 +543,9 @@ namespace Robust.Server.GameObjects
                     break;
 
                 case SessionStatus.Disconnected:
-                    _sequencedMessageStates.Remove(args.Session);
+                    if (_sequencedMessageStates.Remove(args.Session, out var state)
+                        && state.PendingCommands > 0 && state.Channel != null)
+                        PurgeQueuedMessages(state.Channel);
                     break;
             }
         }
@@ -520,9 +559,9 @@ namespace Robust.Server.GameObjects
             // future ticks or let one session fill the scheduling heap indefinitely.
             internal INetChannel? Channel;
             internal int PendingCommands;
-            internal bool TrySchedule(GameTick tick, GameTick current, int tickRate)
+            internal bool TrySchedule(GameTick tick, GameTick current, int tickRate, int maxQueued = 4096)
             {
-                if (PendingCommands >= 4096 ||
+                if (PendingCommands >= Math.Min(maxQueued, 4096) ||
                     (tick > current && tick.Value - current.Value > Math.Max(512, 30 * tickRate)))
                     return false;
 

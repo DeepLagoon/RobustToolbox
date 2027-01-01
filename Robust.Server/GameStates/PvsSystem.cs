@@ -554,6 +554,7 @@ internal sealed partial class PvsSystem : EntitySystem
             timing!.RecordDetail("pvs.wait_leave", now - started, _sessions.Length);
             started = now;
         }
+        // The deletion job writes to session memory. Wait before freeing it below.
         if (_disconnected.Count > 0)
         {
             WaitDeletionTask();

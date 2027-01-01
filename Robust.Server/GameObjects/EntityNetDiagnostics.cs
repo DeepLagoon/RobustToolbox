@@ -96,6 +96,8 @@ internal sealed class EntityNetDiagnostics
         _nextPeak = timestamp + PeakInterval;
     }
 
+    public void Discard(ulong arrival) => _arrival.Remove(arrival);
+
     public void Dequeued(ulong sequence, long started, long taken)
     {
         _sample.Ready++;

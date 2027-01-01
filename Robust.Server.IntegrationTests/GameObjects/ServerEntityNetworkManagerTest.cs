@@ -116,6 +116,10 @@ namespace Robust.Server.IntegrationTests.GameObjects
             Assert.That(state.PendingCommands, Is.Zero);
             Assert.That(state.TrySchedule(new GameTick(10900), now, 30), Is.True);
             Assert.That(state.TrySchedule(GameTick.Zero, now, 30), Is.True);
+            Assert.That(state.TrySchedule(now, now, 30, maxQueued: 2), Is.False);
+            Assert.That(state.PendingCommands, Is.EqualTo(2));
+            state.PendingCommands--;
+            Assert.That(state.TrySchedule(now, now, 30, maxQueued: 2), Is.True);
             state.PendingCommands = 4096;
             Assert.That(state.TrySchedule(now, now, 30), Is.False);
             state.PendingCommands--;
