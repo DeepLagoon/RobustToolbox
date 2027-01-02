@@ -1,4 +1,5 @@
 using System.Linq;
+using System.Collections.Generic;
 using System.Numerics;
 using System.Threading.Tasks;
 using NUnit.Framework;
@@ -8,6 +9,8 @@ using Robust.Shared;
 using Robust.Shared.Configuration;
 using Robust.Shared.GameObjects;
 using Robust.Shared.Map;
+using Robust.Shared.Map.Enumerators;
+using Robust.Shared.Maths;
 using Robust.Shared.Player;
 
 namespace Robust.UnitTesting.Server.GameStates;
@@ -15,6 +18,37 @@ namespace Robust.UnitTesting.Server.GameStates;
 [TestFixture]
 public sealed class PvsViewerDataTests : RobustIntegrationTest
 {
+    [Test]
+    public void SparseGridVisitsExactlyTheSameCellsInBudgetOrder()
+    {
+        var grid = new EntityUid(1);
+        var rng = new System.Random(259);
+        var cells = new HashSet<PvsChunkLocation>();
+        var actual = new Vector2i[8];
+        var expected = new List<Vector2i>();
+        for (var i = 0; i < 1000; i++)
+        {
+            var position = new Vector2(rng.Next(-32, 33), rng.Next(-32, 33));
+            var range = i % 2 == 0 ? 32.5f : 16f;
+            var radius = new Vector2(range);
+            var min = PvsSystem.GetChunkIndices(position - radius);
+            var max = PvsSystem.GetChunkIndices(position + radius);
+            cells.Clear();
+            cells.Add(new PvsChunkLocation(grid, max));
+            cells.Add(new PvsChunkLocation(grid, min));
+            for (var j = 0; j < i % 7; j++)
+                cells.Add(new PvsChunkLocation(grid, new Vector2i(rng.Next(-4, 5), rng.Next(-4, 5))));
+
+            expected.Clear();
+            var dense = new ChunkIndicesEnumerator(position, range, PvsSystem.ChunkSize);
+            while (dense.MoveNext(out var cell))
+                if (cells.Contains(new PvsChunkLocation(grid, cell.Value)))
+                    expected.Add(cell.Value);
+            var count = PvsSystem.CollectVisibleCells(cells, min, max, actual);
+            Assert.That(actual.Take(count), Is.EqualTo(expected));
+        }
+    }
+
     [TestCase(true)]
     [TestCase(false)]
     public async Task ViewerInputsRefreshAndReuseStorageWithOrWithoutCulling(bool culling)

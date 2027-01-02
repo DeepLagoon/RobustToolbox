@@ -61,6 +61,8 @@ internal sealed partial class PvsSystem
         var previousTick = session.LastSerializedTick;
         var requestedFull = session.RequestedFull;
         var toSend = session.ToSend!;
+        var sameFrame = _frameSnapshots && fromTick >= _candidateFromTick &&
+            previousTick != GameTick.Zero && session.PendingUpdates.Count == 0;
         foreach (ref var ent in span)
         {
             ref var meta = ref metadata[ent.Ptr.Index];
@@ -72,12 +74,27 @@ internal sealed partial class PvsSystem
             if (data.LastSeen == currentTick)
                 continue;
 
-            // Keep the unchanged, acknowledged case inside the chunk loop. It still
-            // enters the same send/ACK history, without calling the state builder.
+            // Both unchanged entities and validated movement snapshots still enter
+            // the same send and ACK history. Only movement consumes a dirty update.
             if (meta.LifeStage >= EntityLifeStage.Initialized
                 && meta.LifeStage < EntityLifeStage.Terminating
-                && CanReuseEntityVisibility(ref data, meta.LastModifiedTick, fromTick, previousTick, requestedFull))
+                && IsContinuouslyVisible(in data, fromTick, previousTick, requestedFull))
             {
+                if (meta.LastModifiedTick > fromTick)
+                {
+                    var movement = sameFrame && !session.Budget.EntryBytesExhausted && session.Grids.Deferred == 0
+                        ? _movementPayloads.ForBaseline(ent.Meta, fromTick)
+                        : null;
+                    movement ??= GetVisibleMovement(session, ent.Uid, ent.Meta, in data);
+                    if (movement == null)
+                    {
+                        AddEntity(session, ref ent, ref meta, ref data, fromTick);
+                        continue;
+                    }
+
+                    session.States.Add(movement);
+                    session.Budget.DirtyCount++;
+                }
                 session.PreviousVisibleCount++;
                 data.LastSeen = currentTick;
                 toSend.Add(ent.Ptr);
@@ -92,7 +109,13 @@ internal sealed partial class PvsSystem
     private static bool CanReuseEntityVisibility(ref PvsData data, GameTick modified, GameTick fromTick,
         GameTick previousTick, bool requestedFull)
     {
-        return !requestedFull && modified <= fromTick && data.EntityLastAcked == fromTick
+        return modified <= fromTick && IsContinuouslyVisible(in data, fromTick, previousTick, requestedFull);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool IsContinuouslyVisible(in PvsData data, GameTick fromTick, GameTick previousTick, bool requestedFull)
+    {
+        return !requestedFull && data.EntityLastAcked == fromTick
             && data.LastSeen == previousTick && data.LastLeftView < fromTick;
     }
 

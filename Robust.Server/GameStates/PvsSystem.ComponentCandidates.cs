@@ -27,6 +27,7 @@ internal sealed partial class PvsSystem
     private readonly Dictionary<EntityUid, TransformComponent> _frameTransforms = new();
     private GameTick _candidateTick;
     private GameTick _candidateFromTick;
+    private bool _onDemandStates;
 
     // Cache component references, never their session-dependent states or authorization.
     // The game thread publishes this bounded snapshot before starting any state workers.
@@ -38,6 +39,15 @@ internal sealed partial class PvsSystem
 
         _candidateTick = _gameTiming.CurTick;
         _candidateFromTick = _candidateTick - CandidateHistoryTicks;
+        // На большом онлайне общий обход компонентов до запуска потоков
+        // задерживает всех. Первый получатель соберёт запись на своём потоке.
+        if (CullingEnabled && _updateLimit == 0 && _sessions.Length >= 16 && HasLargeDeltas(_sessions) &&
+            !_configManager.GetCVar(PvsCommonStateCVars.Enabled))
+        {
+            _onDemandStates = true;
+            return;
+        }
+
         var references = 0;
         foreach (var session in _sessions)
         {
@@ -86,10 +96,13 @@ internal sealed partial class PvsSystem
     private bool PrepareCandidate(in PvsChunk.ChunkEntity entity, ref int remaining)
     {
         var meta = entity.Meta;
-        if (_candidateRanges.ContainsKey(entity.Uid))
-            return true;
         if (_candidateRanges.Count >= CandidateEntityLimit || meta.NetComponents.Count > remaining)
-            return false;
+            return _candidateRanges.ContainsKey(entity.Uid);
+
+        ref var range = ref CollectionsMarshal.GetValueRefOrAddDefault(_candidateRanges, entity.Uid, out var exists);
+        if (exists)
+            return true;
+
         remaining -= meta.NetComponents.Count;
         var start = _candidateComponents.Count;
         foreach (var entry in meta.NetComponents)
@@ -98,7 +111,7 @@ internal sealed partial class PvsSystem
             if (component.LastModifiedTick > _candidateFromTick || component.Deleted || !component.Initialized)
                 _candidateComponents.Add(entry);
         }
-        _candidateRanges.Add(entity.Uid, (start, _candidateComponents.Count - start, meta.NetComponents.Count));
+        range = (start, _candidateComponents.Count - start, meta.NetComponents.Count);
         if (_updateLimit > 0 && _xformQuery.TryGetComponent(entity.Uid, out var transform))
             _frameTransforms.TryAdd(entity.Uid, transform);
         return true;
@@ -107,6 +120,7 @@ internal sealed partial class PvsSystem
     private void ClearComponentCandidates()
     {
         ClearCommonComponentStates();
+        _onDemandStates = false;
         _candidateTick = default;
         _candidateFromTick = default;
         _candidateComponents.Clear();
@@ -125,7 +139,7 @@ internal sealed partial class PvsSystem
     {
         // Full creations, delayed ACKs and component-list updates use the original dictionary.
         // Metadata can be dirtied again after the frame snapshot without changing the component count.
-        if (!componentList && _candidateTick == _gameTiming.CurTick && fromTick >= _candidateFromTick &&
+        if (!componentList && !_onDemandStates && _candidateTick == _gameTiming.CurTick && fromTick >= _candidateFromTick &&
             meta.LastModifiedTick <= fromTick &&
             _candidateRanges.TryGetValue(uid, out var range) && range.Total == meta.NetComponents.Count)
             return new ComponentCandidates(CollectionsMarshal.AsSpan(_candidateComponents).Slice(range.Start, range.Count));

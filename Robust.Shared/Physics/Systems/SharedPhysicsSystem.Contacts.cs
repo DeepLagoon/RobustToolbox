@@ -705,13 +705,14 @@ public abstract partial class SharedPhysicsSystem
 
             // Full-world and coarse passes visit the entire list in order. Discard
             // speculative overlap results after any callback or change of order.
+            const int assistedThreshold = 6144;
             var classified = 0;
             if ((scope.Complement && activeAtStart >= 1536 ||
-                 scope.Bodies == null && activeAtStart >= 8192 && !HasEarlyRefilter(nextContact)) &&
+                 scope.Bodies == null && activeAtStart >= assistedThreshold && !HasEarlyRefilter(nextContact)) &&
                 _netMan.IsServer &&
                 !_measureContactFilter && _parallel.ParallelProcessCount >= 8)
             {
-                if (activeAtStart >= 8192)
+                if (activeAtStart >= assistedThreshold)
                     localCount = CopyOrdered(contacts);
                 else
                     for (var node = nextContact; node != null; node = node.NextActiveContact)
@@ -721,7 +722,7 @@ public abstract partial class SharedPhysicsSystem
                 else
                     Array.Clear(_overlapResults, 0, localCount);
                 var job = new OverlapJob(this, contacts, _overlapResults, scope, 256);
-                if (localCount >= 8192)
+                if (localCount >= assistedThreshold)
                     _assistedOverlap.Run(job, localCount);
                 else
                     _parallel.ProcessNow(job, localCount);

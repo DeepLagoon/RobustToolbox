@@ -23,6 +23,65 @@ namespace Robust.UnitTesting.Shared.GameState;
 [TestFixture]
 public sealed class PvsComponentCandidateTests : RobustIntegrationTest
 {
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task FrameSnapshotDoesNotShareHiddenChanges(bool ownerFirst)
+    {
+        using var server = StartServer(new ServerIntegrationOptions { Pool = false });
+        await server.WaitIdleAsync();
+        var sessions = await server.AddDummySessions(2);
+        EntityUid target = default;
+        await server.WaitPost(() =>
+        {
+            var map = server.System<SharedMapSystem>().CreateMap();
+            target = server.EntMan.SpawnEntity(null, new EntityCoordinates(map, Vector2.Zero));
+            server.PlayerMan.SetAttachedEntity(sessions[0], target);
+            server.EntMan.AddComponent<CandidateOwnerComponent>(target);
+            server.EntMan.AddComponent<CandidateRecipientComponent>(target).Denied = sessions[1].Name;
+        });
+        await server.WaitRunTicks(8);
+        await server.WaitAssertion(() =>
+        {
+            var em = server.EntMan;
+            var pvs = server.System<PvsSystem>();
+            var meta = em.GetComponent<MetaDataComponent>(target);
+            var now = server.Timing.CurTick;
+            var baseline = now - 1;
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            var frame = typeof(PvsSystem).GetField("_frameSnapshots", flags)!;
+            var payloads = (PvsMovementPayload)typeof(PvsSystem).GetField("_movementPayloads", flags)!.GetValue(pvs)!;
+            var changed = typeof(PvsSystem).GetMethod("GetChangedEntityState", flags)!;
+            EntityState Read(int viewer, GameTick from) =>
+                (EntityState)changed.Invoke(pvs, [sessions[viewer], target, from, meta, null])!;
+            var other = ownerFirst ? 1 : 0;
+            server.System<SharedTransformSystem>().SetLocalPosition(target, new Vector2(3, 5));
+            frame.SetValue(pvs, true);
+            try
+            {
+                var motion = Read(1 - other, baseline);
+                Assert.That(Read(other, baseline), Is.SameAs(motion));
+                Assert.That(Read(other, now - 2), Is.Not.SameAs(motion));
+                payloads.Clear();
+
+                em.Dirty(target, em.GetComponent<CandidateOwnerComponent>(target));
+                em.Dirty(target, em.GetComponent<CandidateRecipientComponent>(target));
+                var first = Read(1 - other, baseline);
+                var second = Read(other, baseline);
+                Assert.That(second, Is.Not.SameAs(first));
+                Assert.That(payloads.ForBaseline(meta, baseline), Is.Null);
+                var owner = ownerFirst ? first : second;
+                var guest = ownerFirst ? second : first;
+                Assert.That(owner.ComponentChanges.Value.Count(c => c.State is CandidateState), Is.EqualTo(2));
+                Assert.That(guest.ComponentChanges.Value.Any(c => c.State is CandidateState), Is.False);
+            }
+            finally
+            {
+                payloads.Clear();
+                frame.SetValue(pvs, false);
+            }
+        });
+    }
+
     [Test]
     public async Task OldAckScanOmitsOwnerOnlyChangesForOtherRecipients()
     {

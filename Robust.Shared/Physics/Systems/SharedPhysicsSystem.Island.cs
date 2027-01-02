@@ -429,23 +429,25 @@ public abstract partial class SharedPhysicsSystem
 
             // Free bodies share the unconstrained island. There is no graph to traverse
             // and no constraint will look up an island-local body index for them.
-            if (seed.ContactCount == 0 && !JointQuery.HasComp(seedUid) && !RelayTargetQuery.HasComp(seedUid))
+            var noContacts = seed.ContactCount == 0;
+            if ((noContacts || _netMan.IsServer && !prediction && OnlySensorContacts(seed)) &&
+                !JointQuery.HasComp(seedUid) && !RelayTargetQuery.HasComp(seedUid))
             {
                 // Only independent bodies can be suspended. Reuse the free-body
                 // classification; do not resolve the same joint/relay queries twice.
                 // A contact or force restores simulation immediately.
-                if (dormant != null && seed.Force == Vector2.Zero && seed.Torque == 0 && dormant(ent))
+                if (noContacts && dormant != null && seed.Force == Vector2.Zero && seed.Torque == 0 && dormant(ent))
                     continue;
                 // Only omit unconstrained bodies whose solver outputs are all zero.
                 // Keep their identities for sparse predictions against a resting target.
-                if (omitIdle && CanSkipIdleBody(seed, Gravity))
+                if (noContacts && omitIdle && CanSkipIdleBody(seed, Gravity))
                 {
                     _omittedIdleBodies.Add(seedUid);
                     seed.PreviousInvDt = invDt;
                     continue;
                 }
 
-                if (loneIsland.Bodies.Count == loneBatchSize)
+                if (loneIsland.Bodies.Count >= loneBatchSize)
                 {
                     _loneIslandBatches.Add(loneIsland);
                     loneIsland = new IslandData(islandIndex++, true,
@@ -662,6 +664,19 @@ public abstract partial class SharedPhysicsSystem
         {
             ReturnIsland(loneIsland);
         }
+    }
+
+    private static bool OnlySensorContacts(PhysicsComponent body)
+    {
+        // Сенсоры уже обработаны в Collide. В граф ограничений они не попадают.
+        for (var node = body.Contacts.First; node != null; node = node.Next)
+        {
+            var contact = node.Value;
+            if (contact.FixtureA?.Hard == true && contact.FixtureB?.Hard == true)
+                return false;
+        }
+
+        return true;
     }
 
     private void ReturnIsland(in IslandData island)
@@ -890,6 +905,8 @@ public abstract partial class SharedPhysicsSystem
             if (preparedMoves != null)
             {
                 proxyUpdates = _lookup.EndPreparedFixtureMoves(out used);
+                // Буфер переиспользуется даже после выгрузки карты.
+                Array.Clear(preparedMoves, 0, totalBodies);
                 _prof.WriteValue("Prepared fixture moves", proxyUpdates);
             }
             detail?.Invoke("counter.physics.fixture_moves.applied", 0, used);

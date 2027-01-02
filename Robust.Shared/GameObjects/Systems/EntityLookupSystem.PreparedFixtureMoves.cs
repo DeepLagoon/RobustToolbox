@@ -20,7 +20,10 @@ public sealed partial class EntityLookupSystem
         Vector2 Point1 = default,
         Vector2 Point2 = default,
         Vector2 Point3 = default,
-        bool Polygon = false);
+        bool Polygon = false,
+        PhysicsComponent? Body = null,
+        FixturesComponent? Fixtures = null,
+        BroadphaseComponent? TreeOwner = null);
 
     private PreparedFixtureMove[]? _preparedFixtureMoves;
     private int _preparedFixtureMoveIndex = -1;
@@ -37,7 +40,8 @@ public sealed partial class EntityLookupSystem
         if (!body.CanCollide || xform.Anchored || xform.ChildCount != 0 ||
             xform.Broadphase is not { Valid: true, CanCollide: true } broadphase ||
             broadphase.Uid != xform.ParentUid || (broadphase.Uid != xform.GridUid && broadphase.Uid != xform.MapUid) ||
-            !_fixturesQuery.TryComp(uid, out var fixtures) || fixtures.Fixtures.Count != 1)
+            !_fixturesQuery.TryComp(uid, out var fixtures) || fixtures.Fixtures.Count != 1 ||
+            !_broadQuery.TryComp(broadphase.Uid, out var treeOwner))
             return default;
 
         var position = xform.LocalPosition + positionDelta;
@@ -58,11 +62,11 @@ public sealed partial class EntityLookupSystem
                 case PolygonShape { Vertices.Length: 4 } polygon:
                     var vertices = polygon.Vertices;
                     return new(uid, broadphase.Uid, position, rotation, shape.ComputeAABB(new Transform(position, rotation), 0),
-                        shape.Radius, vertices[0], vertices[1], vertices[2], vertices[3], Polygon: true);
+                        shape.Radius, vertices[0], vertices[1], vertices[2], vertices[3], true, body, fixtures, treeOwner);
 
                 case PhysShapeCircle circle:
                     return new(uid, broadphase.Uid, position, rotation, shape.ComputeAABB(new Transform(position, rotation), 0),
-                        shape.Radius, circle.Position);
+                        shape.Radius, circle.Position, Body: body, Fixtures: fixtures, TreeOwner: treeOwner);
 
                 default:
                     return default;
@@ -101,6 +105,24 @@ public sealed partial class EntityLookupSystem
                 _usedPreparedFixtureMoves++;
             _preparedFixtureMoveIndex = -1;
         }
+    }
+
+    private bool TryMovePreparedLeaf(EntityUid uid, TransformComponent xform)
+    {
+        ref readonly var move = ref _preparedFixtureMoves![_preparedFixtureMoveIndex];
+        // Обработчик предыдущего перемещения мог заменить компонент, сменить
+        // родителя или прикрепить к телу дочернюю сущность.
+        if (move.Owner != uid || xform.ChildCount != 0 ||
+            xform.Broadphase is not { Valid: true, CanCollide: true } broad ||
+            broad.Uid != move.Grid || broad.Uid != xform.ParentUid ||
+            (xform.GridUid != broad.Uid && xform.MapUid != broad.Uid) ||
+            move.Body is not { Deleted: false, CanCollide: true } body ||
+            move.Fixtures is not { Deleted: false } fixtures ||
+            move.TreeOwner is not { Deleted: false } owner)
+            return false;
+
+        var tree = body.BodyType == BodyType.Static ? owner.StaticTree : owner.DynamicTree;
+        return TryApplyPreparedFixtureBounds(uid, xform, fixtures, tree);
     }
 
     private bool TryApplyPreparedFixtureBounds(EntityUid uid, TransformComponent xform,

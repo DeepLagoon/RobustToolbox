@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using Robust.Shared.Collections;
 using Robust.Shared.GameObjects;
 using Robust.Shared.GameStates;
+using Robust.Shared.Map.Components;
 using Robust.Shared.Physics;
 using Robust.Shared.Physics.Components;
 using Robust.Shared.Player;
@@ -16,6 +18,44 @@ namespace Robust.Server.GameStates;
 // This partial class contains code for turning a list of visible entities into actual entity states.
 internal sealed partial class PvsSystem
 {
+    private bool _batchActive;
+    private bool _frameSnapshots;
+    private readonly BatchComponent?[] _batchComponents = new BatchComponent?[16384];
+
+    private sealed record BatchComponent(IComponent Component, GameTick Modified, IComponentState State);
+
+    // Проверки видимости и прав остаются в цикле получателя. В таблице нет
+    // решений по ACK, входу в PVS и составу отправляемых компонентов.
+    private IComponentState? BatchState(EntityUid uid, IComponent comp, ushort netId,
+        ref ComponentGetState ev, out bool reusable, PvsSession? diagnostics)
+    {
+        if (diagnostics != null)
+            diagnostics.Timing.CommonLookups++;
+        var hash = unchecked(uid.GetHashCode() * 397 ^ netId);
+        ref var slot = ref _batchComponents[hash & (_batchComponents.Length - 1)];
+        var entry = Volatile.Read(ref slot);
+        if (entry != null && ReferenceEquals(entry.Component, comp) && entry.Modified == comp.LastModifiedTick)
+        {
+            if (diagnostics != null)
+                diagnostics.Timing.CommonHits++;
+            reusable = true;
+            ev.ExcludeReplays = false;
+            return ev.State = entry.State;
+        }
+
+        if (diagnostics != null)
+            diagnostics.Timing.CommonBuilds++;
+        var current = BuildComponentState(uid, comp, netId, ref ev, out var exclude, diagnostics);
+        reusable = false;
+        if (current is null or IComponentDeltaState || exclude || entry != null)
+            return current;
+
+        var created = new BatchComponent(comp, comp.LastModifiedTick, current);
+        entry = Interlocked.CompareExchange(ref slot, created, null);
+        reusable = entry == null;
+        return current;
+    }
+
     /// <summary>
     /// Generates a network entity state for the given entity.
     /// </summary>
@@ -54,6 +94,12 @@ internal sealed partial class PvsSystem
         // Keep the disabled/empty cache off the component hot path. The experimental
         // cache must not add another non-inlined call for every component by default.
         var commonStates = player == null ? null : CommonStatesForEntity(entityUid);
+        var batch = _batchActive && player != null && omitEmpty && !sendCompList;
+        var shareEntity = batch;
+        var frame = _frameSnapshots && player != null && omitEmpty && !sendCompList &&
+                    fromTick >= _candidateFromTick && meta.LastModifiedTick <= fromTick;
+        if (frame && _movementPayloads.ForBaseline(meta, fromTick) is { } ready)
+            return ready;
 
         try
         {
@@ -61,8 +107,15 @@ internal sealed partial class PvsSystem
             {
                 DebugTools.Assert(component.NetSyncEnabled);
 
+                // Нельзя сохранить урезанную запись первого зрителя для владельца
+                // или выдать остальным то, что видно только владельцу.
+                if (frame && component.LastModifiedTick > fromTick &&
+                    (component.SendOnlyToOwner || component.SessionSpecific || !component.NetSyncEnabled))
+                    frame = false;
+
                 if (component.Deleted || !component.Initialized)
                 {
+                    frame = false;
                     Log.Error($"Entity manager returned deleted or uninitialized component of type {component.GetType()} on entity {ToPrettyString(entityUid)} while generating entity state data for {player?.Name ?? "replay"}");
                     continue;
                 }
@@ -83,11 +136,22 @@ internal sealed partial class PvsSystem
 
                 var excludeReplays = false;
                 IComponentState? state = null;
-                if (!restoreBody)
+                if (batch && _pvsOverride.BatchStates[netId] && !component.SendOnlyToOwner &&
+                    !component.SessionSpecific && component.NetSyncEnabled && component is not IComponentDelta)
                 {
+                    state = BatchState(entityUid, component, netId, ref stateEv, out var reusable, diagnostics);
+                    shareEntity &= reusable;
+                    frame &= reusable;
+                }
+                else if (!restoreBody)
+                {
+                    shareEntity = false;
                     state = commonStates != null
                         ? CommonComponentState(commonStates, entityUid, component, netId, ref stateEv, out excludeReplays, diagnostics)
                         : BuildComponentState(entityUid, component, netId, ref stateEv, out excludeReplays, diagnostics);
+                    frame &= !excludeReplays && component.CreationTick < fromTick &&
+                        (component is TransformComponent && state is TransformComponentDeltaState { ChangedFields: PositionOnly } ||
+                         component is PhysicsComponent && state is PhysicsComponentDeltaState { ChangedFields: VelocityOnly });
                 }
 
                 if (restoreBody || state is IComponentDeltaState && fromTick <= component.CreationTick)
@@ -119,6 +183,20 @@ internal sealed partial class PvsSystem
             DebugTools.Assert(GetEntity(meta.NetEntity) == entityUid);
             if (omitEmpty && changed == null && netComps == null)
                 return null;
+            // BudgetGrid дописывает страницы тайлов в список конкретного игрока.
+            if (frame && changed is { Count: > 0 } && !HasComp<MapGridComponent>(entityUid) &&
+                _movementPayloads.Publish(meta, fromTick, changed) is { } published)
+            {
+                _componentChangeListPool.Return(changed);
+                return published;
+            }
+
+            if (shareEntity && changed is { Count: > 0 } && !HasComp<MapGridComponent>(entityUid) &&
+                _movementPayloads.Share(meta.NetEntity, meta.EntityLastModifiedTick, changed) is { } shared)
+            {
+                _componentChangeListPool.Return(changed);
+                return shared;
+            }
             changed ??= GetComponentChangeList(0);
             var entState = new EntityState(meta.NetEntity, changed, meta.EntityLastModifiedTick, netComps);
 

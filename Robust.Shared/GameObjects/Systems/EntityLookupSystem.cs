@@ -595,7 +595,7 @@ public sealed partial class EntityLookupSystem : EntitySystem
 
         if (args.ParentChanged)
             UpdateParent(args.Sender, args.Component);
-        else
+        else if (_preparedFixtureMoveIndex < 0 || !TryMovePreparedLeaf(args.Sender, args.Component))
             UpdateEntityTree(args.Sender, args.Component);
     }
 

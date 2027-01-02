@@ -1,7 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading;
 using Microsoft.IO;
+using Robust.Shared.GameObjects;
+using Robust.Shared.Timing;
 
 namespace Robust.Server.GameStates;
 
@@ -13,6 +17,7 @@ namespace Robust.Server.GameStates;
 internal sealed class PvsWriteBuffer : Stream
 {
     internal Robust.Server.Serialization.PvsGridPayload? GridPayload;
+    internal PvsMovementPayload? MovementPayload;
     private const int Capacity = 8192;
     [ThreadStatic] private static PvsWriteBuffer? _cached;
     private readonly byte[] _buffer = new byte[Capacity];
@@ -201,8 +206,142 @@ internal sealed class PvsWriteBuffer : Stream
         // Flush must be explicit, only after successful serialization. Discard a
         // partial write on failure, leave the target owned by the session/caller.
         GridPayload = null;
+        MovementPayload = null;
         _target = null;
         _direct = null;
         ResetBuffer();
+    }
+}
+
+// Сюда попадают готовые снимки движения и общих состояний. Даже для одного
+// NetEntity у двух игроков могут быть разные наборы полей из-за разницы в ACK.
+internal sealed class PvsMovementPayload
+{
+    private const int Capacity = 8192;
+    private const int Stride = 64;
+
+    private struct Slot
+    {
+        public EntityState? Snapshot;
+        public MetaDataComponent? Source;
+        public GameTick From;
+        public int Length;
+        public int Offset;
+    }
+
+    private readonly Slot[] _slots = new Slot[Capacity];
+    private readonly byte[] _bytes = new byte[Capacity * Stride];
+    private readonly byte[] _large = new byte[512 * 1024];
+    private int _reserved;
+    [ThreadStatic] private static MemoryStream? _writer;
+
+    internal void Register(EntityState snapshot)
+    {
+        ref var slot = ref _slots[snapshot.NetEntity.Id & (Capacity - 1)];
+        Interlocked.CompareExchange(ref slot.Snapshot, snapshot, null);
+    }
+
+    internal EntityState? Publish(MetaDataComponent source, GameTick from, List<ComponentChange> changes)
+    {
+        ref var slot = ref _slots[source.NetEntity.Id & (Capacity - 1)];
+        if (Volatile.Read(ref slot.Snapshot) != null)
+            return ForBaseline(source, from);
+
+        var snapshot = new EntityState(source.NetEntity, changes.ToArray(), source.EntityLastModifiedTick);
+        if (Interlocked.CompareExchange(ref slot.Snapshot, snapshot, null) != null)
+            return ForBaseline(source, from);
+
+        slot.From = from;
+        Volatile.Write(ref slot.Source, source);
+        return snapshot;
+    }
+
+    // Только внутри рассылки неизменяемого кадра. Для другого ACK набор
+    // изменённых полей может отличаться даже у той же самой сущности.
+    internal EntityState? ForBaseline(MetaDataComponent meta, GameTick from)
+    {
+        ref var slot = ref _slots[meta.NetEntity.Id & (Capacity - 1)];
+        return ReferenceEquals(Volatile.Read(ref slot.Source), meta) && slot.From == from
+            ? slot.Snapshot
+            : null;
+    }
+
+    internal EntityState? Share(NetEntity entity, GameTick modified, List<ComponentChange> changes)
+    {
+        ref var slot = ref _slots[entity.Id & (Capacity - 1)];
+        var cached = Volatile.Read(ref slot.Snapshot);
+        if (cached == null)
+        {
+            var snapshot = new EntityState(entity, changes.ToArray(), modified);
+            cached = Interlocked.CompareExchange(ref slot.Snapshot, snapshot, null);
+            if (cached == null)
+                return snapshot;
+        }
+
+        if (cached.NetEntity != entity || cached.EntityLastModified != modified ||
+            cached.ComponentChanges.Value is not ComponentChange[] original || original.Length != changes.Count)
+            return null;
+
+        for (var i = 0; i < original.Length; i++)
+        {
+            var change = changes[i];
+            if (change.NetID != original[i].NetID || change.LastModifiedTick != original[i].LastModifiedTick ||
+                !ReferenceEquals(change.State, original[i].State))
+                return null;
+        }
+
+        return cached;
+    }
+
+    public static bool TryWrite(NetSerializer.Serializer codec, Stream target, EntityState? state)
+    {
+        if (state == null || target is not PvsWriteBuffer { MovementPayload: { } cache })
+            return false;
+
+        var index = state.NetEntity.Id & (Capacity - 1);
+        ref var slot = ref cache._slots[index];
+        if (!ReferenceEquals(Volatile.Read(ref slot.Snapshot), state))
+            return false;
+
+        var length = Volatile.Read(ref slot.Length);
+        if (length <= 0)
+        {
+            // Если другой поток уже пишет, кодируем как обычно без ожидания.
+            if (length < 0 || Interlocked.CompareExchange(ref slot.Length, -1, 0) != 0)
+                return false;
+
+            var writer = _writer ??= new MemoryStream(Stride);
+            writer.SetLength(0);
+            codec.SerializeDirect(writer, state);
+            if (writer.Length > 1024 || writer.Length == 0)
+                return false;
+            length = (int) writer.Length;
+            if (length > Stride)
+            {
+                var end = Interlocked.Add(ref cache._reserved, length);
+                if (end > cache._large.Length)
+                    return false;
+                slot.Offset = end - length;
+                writer.GetBuffer().AsSpan(0, length).CopyTo(cache._large.AsSpan(slot.Offset));
+            }
+            else
+                writer.GetBuffer().AsSpan(0, length).CopyTo(cache._bytes.AsSpan(index * Stride));
+            Volatile.Write(ref slot.Length, length);
+        }
+
+        target.Write(length > Stride ? cache._large.AsSpan(slot.Offset, length) : cache._bytes.AsSpan(index * Stride, length));
+        return true;
+    }
+
+    internal bool HasPayload(EntityState state)
+    {
+        ref var slot = ref _slots[state.NetEntity.Id & (Capacity - 1)];
+        return ReferenceEquals(slot.Snapshot, state) && slot.Length > 0;
+    }
+
+    internal void Clear()
+    {
+        Array.Clear(_slots);
+        _reserved = 0;
     }
 }

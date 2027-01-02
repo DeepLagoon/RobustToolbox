@@ -7,6 +7,7 @@ using System.Reflection.Emit;
 using System.Threading;
 using NetSerializer;
 using Robust.Server.GameStates;
+using Robust.Shared.GameObjects;
 using Robust.Shared.GameStates;
 using Robust.Shared.Map;
 using Robust.Shared.Map.Components;
@@ -33,7 +34,8 @@ internal sealed partial class ServerRobustSerializer
 
     private sealed class FullGridWriter(IDynamicTypeSerializer native) : IDynamicTypeSerializer
     {
-        public bool Handles(Type type) => type == typeof(MapGridComponentState);
+        public bool Handles(Type type) => type == typeof(MapGridComponentState) ||
+                                          type == typeof(EntityState) && native.Handles(type);
         public IEnumerable<Type> GetSubtypes(Type type) => native.GetSubtypes(type);
         public void GenerateReaderMethod(Serializer serializer, Type type, ILGenerator il)
             => native.GenerateReaderMethod(serializer, type, il);
@@ -46,7 +48,8 @@ internal sealed partial class ServerRobustSerializer
             il.Emit(OpCodes.Ldarg_0);
             il.Emit(OpCodes.Ldarg_1);
             il.Emit(OpCodes.Ldarg_2);
-            il.Emit(OpCodes.Call, typeof(PvsGridPayload).GetMethod(nameof(PvsGridPayload.TryWrite))!);
+            var payload = type == typeof(EntityState) ? typeof(PvsMovementPayload) : typeof(PvsGridPayload);
+            il.Emit(OpCodes.Call, payload.GetMethod(nameof(PvsGridPayload.TryWrite))!);
             il.Emit(OpCodes.Brfalse, fallback);
             il.Emit(OpCodes.Ret);
             il.MarkLabel(fallback);

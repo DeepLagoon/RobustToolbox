@@ -135,6 +135,7 @@ internal sealed partial class PvsSystem
         var box = new Box2(viewPos - rangeVec, viewPos + rangeVec);
         _maps.FindGridsIntersecting(map, box, ref _grids, approx: true, includeMap: false);
 
+        Span<Vector2i> visible = stackalloc Vector2i[8];
         foreach (var (grid, _) in _grids)
         {
             if (!_chunkSets.TryGetValue(grid, out var locations) || locations.Count == 0)
@@ -156,6 +157,15 @@ internal sealed partial class PvsSystem
                 continue;
             }
 
+            if (locations.Count <= visible.Length && range >= ChunkSize)
+            {
+                var count = CollectVisibleCells(locations, GetChunkIndices(localPos - rangeVec),
+                    GetChunkIndices(localPos + rangeVec), visible);
+                for (var i = 0; i < count; i++)
+                    AddVisibleChunk(_chunks[new PvsChunkLocation(grid, visible[i])], chunks);
+                continue;
+            }
+
             var gridChunkEnumerator = new ChunkIndicesEnumerator(localPos, range, ChunkSize);
             while (gridChunkEnumerator.MoveNext(out var gridChunkIndices))
             {
@@ -166,6 +176,30 @@ internal sealed partial class PvsSystem
                 AddVisibleChunk(chunk, chunks);
             }
         }
+    }
+
+    internal static int CollectVisibleCells(HashSet<PvsChunkLocation> locations, Vector2i min, Vector2i max,
+        Span<Vector2i> visible)
+    {
+        var count = 0;
+        foreach (var location in locations)
+        {
+            var cell = location.Indices;
+            if (cell.X < min.X || cell.X > max.X || cell.Y < min.Y || cell.Y > max.Y)
+                continue;
+
+            // Сохраняем порядок ChunkIndicesEnumerator. От него зависит, что успеет войти в бюджет тика.
+            var index = count++;
+            while (index > 0)
+            {
+                var previous = visible[index - 1];
+                if (previous.X < cell.X || previous.X == cell.X && previous.Y <= cell.Y)
+                    break;
+                visible[index--] = previous;
+            }
+            visible[index] = cell;
+        }
+        return count;
     }
 
     private void AddVisibleChunk(PvsChunk chunk, HashSet<PvsChunk> chunks)

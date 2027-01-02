@@ -25,6 +25,21 @@ public sealed partial class PvsOverrideSystem : SharedPvsOverrideSystem
     internal Dictionary<ICommonSession, HashSet<EntityUid>> SessionOverrides = new();
     internal Dictionary<ICommonSession, HashSet<EntityUid>> SessionForceSend = new();
 
+    internal readonly bool[] BatchStates = new bool[ushort.MaxValue + 1];
+    internal bool HasBatchStates { get; private set; }
+
+    /// <summary>
+    /// Call at startup for a side-effect-free full-state handler. It must ignore the
+    /// recipient and baseline and return data stable until serialization jobs join.
+    /// </summary>
+    public void RegisterBatchState<T>() where T : Component, new()
+    {
+        var id = EntityManager.ComponentFactory.GetRegistration<T>().NetID
+            ?? throw new InvalidOperationException($"Not networked: {typeof(T)}");
+        BatchStates[id] = true;
+        HasBatchStates = true;
+    }
+
     public override void Initialize()
     {
         base.Initialize();

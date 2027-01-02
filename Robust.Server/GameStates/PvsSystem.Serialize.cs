@@ -20,6 +20,7 @@ internal sealed partial class PvsSystem
 {
     [Dependency] private IRobustSerializer _serializer = default!;
     private readonly Robust.Server.Serialization.PvsGridPayload _gridPayloads = new();
+    private readonly PvsMovementPayload _movementPayloads = new();
     private PvsLane[] _lanes = [];
 
     // Each lane receives one batch at a time. Both hand-offs use kernel events.
@@ -156,8 +157,11 @@ internal sealed partial class PvsSystem
         }
         try
         {
-            if (HasLargeDeltas(_sessions))
+            if (!_onDemandStates && HasLargeDeltas(_sessions))
                 PreparePositionDeltas();
+            _frameSnapshots = _onDemandStates && !(_detailPvs && _componentSampleSession >= 0);
+            _batchActive = _sessions.Length >= CandidateMinimumViewers && _pvsOverride.HasBatchStates &&
+                !(_detailPvs && _componentSampleSession >= 0);
             if (useLanes)
             {
                 var ctx = ExecutionContext.Capture();
@@ -185,6 +189,14 @@ internal sealed partial class PvsSystem
             }
             finally
             {
+                if (_positionDeltas.Count != 0 || _batchActive || _frameSnapshots)
+                    _movementPayloads.Clear();
+                _frameSnapshots = false;
+                if (_batchActive)
+                {
+                    _batchActive = false;
+                    Array.Clear(_batchComponents);
+                }
                 _positionDeltas.Clear();
                 _gridPayloads.Clear();
             }
@@ -382,6 +394,8 @@ internal sealed partial class PvsSystem
                     // Flush before publishing, and discard buffered bytes on failure.
                     using (var buffer = PvsWriteBuffer.Rent(stream, data.States.Count >= LargeStateEntityCount))
                     {
+                        if (_positionDeltas.Count != 0 || _batchActive || _frameSnapshots)
+                            buffer.MovementPayload = _movementPayloads;
                         if (_sessions.Length >= 4 && data.Grids.GridCount >= 4 && _gridPayloads.CanShare())
                             buffer.GridPayload = _gridPayloads;
                         _serializer.SerializeDirect(buffer, state);
